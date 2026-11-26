@@ -298,26 +298,40 @@ def placeholder(story: Story) -> str:
     )
 
 
-async def _replace_public_copy(
-    box: Box, conn: sqlite3.Connection, family_folder: str, story: Story, name: str
-) -> None:
-    path = f"{CHAPTERS_FOLDER}/{name}"
+def merged_placeholder(story: Story, survivor_title: str | None) -> str:
+    into = f'"{_flat(survivor_title)}"' if survivor_title else "another chapter"
+    return f"# {_flat(story.title)}\n\n*Merged into {into}.*\n\n<!-- ibid:story={story.id} held -->\n"
+
+
+def file_name(story: Story) -> str:
+    return f"{story.id:03d}-{slug(story.title)}.md"
+
+
+async def replace_public_copy(
+    box: Box, conn: sqlite3.Connection, family_folder: str, story: Story, md: str
+) -> bool:
+    """Swap Ibid's own unedited chapters/ copy of a story for md.
+
+    False when Ibid has no copy there (never published, or a person removed it);
+    HumanEditPending when a person changed the copy.
+    """
+    path = f"{CHAPTERS_FOLDER}/{file_name(story)}"
     row = conn.execute("SELECT box_id, etag, sha1 FROM box_files WHERE path=?", (path,)).fetchone()
     if row is None:
-        return
+        return False
     folder_id = await box.ensure_folder(family_folder, CHAPTERS_FOLDER)
     remote = next((i for i in await box.list_folder(folder_id) if i.id == row["box_id"]), None)
     if remote is None:
-        return
+        return False
     if remote.sha1 != row["sha1"] or not row["etag"]:
         raise HumanEditPending(path)
-    md = placeholder(story)
     data = md.encode("utf-8")
     try:
         item = await box.upload_version(remote.id, data, if_match_etag=row["etag"])
     except BoxConflict as exc:
         raise HumanEditPending(path) from exc
     _upsert_row(conn, path, item, md, data)
+    return True
 
 
 async def publish(
@@ -325,9 +339,9 @@ async def publish(
 ) -> BoxItem:
     if not family.box_folder_id:
         raise ValueError("family has no Box folder")
-    name = f"{story.id:03d}-{slug(story.title)}.md"
+    name = file_name(story)
     if held:
-        await _replace_public_copy(box, conn, family.box_folder_id, story, name)
+        await replace_public_copy(box, conn, family.box_folder_id, story, placeholder(story))
     folder_name = HELD_FOLDER if held else CHAPTERS_FOLDER
     folder_id = await box.ensure_folder(family.box_folder_id, folder_name)
     path = f"{folder_name}/{name}"

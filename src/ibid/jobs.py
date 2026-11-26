@@ -98,8 +98,13 @@ def describe(exc: BaseException) -> str:
     return f"{type(exc).__name__}: {exc}"[:ERROR_CHARS]
 
 
-def pending(conn: sqlite3.Connection) -> int:
-    row = conn.execute("SELECT COUNT(*) FROM jobs WHERE status IN ('queued','running')").fetchone()
+def pending(conn: sqlite3.Connection, now: datetime | None = None) -> int:
+    """Jobs running, or queued and due by now (a retry waiting out its backoff does not count)."""
+    row = conn.execute(
+        "SELECT COUNT(*) FROM jobs WHERE status='running' "
+        "OR (status='queued' AND (run_after IS NULL OR run_after <= ?))",
+        (ts(_now(now)),),
+    ).fetchone()
     return int(row[0])
 
 

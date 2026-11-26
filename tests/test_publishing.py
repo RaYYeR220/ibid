@@ -10,7 +10,7 @@ from ibid.pipeline import ingest, publishing
 from ibid.pipeline.chapter import CHAPTERS_FOLDER, HELD_FOLDER
 from ibid.providers.elevenlabs import Conversation, Turn
 from tests.conftest import JUNE_FLOOD
-from tests.fakes import FakeBox
+from tests.fakes import FakeBox, signed_call
 
 BARN = (
     "My father built the barn on Mill Road in the spring of 1951 and every Saturday night that "
@@ -60,7 +60,7 @@ def add_walt_telling(conn: sqlite3.Connection) -> None:
 
 async def test_private_story_published_held(ctx: Ctx, halloran: dict[str, int], fake_pdf: list) -> None:
     turns = [Turn("agent", "Tell me about the barn.", 0.0), Turn("user", BARN, 5.0)]
-    ctx.elevenlabs.add(Conversation("conv_h", turns, {"narrator_id": 1}, None, "done"))
+    ctx.elevenlabs.add(Conversation("conv_h", turns, signed_call(ctx, 1), None, "done"))
     ctx.jev.answers["privacy"] = 0.8
     ctx.ollama.queue([{"title": "The barn dance", "text": "...", "start_s": 4, "end_s": 6}], [], BARN)
     await ingest.ingest_conversation(ctx, "conv_h")
@@ -222,11 +222,101 @@ async def test_book_reads_family_edits_sorted_and_skips_non_markdown(
     ctx: Ctx, halloran: dict[str, int], fake_pdf: list
 ) -> None:
     folder = await ctx.box.ensure_folder(FakeBox.ROOT, CHAPTERS_FOLDER)
-    await ctx.box.upload(folder, "020-b.md", b"# B\n\nsecond")
-    await ctx.box.upload(folder, "010-a.md", b"# A\n\nfirst")
+    await ctx.box.upload(folder, "Recipes.md", b"# Recipes\n\nsecond")
+    await ctx.box.upload(folder, "010-a.md", b"# A\n\nfirst, as June rewrote it")
     await ctx.box.upload(folder, "notes.txt", b"not a chapter")
     await publishing.book(ctx, 1)
-    assert fake_pdf == [["# A\n\nfirst", "# B\n\nsecond"]]
+    assert fake_pdf == [["# A\n\nfirst, as June rewrote it", "# Recipes\n\nsecond"]]
+
+
+async def test_book_skips_private_and_merged_story_files(ctx: Ctx, halloran: dict[str, int], fake_pdf: list) -> None:
+    ctx.conn.executemany(
+        "INSERT INTO stories(id, family_id, title, status) VALUES(?, 1, ?, ?)",
+        [(20, "Mother's illness", "private"), (30, "The old flood", "merged"), (31, "Elsewhere", "active")],
+    )
+    ctx.conn.execute("INSERT INTO families(id, slug, name) VALUES(9, 'other', 'Other')")
+    ctx.conn.execute("INSERT INTO stories(id, family_id, title, status) VALUES(90, 9, 'Not ours', 'active')")
+    folder = await ctx.box.ensure_folder(FakeBox.ROOT, CHAPTERS_FOLDER)
+    keep = "# The '55 flood\n\nkept\n\n<!-- ibid:story=10 sha=abc -->\n"
+    await ctx.box.upload(folder, "010-the-55-flood.md", keep.encode())
+    await ctx.box.upload(folder, "020-mothers-illness.md", b"# Mother\n\nJune's edit\n\n<!-- ibid:story=20 sha=x -->\n")
+    await ctx.box.upload(folder, "030-the-old-flood.md", b"# The old flood\n\ntrailer removed by hand")
+    await ctx.box.upload(folder, "031-renamed.md", b"# Moved\n\n<!-- ibid:story=20 sha=y -->\n")
+    await ctx.box.upload(folder, "040-ghost.md", b"# Ghost\n\nno such story")
+    await ctx.box.upload(folder, "090-not-ours.md", b"# Not ours\n\n<!-- ibid:story=90 sha=z -->\n")
+    await publishing.book(ctx, 1)
+    assert fake_pdf == [[keep]]
+
+
+async def test_book_includes_family_written_chapter(ctx: Ctx, halloran: dict[str, int], fake_pdf: list) -> None:
+    ctx.conn.execute("UPDATE stories SET status='private' WHERE id=10")
+    folder = await ctx.box.ensure_folder(FakeBox.ROOT, CHAPTERS_FOLDER)
+    await ctx.box.upload(folder, "010-the-55-flood.md", b"# Flood\n\n<!-- ibid:story=10 sha=a -->\n")
+    await ctx.box.upload(folder, "Grandma's recipes.md", b"# Grandma's recipes\n\nTwo cups of flour.")
+    await publishing.book(ctx, 1)
+    assert fake_pdf == [["# Grandma's recipes\n\nTwo cups of flour."]]
+    assert "Book.pdf" in root_files(ctx.box)
+
+
+async def test_book_rebuilt_without_chapters_once_a_book_exists(
+    ctx: Ctx, halloran: dict[str, int], fake_pdf: list
+) -> None:
+    ctx.ollama.queue(JUNE_FLOOD)
+    await publishing.chapter(ctx, 10)
+    await publishing.book(ctx, 1)
+    ctx.conn.execute("UPDATE stories SET status='private' WHERE id=10")
+    await publishing.book(ctx, 1)
+    assert len(fake_pdf) == 2 and fake_pdf[1] == []
+    assert root_files(ctx.box)["Book.pdf"]["version"] == 2
+
+
+def merge_10_into(ctx: Ctx, status: str = "active") -> None:
+    ctx.conn.execute("INSERT INTO stories(id, family_id, title, status) VALUES(11, 1, 'The big flood', ?)", (status,))
+    ctx.conn.execute("UPDATE stories SET status='merged', merged_into=11 WHERE id=10")
+    ctx.conn.execute("DELETE FROM jobs")
+
+
+async def test_merged_story_public_copy_replaced_with_placeholder(ctx: Ctx, halloran: dict[str, int]) -> None:
+    ctx.ollama.queue(JUNE_FLOOD)
+    await publishing.chapter(ctx, 10)
+    merge_10_into(ctx)
+    await publishing.chapter(ctx, 10)
+    md = files_in(ctx.box, CHAPTERS_FOLDER)["010-the-55-flood.md"]["data"].decode()
+    assert md == "# The '55 flood\n\n*Merged into \"The big flood\".*\n\n<!-- ibid:story=10 held -->\n"
+    assert publishing.typeset.is_held(md)
+    assert queued(ctx.conn) == [("book", {"family_id": 1})]
+    assert len(ctx.ollama.calls) == 1
+    row = ctx.conn.execute("SELECT sha1 FROM box_files WHERE path='chapters/010-the-55-flood.md'").fetchone()
+    assert row["sha1"] == FakeBox._sha1(md.encode())
+
+
+async def test_merged_into_private_story_does_not_name_it(ctx: Ctx, halloran: dict[str, int]) -> None:
+    ctx.ollama.queue(JUNE_FLOOD)
+    await publishing.chapter(ctx, 10)
+    merge_10_into(ctx, status="private")
+    await publishing.chapter(ctx, 10)
+    md = files_in(ctx.box, CHAPTERS_FOLDER)["010-the-55-flood.md"]["data"].decode()
+    assert "big flood" not in md and "*Merged into another chapter.*" in md
+
+
+async def test_merged_story_edited_copy_is_noted_not_retried(ctx: Ctx, halloran: dict[str, int]) -> None:
+    ctx.ollama.queue(JUNE_FLOOD)
+    await publishing.chapter(ctx, 10)
+    f = files_in(ctx.box, CHAPTERS_FOLDER)["010-the-55-flood.md"]
+    f["data"], f["version"] = b"# June's version", f["version"] + 1
+    merge_10_into(ctx)
+    jid = jobs.enqueue(ctx.conn, "chapter", {"story_id": 10})
+    await worker.step(ctx)
+    assert ctx.conn.execute("SELECT status FROM jobs WHERE id=?", (jid,)).fetchone()[0] == "done"
+    assert f["data"] == b"# June's version"
+    assert "010-the-55-flood.md" in (db.kv_get(ctx.conn, "chapter.blocked:10") or "")
+    assert ("boxsync", {"family_id": 1}) in queued(ctx.conn)
+
+
+async def test_merged_story_never_published_is_quiet(ctx: Ctx, halloran: dict[str, int]) -> None:
+    merge_10_into(ctx)
+    await publishing.chapter(ctx, 10)
+    assert ctx.box.files == {} and db.kv_get(ctx.conn, "chapter.blocked:10") is None
 
 
 async def test_book_without_chapters_does_nothing(ctx: Ctx, halloran: dict[str, int], fake_pdf: list) -> None:

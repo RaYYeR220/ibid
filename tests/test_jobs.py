@@ -26,12 +26,11 @@ def test_enqueue_claim_finish(conn: sqlite3.Connection) -> None:
     assert jobs.claim_next(conn, NOW) is None
     jobs.finish(conn, jid)
     assert row(conn, jid)["status"] == "done"
-    assert jobs.pending(conn) == 0
+    assert jobs.pending(conn, NOW) == 0
 
 
 def test_run_after_is_respected(conn: sqlite3.Connection) -> None:
     jid = jobs.enqueue(conn, "book", {"family_id": 1}, run_after=NOW + timedelta(seconds=30))
-    assert jobs.pending(conn) == 1
     assert jobs.claim_next(conn, NOW) is None
     job = jobs.claim_next(conn, NOW + timedelta(seconds=30))
     assert job is not None and job.id == jid
@@ -110,7 +109,19 @@ def test_retry_then_dead_after_3(conn: sqlite3.Connection) -> None:
     r = row(conn, jid)
     assert (r["status"], r["attempts"], r["error"]) == ("failed", 3, "boom 3")
     assert jobs.claim_next(conn, now + timedelta(days=1)) is None
-    assert jobs.pending(conn) == 0
+    assert jobs.pending(conn, now + timedelta(days=1)) == 0
+
+
+def test_pending_ignores_future_jobs(conn: sqlite3.Connection) -> None:
+    jobs.enqueue(conn, "book", {"family_id": 1}, run_after=NOW + timedelta(seconds=30))
+    assert jobs.pending(conn, NOW) == 0
+    assert jobs.pending(conn, NOW + timedelta(seconds=30)) == 1
+    jobs.enqueue(conn, "chapter", {"story_id": 1})
+    assert jobs.pending(conn, NOW) == 1
+    jobs.claim_next(conn, NOW)
+    assert jobs.pending(conn, NOW) == 1
+    jobs.enqueue(conn, "research", {"claim_id": 1}, run_after=NOW - timedelta(seconds=1))
+    assert jobs.pending(conn, NOW) == 2
 
 
 def test_fail_without_retry_is_final(conn: sqlite3.Connection) -> None:
@@ -208,7 +219,7 @@ class FakeAwake:
         self.events.append("exit")
 
 
-async def test_run_holds_keep_awake_while_jobs_pending(ctx: Ctx, clock: FakeClock) -> None:
+async def test_run_releases_keep_awake_during_retry_backoff(ctx: Ctx, clock: FakeClock) -> None:
     events: list[str] = []
     stop = asyncio.Event()
 
@@ -232,7 +243,7 @@ async def test_run_holds_keep_awake_while_jobs_pending(ctx: Ctx, clock: FakeCloc
         keep_awake=FakeAwake(events),
         idle_s=1.0,
     )
-    assert events == ["new:ibid-jobs", "enter", "boom", "poll", "sleep:1.0", "exit"]
+    assert events == ["new:ibid-jobs", "enter", "boom", "poll", "exit", "sleep:1.0"]
     assert row(ctx.conn, jid)["status"] == "queued"
 
 
@@ -253,29 +264,106 @@ async def test_run_releases_keep_awake_when_idle(ctx: Ctx) -> None:
     assert events == ["new:ibid-jobs", "enter", "poll", "exit", "sleep"]
 
 
+class Flaky:
+    """Wraps a function so its first `failures` calls raise a locked-database error."""
+
+    def __init__(self, fn: Any, failures: int = 1) -> None:
+        self.fn = fn
+        self.failures = failures
+        self.calls = 0
+
+    def __call__(self, *args: Any, **kwargs: Any) -> Any:
+        self.calls += 1
+        if self.calls <= self.failures:
+            raise sqlite3.OperationalError("database is locked")
+        return self.fn(*args, **kwargs)
+
+
+def stop_after(events: list[str], stop: asyncio.Event, sleeps: int) -> Any:
+    async def fake_sleep(seconds: float) -> None:
+        events.append("sleep")
+        if events.count("sleep") >= sleeps:
+            stop.set()
+
+    return fake_sleep
+
+
 async def test_run_survives_locked_queue(ctx: Ctx, monkeypatch: pytest.MonkeyPatch) -> None:
     events: list[str] = []
     stop = asyncio.Event()
-    real_claim = jobs.claim_next
-    calls = 0
-
-    def flaky_claim(conn: sqlite3.Connection, now: datetime | None = None) -> jobs.Job | None:
-        nonlocal calls
-        calls += 1
-        if calls == 1:
-            raise sqlite3.OperationalError("database is locked")
-        return real_claim(conn, now)
 
     async def noop(c: Ctx, payload: dict[str, Any]) -> None:
         events.append("poll")
 
-    async def fake_sleep(seconds: float) -> None:
-        events.append("sleep")
-        if "poll" in events:
-            stop.set()
-
-    monkeypatch.setattr(jobs, "claim_next", flaky_claim)
+    monkeypatch.setattr(jobs, "claim_next", Flaky(jobs.claim_next))
     await worker.run(
-        ctx, handlers={"poll_conversations": noop}, stop=stop, sleep=fake_sleep, keep_awake=FakeAwake(events)
+        ctx, handlers={"poll_conversations": noop}, stop=stop, sleep=stop_after(events, stop, 2),
+        keep_awake=FakeAwake(events),
     )
     assert events == ["new:ibid-jobs", "enter", "sleep", "poll", "exit", "sleep"]
+
+
+async def test_worker_survives_locked_db_in_poll_and_pending(ctx: Ctx, monkeypatch: pytest.MonkeyPatch) -> None:
+    events: list[str] = []
+    stop = asyncio.Event()
+
+    async def noop(c: Ctx, payload: dict[str, Any]) -> None:
+        events.append("poll")
+
+    flaky_requeue = Flaky(jobs.requeue_running)
+    flaky_poll = Flaky(worker.schedule_poll)
+    flaky_pending = Flaky(jobs.pending)
+    monkeypatch.setattr(jobs, "requeue_running", flaky_requeue)
+    monkeypatch.setattr(worker, "schedule_poll", flaky_poll)
+    monkeypatch.setattr(jobs, "pending", flaky_pending)
+    await worker.run(
+        ctx, handlers={"poll_conversations": noop}, stop=stop, sleep=stop_after(events, stop, 4),
+        keep_awake=FakeAwake(events),
+    )
+    assert flaky_requeue.calls == 2 and flaky_poll.calls >= 2 and flaky_pending.calls >= 2
+    assert events.count("poll") == 1
+    assert events[-2:] == ["exit", "sleep"]
+    assert ctx.conn.execute("SELECT status FROM jobs").fetchone()[0] == "done"
+
+
+async def test_worker_retries_finish_after_lock(ctx: Ctx, monkeypatch: pytest.MonkeyPatch) -> None:
+    events: list[str] = []
+    stop = asyncio.Event()
+
+    async def ok(c: Ctx, payload: dict[str, Any]) -> None:
+        events.append("ran")
+
+    jid = jobs.enqueue(ctx.conn, "ok", {})
+    flaky_finish = Flaky(jobs.finish, failures=2)
+    monkeypatch.setattr(jobs, "finish", flaky_finish)
+    await worker.run(
+        ctx, handlers={"ok": ok, "poll_conversations": ok}, stop=stop, sleep=stop_after(events, stop, 3),
+        keep_awake=FakeAwake(events),
+    )
+    assert events.count("ran") == 2
+    assert flaky_finish.calls >= 4
+    assert row(ctx.conn, jid)["status"] == "done"
+    assert ctx.conn.execute("SELECT COUNT(*) FROM jobs WHERE status != 'done'").fetchone()[0] == 0
+    assert events[-2:] == ["exit", "sleep"]
+
+
+async def test_worker_retries_fail_after_lock(ctx: Ctx, clock: FakeClock, monkeypatch: pytest.MonkeyPatch) -> None:
+    events: list[str] = []
+    stop = asyncio.Event()
+
+    async def boom(c: Ctx, payload: dict[str, Any]) -> None:
+        events.append("boom")
+        raise RuntimeError("down")
+
+    async def noop(c: Ctx, payload: dict[str, Any]) -> None:
+        events.append("poll")
+
+    jid = jobs.enqueue(ctx.conn, "boom", {})
+    monkeypatch.setattr(jobs, "fail", Flaky(jobs.fail))
+    await worker.run(
+        ctx, handlers={"boom": boom, "poll_conversations": noop}, stop=stop, sleep=stop_after(events, stop, 2),
+        keep_awake=FakeAwake(events),
+    )
+    assert events.count("boom") == 1
+    r = row(ctx.conn, jid)
+    assert (r["status"], r["error"], r["attempts"]) == ("queued", "RuntimeError: down", 1)

@@ -8,7 +8,8 @@ from typing import Any
 
 from pydantic import BaseModel, TypeAdapter, ValidationError
 
-from ibid.config import Settings
+from ibid import calltoken
+from ibid.config import Secrets, Settings
 from ibid.context import Ctx
 from ibid.gateway import GatewayError
 from ibid.providers.box import BoxConflict, BoxItem
@@ -328,6 +329,9 @@ class CheckpointRecorder:
         return f"v{len(self.comments)}"
 
 
+TEST_SECRETS = Secrets(llm="test-llm", wake="test-wake", admin="test-admin", init="test-init")
+
+
 def make_ctx(conn: sqlite3.Connection, data_dir: Path, clock: FakeClock | None = None) -> Ctx:
     settings = Settings(data_dir=data_dir)
     return Ctx(
@@ -343,6 +347,13 @@ def make_ctx(conn: sqlite3.Connection, data_dir: Path, clock: FakeClock | None =
         source_deps=SourceDeps(http=None),  # type: ignore[arg-type]
         thresholds=settings.thresholds,
         data_dir=data_dir,
+        secrets=TEST_SECRETS,
         clock=clock or FakeClock(),
         checkpoint=CheckpointRecorder(),
     )
+
+
+def signed_call(ctx: Ctx, narrator_id: int) -> dict[str, Any]:
+    """Dynamic variables Ibid itself would attach to a call it placed or a signed URL it issued."""
+    token = calltoken.issue(ctx.secrets.init, narrator_id, int(ctx.clock().timestamp()))
+    return {"ibid_call": token}

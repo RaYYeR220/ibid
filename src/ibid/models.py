@@ -46,6 +46,7 @@ class Story:
     summary: str | None = None
     status: Literal["active", "private", "merged"] = "active"
     created_call_id: int | None = None
+    merged_into: int | None = None
 
 
 @dataclass

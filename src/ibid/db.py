@@ -40,7 +40,8 @@ CREATE TABLE IF NOT EXISTS stories (
     title TEXT NOT NULL,
     summary TEXT,
     status TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active','private','merged')),
-    created_call_id INTEGER REFERENCES calls(id)
+    created_call_id INTEGER REFERENCES calls(id),
+    merged_into INTEGER REFERENCES stories(id)
 );
 CREATE TABLE IF NOT EXISTS tellings (
     id INTEGER PRIMARY KEY,
@@ -180,6 +181,7 @@ REVIEW_LINK_COLUMNS = {
 }
 ADDED_COLUMNS: dict[str, dict[str, str]] = {
     "reviews": REVIEW_LINK_COLUMNS,
+    "stories": {"merged_into": "INTEGER REFERENCES stories(id)"},
     "disagreements": {
         "telling_a": "INTEGER REFERENCES tellings(id)",
         "telling_b": "INTEGER REFERENCES tellings(id)",

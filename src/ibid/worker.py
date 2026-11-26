@@ -3,13 +3,14 @@ import logging
 import sqlite3
 from collections.abc import Awaitable, Callable
 from contextlib import AbstractAsyncContextManager
+from dataclasses import dataclass
 from datetime import datetime
 from typing import Any
 
 import httpx
 
 from ibid import db, jobs
-from ibid.config import get_settings
+from ibid.config import get_settings, load_secrets
 from ibid.context import Ctx, build_ctx
 from ibid.gateway import GatewayClient, GatewayError
 from ibid.pipeline import ingest, publishing
@@ -63,12 +64,20 @@ HANDLERS: dict[str, Handler] = {
 }
 
 
-async def run_job(ctx: Ctx, job: jobs.Job, handlers: dict[str, Handler] | None = None) -> None:
+@dataclass(frozen=True)
+class Outcome:
+    """What a job run produced; error None means success. Kept until it is written to the queue."""
+
+    job_id: int
+    error: str | None = None
+    retry_in_s: int | None = None
+
+
+async def execute(ctx: Ctx, job: jobs.Job, handlers: dict[str, Handler] | None = None) -> Outcome:
     table = HANDLERS if handlers is None else handlers
     handler = table.get(job.kind)
     if handler is None:
-        jobs.fail(ctx.conn, job.id, f"unknown job kind {job.kind!r}", None, now=ctx.clock())
-        return
+        return Outcome(job.id, f"unknown job kind {job.kind!r}", None)
     try:
         await handler(ctx, job.payload)
     except Exception as exc:
@@ -76,9 +85,19 @@ async def run_job(ctx: Ctx, job: jobs.Job, handlers: dict[str, Handler] | None =
             ctx.conn.execute("ROLLBACK")
         error = jobs.describe(exc)
         log.warning("job %s (%s) attempt %s failed: %s", job.id, job.kind, job.attempts, error)
-        jobs.fail(ctx.conn, job.id, error, RETRY_STEP_S * job.attempts, now=ctx.clock())
+        return Outcome(job.id, error, RETRY_STEP_S * job.attempts)
+    return Outcome(job.id)
+
+
+def settle(ctx: Ctx, outcome: Outcome) -> None:
+    if outcome.error is None:
+        jobs.finish(ctx.conn, outcome.job_id)
     else:
-        jobs.finish(ctx.conn, job.id)
+        jobs.fail(ctx.conn, outcome.job_id, outcome.error, outcome.retry_in_s, now=ctx.clock())
+
+
+async def run_job(ctx: Ctx, job: jobs.Job, handlers: dict[str, Handler] | None = None) -> None:
+    settle(ctx, await execute(ctx, job, handlers))
 
 
 async def step(ctx: Ctx, handlers: dict[str, Handler] | None = None) -> bool:
@@ -117,27 +136,41 @@ async def run(
     keep_awake: KeepAwakeFactory = KeepAwake,
     idle_s: float = IDLE_S,
 ) -> None:
+    """Claim and run jobs until stopped.
+
+    A locked database never ends the loop: the iteration is retried after idle_s, and a finished
+    job's outcome is kept and written on a later iteration, so no job is left 'running'.
+    """
     stop = stop or asyncio.Event()
-    jobs.requeue_running(ctx.conn)
+    recovered = False
+    unsettled: Outcome | None = None
     last_poll: datetime | None = None
     awake: AbstractAsyncContextManager[Any] | None = None
     try:
         while not stop.is_set():
-            last_poll = schedule_poll(ctx, last_poll)
-            if awake is None and jobs.pending(ctx.conn):
-                holder = keep_awake(KEEP_AWAKE_NAME)
-                await holder.__aenter__()
-                awake = holder
             try:
-                if await step(ctx, handlers):
+                if not recovered:
+                    jobs.requeue_running(ctx.conn)
+                    recovered = True
+                if unsettled is not None:
+                    settle(ctx, unsettled)
+                    unsettled = None
+                last_poll = schedule_poll(ctx, last_poll)
+                if awake is None and jobs.pending(ctx.conn, ctx.clock()):
+                    holder = keep_awake(KEEP_AWAKE_NAME)
+                    await holder.__aenter__()
+                    awake = holder
+                job = jobs.claim_next(ctx.conn, ctx.clock())
+                if job is not None:
+                    unsettled = await execute(ctx, job, handlers)
+                    settle(ctx, unsettled)
+                    unsettled = None
                     continue
+                if awake is not None and not jobs.pending(ctx.conn, ctx.clock()):
+                    held, awake = awake, None
+                    await held.__aexit__(None, None, None)
             except sqlite3.OperationalError as exc:
                 log.warning("job queue unavailable, retrying: %s", exc)
-                await sleep(idle_s)
-                continue
-            if awake is not None and not jobs.pending(ctx.conn):
-                held, awake = awake, None
-                await held.__aexit__(None, None, None)
             await sleep(idle_s)
     finally:
         if awake is not None:
@@ -159,7 +192,7 @@ async def amain() -> None:
                 await gw.discover()
             except GatewayError as exc:
                 log.warning("gateway discovery failed, using cached connections: %s", exc)
-            await run(build_ctx(settings, conn, gw, http))
+            await run(build_ctx(settings, conn, gw, http, load_secrets(settings.data_dir)))
     finally:
         conn.close()
 

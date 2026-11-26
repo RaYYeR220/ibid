@@ -1,11 +1,12 @@
 import asyncio
 import hashlib
+import re
 import sqlite3
 
 from ibid import db, jobs
 from ibid.context import Ctx
 from ibid.gateway import GatewayError
-from ibid.models import Family, Telling
+from ibid.models import Family, Story, Telling
 from ibid.pipeline import book as typeset
 from ibid.pipeline import chapter as chapter_md
 from ibid.pipeline.chapter import HumanEditPending
@@ -18,6 +19,8 @@ BOOK_NAME = "Book.pdf"
 FALLBACK_BYLINE = "A narrator"
 FALLBACK_NAME_A = "One narrator"
 FALLBACK_NAME_B = "Another narrator"
+_STORY_TRAILER = re.compile(r"<!--\s*ibid:story=(\d+)")
+_STORY_PREFIX = re.compile(r"^(\d+)-")
 
 
 def blocked_key(story_id: int) -> str:
@@ -88,12 +91,40 @@ def _disagreements(conn: sqlite3.Connection, story_id: int) -> list[tuple[Disagr
     return out
 
 
+def _blocked(ctx: Ctx, family: Family, story_id: int, exc: HumanEditPending) -> None:
+    db.kv_set(ctx.conn, blocked_key(story_id), str(exc))
+    jobs.enqueue(ctx.conn, jobs.BOXSYNC, {"family_id": family.id}, dedupe_key=f"boxsync:{family.id}")
+
+
+def _book_later(ctx: Ctx, family: Family) -> None:
+    jobs.enqueue(ctx.conn, jobs.BOOK, {"family_id": family.id}, dedupe_key=f"book:{family.id}")
+
+
+async def _retire_merged(ctx: Ctx, family: Family, story: Story) -> None:
+    if not family.box_folder_id:
+        raise ValueError(f"family {family.slug} has no Box folder")
+    survivor_title: str | None = None
+    if story.merged_into is not None:
+        row = ctx.conn.execute("SELECT title, status FROM stories WHERE id=?", (story.merged_into,)).fetchone()
+        if row is not None and row["status"] == "active":
+            survivor_title = row["title"]
+    md = chapter_md.merged_placeholder(story, survivor_title)
+    try:
+        await chapter_md.replace_public_copy(ctx.box, ctx.conn, family.box_folder_id, story, md)
+    except HumanEditPending as exc:
+        _blocked(ctx, family, story.id, exc)
+    else:
+        db.kv_delete(ctx.conn, blocked_key(story.id))
+    _book_later(ctx, family)
+
+
 async def chapter(ctx: Ctx, story_id: int) -> None:
     conn = ctx.conn
     story = load_story(conn, story_id)
-    if story.status == "merged":
-        return
     family = load_family(conn, story.family_id)
+    if story.status == "merged":
+        await _retire_merged(ctx, family, story)
+        return
     rows = conn.execute(
         "SELECT t.*, n.name AS narrator_name FROM tellings t LEFT JOIN narrators n ON n.id = t.narrator_id "
         "WHERE t.story_id=? ORDER BY t.id",
@@ -120,11 +151,10 @@ async def chapter(ctx: Ctx, story_id: int) -> None:
     try:
         await chapter_md.publish(ctx.box, conn, family, story, md, held=story.status == "private")
     except HumanEditPending as exc:
-        db.kv_set(conn, blocked_key(story_id), str(exc))
-        jobs.enqueue(conn, jobs.BOXSYNC, {"family_id": family.id}, dedupe_key=f"boxsync:{family.id}")
+        _blocked(ctx, family, story_id, exc)
     else:
         db.kv_delete(conn, blocked_key(story_id))
-    jobs.enqueue(conn, jobs.BOOK, {"family_id": family.id}, dedupe_key=f"book:{family.id}")
+    _book_later(ctx, family)
 
 
 def _track(ctx: Ctx, key: str, item: BoxItem, data: bytes) -> None:
@@ -163,6 +193,22 @@ async def _put_file(ctx: Ctx, family: Family, name: str, data: bytes) -> BoxItem
     return item
 
 
+def chapter_story_id(name: str, text: str) -> int | None:
+    """Story a chapters/ file belongs to: its Ibid trailer, else an NNN- file name prefix."""
+    trailers = _STORY_TRAILER.findall(text)
+    if trailers:
+        return int(trailers[-1])
+    m = _STORY_PREFIX.match(name)
+    return int(m.group(1)) if m else None
+
+
+def _in_book(conn: sqlite3.Connection, family_id: int, story_id: int | None) -> bool:
+    if story_id is None:
+        return True
+    row = conn.execute("SELECT status FROM stories WHERE id=? AND family_id=?", (story_id, family_id)).fetchone()
+    return row is not None and row["status"] == "active"
+
+
 async def book(ctx: Ctx, family_id: int) -> None:
     conn = ctx.conn
     family = load_family(conn, family_id)
@@ -176,9 +222,13 @@ async def book(ctx: Ctx, family_id: int) -> None:
     tracked = conn.execute(
         "SELECT 1 FROM box_files WHERE path=?", (book_key(family.id, BOOK_NAME),)
     ).fetchone()
-    if not items and tracked is None:
+    chapters: list[str] = []
+    for item in items:
+        text = (await ctx.box.download(item.id)).decode("utf-8", errors="replace")
+        if _in_book(conn, family.id, chapter_story_id(item.name, text)):
+            chapters.append(text)
+    if not chapters and tracked is None:
         return
-    chapters = [(await ctx.box.download(i.id)).decode("utf-8", errors="replace") for i in items]
     pdf = await asyncio.to_thread(typeset.build, family.name, chapters)
     try:
         await _put_file(ctx, family, BOOK_NAME, pdf)

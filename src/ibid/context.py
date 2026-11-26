@@ -7,7 +7,7 @@ from pathlib import Path
 import httpx
 
 from ibid import sprite
-from ibid.config import Settings, Thresholds
+from ibid.config import Secrets, Settings, Thresholds
 from ibid.gateway import GatewayClient
 from ibid.providers.apify import Apify
 from ibid.providers.box import Box
@@ -40,12 +40,17 @@ class Ctx:
     source_deps: SourceDeps
     thresholds: Thresholds
     data_dir: Path
+    secrets: Secrets
     clock: Callable[[], datetime] = utcnow
     checkpoint: Callable[[str], Awaitable[str | None]] = take_checkpoint
 
 
 def build_ctx(
-    settings: Settings, conn: sqlite3.Connection, gw: GatewayClient, http: httpx.AsyncClient
+    settings: Settings,
+    conn: sqlite3.Connection,
+    gw: GatewayClient,
+    http: httpx.AsyncClient,
+    secrets: Secrets,
 ) -> Ctx:
     apify = Apify(gw)
     return Ctx(
@@ -61,4 +66,5 @@ def build_ctx(
         source_deps=SourceDeps(http=http, apify=apify),
         thresholds=settings.thresholds,
         data_dir=settings.data_dir,
+        secrets=secrets,
     )

@@ -123,6 +123,10 @@ def test_pipeline_columns_on_old_db(tmp_path: Path) -> None:
         "CREATE TABLE disagreements (id INTEGER PRIMARY KEY, story_a INTEGER NOT NULL, story_b INTEGER, "
         "field TEXT NOT NULL, version_a TEXT, version_b TEXT, p REAL)"
     )
+    old.execute(
+        "CREATE TABLE stories (id INTEGER PRIMARY KEY, family_id INTEGER NOT NULL, title TEXT NOT NULL, "
+        "summary TEXT, status TEXT NOT NULL DEFAULT 'active', created_call_id INTEGER)"
+    )
     db.migrate(old)
     db.migrate(old)
 
@@ -132,6 +136,7 @@ def test_pipeline_columns_on_old_db(tmp_path: Path) -> None:
     assert "dedupe_key" in cols("jobs")
     assert "error" in cols("claims")
     assert {"telling_a", "telling_b"} <= cols("disagreements")
+    assert "merged_into" in cols("stories")
     indexes = {r["name"] for r in old.execute("SELECT name FROM sqlite_master WHERE type='index'")}
     assert {"jobs_ready", "jobs_dedupe"} <= indexes
     old.close()

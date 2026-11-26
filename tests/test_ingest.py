@@ -3,7 +3,7 @@ from typing import Any
 
 import pytest
 
-from ibid import db, jobs, worker
+from ibid import calltoken, db, jobs, worker
 from ibid.context import Ctx
 from ibid.models import Claim
 from ibid.pipeline import ingest, publishing
@@ -11,7 +11,8 @@ from ibid.providers.elevenlabs import Conversation, ConvSummary, Turn
 from ibid.providers.ollama import LLMFormatError
 from ibid.providers.pinecone import Hit
 from ibid.sources import LOOKUPS, Found, SourceDeps, SourceError
-from tests.fakes import FakeClock
+from tests.conftest import JUNE_FLOOD
+from tests.fakes import FakeClock, signed_call
 
 BARN = (
     "My father built the barn on Mill Road in the spring of 1951 and every Saturday night that "
@@ -82,7 +83,7 @@ def fake_pdf(monkeypatch: pytest.MonkeyPatch) -> None:
 async def test_ingest_end_to_end_with_fakes(
     ctx: Ctx, halloran: dict[str, int], monkeypatch: pytest.MonkeyPatch, fake_pdf: None
 ) -> None:
-    ctx.elevenlabs.add(conversation("conv_a", [BARN, FLOOD], {"narrator_id": "1"}, "+15705550101"))
+    ctx.elevenlabs.add(conversation("conv_a", [BARN, FLOOD], signed_call(ctx, 1), "+15705550101"))
     ctx.pinecone.by_query = {FLOOD: [Hit("telling-5", 0.8, {"story_id": 10})]}
     ctx.jev.answers.update(
         {"privacy": 0.1, "retell_": 0.9, "two_versions_": 0.9, "route": ("weather", 0.9),
@@ -150,7 +151,7 @@ async def test_ingest_end_to_end_with_fakes(
 
 
 async def test_ingest_idempotent(ctx: Ctx, halloran: dict[str, int]) -> None:
-    ctx.elevenlabs.add(conversation("conv_b", [BARN], {"narrator_id": 1}))
+    ctx.elevenlabs.add(conversation("conv_b", [BARN], signed_call(ctx, 1)))
     ctx.jev.answers["privacy"] = 0.1
     ctx.ollama.queue(units(("The barn dance", 5)), [])
     first = await ingest.ingest_conversation(ctx, "conv_b")
@@ -164,7 +165,7 @@ async def test_ingest_idempotent(ctx: Ctx, halloran: dict[str, int]) -> None:
 
 
 async def test_ingest_resumes_mid_call_without_duplicates(ctx: Ctx, halloran: dict[str, int]) -> None:
-    ctx.elevenlabs.add(conversation("conv_c", [BARN, FLOOD], {"narrator_id": 1}))
+    ctx.elevenlabs.add(conversation("conv_c", [BARN, FLOOD], signed_call(ctx, 1)))
     ctx.pinecone.by_query = {FLOOD: [Hit("telling-5", 0.8, {"story_id": 10})]}
     ctx.jev.answers.update({"privacy": 0.1, "retell_": 0.6})
     ctx.ollama.queue(units(("The barn dance", 5), ("The flood again", 45)), [], "not json at all")
@@ -189,7 +190,7 @@ async def test_ingest_resumes_mid_call_without_duplicates(ctx: Ctx, halloran: di
 
 
 async def test_ingest_waits_for_unfinished_conversation(ctx: Ctx, halloran: dict[str, int]) -> None:
-    conv = conversation("conv_p", [BARN], {"narrator_id": 1})
+    conv = conversation("conv_p", [BARN], signed_call(ctx, 1))
     ctx.elevenlabs.add(Conversation(conv.id, conv.transcript, conv.dynamic_vars, None, "processing"))
     with pytest.raises(ingest.ConversationNotReady):
         await ingest.ingest_conversation(ctx, "conv_p")
@@ -229,7 +230,7 @@ async def test_caller_phone_matches_narrator(ctx: Ctx, halloran: dict[str, int])
 
 
 async def test_ask_creates_provisional_story_and_links_review(ctx: Ctx, halloran: dict[str, int]) -> None:
-    ctx.elevenlabs.add(conversation("conv_k", [FLOOD], {"narrator_id": 1}))
+    ctx.elevenlabs.add(conversation("conv_k", [FLOOD], signed_call(ctx, 1)))
     ctx.pinecone.by_query = {FLOOD: [Hit("telling-5", 0.8, {"story_id": 10})]}
     ctx.jev.answers.update({"privacy": 0.1, "retell_": 0.6})
     ctx.ollama.queue(units(("The flood again", 5)), [])
@@ -245,7 +246,7 @@ async def test_ask_creates_provisional_story_and_links_review(ctx: Ctx, halloran
 
 
 async def test_private_story_is_held_with_review(ctx: Ctx, halloran: dict[str, int]) -> None:
-    ctx.elevenlabs.add(conversation("conv_h", [BARN], {"narrator_id": 1}))
+    ctx.elevenlabs.add(conversation("conv_h", [BARN], signed_call(ctx, 1)))
     ctx.jev.answers["privacy"] = 0.8
     ctx.ollama.queue(units(("The barn dance", 5)), [])
     call_id = await ingest.ingest_conversation(ctx, "conv_h")
@@ -261,7 +262,7 @@ async def test_private_story_is_held_with_review(ctx: Ctx, halloran: dict[str, i
 
 async def test_merge_into_private_story_skips_gate(ctx: Ctx, halloran: dict[str, int]) -> None:
     ctx.conn.execute("UPDATE stories SET status='private' WHERE id=10")
-    ctx.elevenlabs.add(conversation("conv_m", [FLOOD], {"narrator_id": 2}))
+    ctx.elevenlabs.add(conversation("conv_m", [FLOOD], signed_call(ctx, 2)))
     ctx.pinecone.by_query = {FLOOD: [Hit("telling-5", 0.8, {"story_id": 10})]}
     ctx.jev.answers.update({"retell_": 0.95})
     ctx.ollama.queue(units(("The flood again", 5)), {"details": []}, [])
@@ -376,7 +377,7 @@ async def test_poll_without_agent_is_noop(ctx: Ctx) -> None:
 
 
 async def test_ingest_job_dispatch(ctx: Ctx, halloran: dict[str, int]) -> None:
-    ctx.elevenlabs.add(conversation("conv_j", [BARN], {"narrator_id": 1}))
+    ctx.elevenlabs.add(conversation("conv_j", [BARN], signed_call(ctx, 1)))
     ctx.jev.answers["privacy"] = 0.1
     ctx.ollama.queue(units(("The barn dance", 5)), [])
     jid = jobs.enqueue(ctx.conn, "ingest", {"conv_id": "conv_j"}, dedupe_key="ingest:conv_j")
@@ -384,3 +385,127 @@ async def test_ingest_job_dispatch(ctx: Ctx, halloran: dict[str, int]) -> None:
     assert ctx.conn.execute("SELECT status FROM jobs WHERE id=?", (jid,)).fetchone()[0] == "done"
     assert count(ctx.conn, "calls", "el_conversation_id='conv_j' AND status='ingested'") == 1
 
+
+
+def add_public_family(ctx: Ctx) -> None:
+    ctx.conn.execute(
+        "INSERT INTO families(id, slug, name, box_folder_id, pinecone_ns, public) "
+        "VALUES(2, 'guestbook', 'Guestbook', '0', 'guestbook', 1)"
+    )
+
+
+async def ingest_barn(ctx: Ctx, conv_id: str, dynamic_vars: dict[str, Any], caller: str | None = None) -> sqlite3.Row:
+    ctx.elevenlabs.add(conversation(conv_id, [BARN], dynamic_vars, caller))
+    ctx.jev.answers["privacy"] = 0.1
+    ctx.ollama.queue(units(("The barn dance", 5)), [])
+    call_id = await ingest.ingest_conversation(ctx, conv_id)
+    return ctx.conn.execute(
+        "SELECT n.* FROM calls c JOIN narrators n ON n.id = c.narrator_id WHERE c.id=?", (call_id,)
+    ).fetchone()
+
+
+async def test_ingest_ignores_client_narrator_id(ctx: Ctx, halloran: dict[str, int]) -> None:
+    add_public_family(ctx)
+    narrator = await ingest_barn(ctx, "conv_x", {"narrator_id": 1, "direction": "outbound"})
+    assert (narrator["name"], narrator["relation"], narrator["family_id"]) == ("Guest", "guest", 2)
+    call = ctx.conn.execute("SELECT direction FROM calls WHERE el_conversation_id='conv_x'").fetchone()
+    assert call["direction"] == "browser"
+    assert count(ctx.conn, "stories", "family_id=1") == 1
+
+
+async def test_ingest_trusts_signed_call_token(ctx: Ctx, halloran: dict[str, int]) -> None:
+    narrator = await ingest_barn(ctx, "conv_s", signed_call(ctx, 2))
+    assert narrator["id"] == 2
+    assert count(ctx.conn, "narrators") == 2
+
+
+async def test_signed_token_wins_over_caller_phone(ctx: Ctx, halloran: dict[str, int]) -> None:
+    narrator = await ingest_barn(ctx, "conv_t", signed_call(ctx, 2), caller="+15705550101")
+    assert narrator["id"] == 2
+
+
+@pytest.mark.parametrize("variant", ["none", "forged", "expired", "unknown_narrator"])
+async def test_browser_call_without_token_is_guest(
+    ctx: Ctx, halloran: dict[str, int], clock: FakeClock, variant: str
+) -> None:
+    add_public_family(ctx)
+    now = int(clock.now.timestamp())
+    tokens = {
+        "none": {},
+        "forged": {"ibid_call": calltoken.issue("not-the-secret", 1, now)},
+        "expired": {"ibid_call": calltoken.issue(ctx.secrets.init, 1, now - 8 * 24 * 3600)},
+        "unknown_narrator": {"ibid_call": calltoken.issue(ctx.secrets.init, 99, now)},
+    }
+    narrator = await ingest_barn(ctx, f"conv_{variant}", tokens[variant])
+    assert (narrator["relation"], narrator["family_id"]) == ("guest", 2)
+
+
+async def test_ask_with_private_candidate_creates_private_story(ctx: Ctx, halloran: dict[str, int]) -> None:
+    ctx.conn.execute("UPDATE stories SET status='private' WHERE id=10")
+    ctx.elevenlabs.add(conversation("conv_q", [FLOOD], signed_call(ctx, 1)))
+    ctx.pinecone.by_query = {FLOOD: [Hit("telling-5", 0.8, {"story_id": 10})]}
+    ctx.jev.answers.update({"retell_": 0.6})
+    ctx.ollama.queue(units(("The flood again", 5)), [])
+    call_id = await ingest.ingest_conversation(ctx, "conv_q")
+    story = ctx.conn.execute("SELECT * FROM stories WHERE created_call_id=?", (call_id,)).fetchone()
+    assert story["status"] == "private"
+    assert count(ctx.conn, "decisions", "kind='privacy'") == 0
+    privacy = ctx.conn.execute("SELECT * FROM reviews WHERE box_line_key LIKE 'privacy-%'").fetchone()
+    assert privacy["candidate_story_id"] == story["id"] and privacy["status"] == "open"
+    assert privacy["prompt"] == 'Keep "The flood again" out of the family book? (p=1.00)'
+    assert privacy["box_line_key"] == f"privacy-story-{story['id']}"
+    ask = ctx.conn.execute("SELECT * FROM reviews WHERE box_line_key LIKE 'review-%'").fetchone()
+    assert ask["candidate_story_id"] == 10 and ask["telling_id"] is not None
+
+
+async def test_ask_with_private_candidate_inherits_its_privacy_p(ctx: Ctx, halloran: dict[str, int]) -> None:
+    cur = ctx.conn.execute(
+        "INSERT INTO decisions(kind, subject_type, subject_id, p, action) VALUES('privacy', 'story', 10, 0.73, 'hold')"
+    )
+    ctx.conn.execute(
+        "INSERT INTO reviews(decision_id, prompt, box_line_key, status, candidate_story_id) VALUES(?, 'k', ?, 'open', 10)",
+        (cur.lastrowid, f"privacy-{cur.lastrowid}"),
+    )
+    ctx.conn.execute("UPDATE stories SET status='private' WHERE id=10")
+    ctx.elevenlabs.add(conversation("conv_q2", [FLOOD], signed_call(ctx, 1)))
+    ctx.pinecone.by_query = {FLOOD: [Hit("telling-5", 0.8, {"story_id": 10})]}
+    ctx.jev.answers.update({"retell_": 0.6})
+    ctx.ollama.queue(units(("The flood again", 5)), [])
+    await ingest.ingest_conversation(ctx, "conv_q2")
+    prompts = [r["prompt"] for r in ctx.conn.execute("SELECT prompt FROM reviews WHERE box_line_key LIKE 'privacy-story-%'")]
+    assert prompts == ['Keep "The flood again" out of the family book? (p=0.73)']
+
+
+async def test_ask_gate_sees_candidate_tellings(ctx: Ctx, halloran: dict[str, int]) -> None:
+    ctx.elevenlabs.add(conversation("conv_g2", [FLOOD], signed_call(ctx, 1)))
+    ctx.pinecone.by_query = {FLOOD: [Hit("telling-5", 0.8, {"story_id": 10})]}
+    ctx.jev.answers.update({"privacy": 0.1, "retell_": 0.6})
+    ctx.ollama.queue(units(("The flood again", 5)), [])
+    await ingest.ingest_conversation(ctx, "conv_g2")
+    gate = next(c for c in ctx.jev.calls if "privacy" in c["questions"])
+    assert JUNE_FLOOD in gate["state"]["text"] and FLOOD in gate["state"]["text"]
+    assert gate["state"]["title"] == "The flood again"
+
+
+async def test_research_skips_private_story(
+    ctx: Ctx, halloran: dict[str, int], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    ctx.conn.execute("UPDATE stories SET status='private' WHERE id=10")
+    ctx.conn.execute(
+        "INSERT INTO claims(id, story_id, telling_id, text, kind, when_text, where_text, status) "
+        "VALUES(1, 10, 5, 'It rained 80 mm', 'weather', '1955-08-18', 'Stroudsburg, PA', 'pending')"
+    )
+
+    async def must_not_run(claim: Claim, deps: SourceDeps) -> list[Found]:
+        raise AssertionError("a private story's claim reached an external source")
+
+    monkeypatch.setitem(LOOKUPS, "weather", must_not_run)
+    await ingest.research(ctx, 1)
+    claim = ctx.conn.execute("SELECT * FROM claims WHERE id=1").fetchone()
+    assert (claim["status"], claim["route"]) == ("skipped_private", None)
+    assert ctx.jev.calls == [] and count(ctx.conn, "decisions") == 0
+    assert count(ctx.conn, "evidence") == 0 and count(ctx.conn, "jobs") == 0
+    ctx.conn.execute("UPDATE stories SET status='active' WHERE id=10")
+    ctx.jev.answers["route"] = ("skip", 0.9)
+    await ingest.research(ctx, 1)
+    assert ctx.conn.execute("SELECT status FROM claims WHERE id=1").fetchone()[0] == "skipped"

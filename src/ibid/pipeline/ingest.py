@@ -4,7 +4,7 @@ import re
 import sqlite3
 from dataclasses import asdict
 
-from ibid import db, jobs
+from ibid import calltoken, db, jobs
 from ibid.context import Ctx
 from ibid.db import transaction
 from ibid.gateway import GatewayError
@@ -23,7 +23,8 @@ FINISHED = frozenset({"done", "failed"})
 GUEST_NAME = "Guest"
 GUEST_RELATION = "guest"
 EARLIER_TELLINGS = 5
-DIRECTIONS = ("inbound", "outbound", "browser")
+PHONE_DIRECTIONS = ("inbound", "outbound")
+CALL_TOKEN_VAR = "ibid_call"
 AGENT_KEY = "elevenlabs.agent_id"
 POLL_MARK_KEY = "poll.since_unix"
 _SAFE_ID = re.compile(r"^[A-Za-z0-9_-]{1,128}$")
@@ -46,18 +47,23 @@ def _phone(number: str | None) -> str:
 
 
 def _direction(conv: Conversation) -> str:
+    if not conv.caller:
+        return "browser"
     given = conv.dynamic_vars.get("direction")
-    if isinstance(given, str) and given in DIRECTIONS:
-        return given
-    return "inbound" if conv.caller else "browser"
+    return given if isinstance(given, str) and given in PHONE_DIRECTIONS else "inbound"
 
 
-def _resolve_narrator(conn: sqlite3.Connection, conv: Conversation) -> int:
-    raw = conv.dynamic_vars.get("narrator_id")
-    if raw is not None and str(raw).strip().isdigit():
-        nid = int(str(raw).strip())
-        if conn.execute("SELECT 1 FROM narrators WHERE id=?", (nid,)).fetchone():
+def _resolve_narrator(conn: sqlite3.Connection, conv: Conversation, secret: str, now: int) -> int:
+    """Signed call token, else caller ID on a phone call, else a guest of the public family.
+
+    Plain dynamic variables are client-controlled on browser calls, so only a token Ibid signed counts.
+    """
+    token = conv.dynamic_vars.get(CALL_TOKEN_VAR)
+    if token is not None:
+        nid = calltoken.verify(secret, token, now) if isinstance(token, str) else None
+        if nid is not None and conn.execute("SELECT 1 FROM narrators WHERE id=?", (nid,)).fetchone():
             return nid
+        log.warning("ignoring a call token that did not verify")
     phone = _phone(conv.caller)
     if phone:
         for r in conn.execute(
@@ -93,18 +99,20 @@ async def _save_files(ctx: Ctx, conv_id: str, conv: Conversation) -> tuple[str, 
 
 
 def _open_call(
-    conn: sqlite3.Connection,
+    ctx: Ctx,
     conv_id: str,
     conv: Conversation,
     existing: sqlite3.Row | None,
     transcript_path: str,
     audio_path: str | None,
 ) -> int:
+    conn = ctx.conn
     with transaction(conn):
         if existing is not None and existing["narrator_id"] is not None:
             narrator_id = int(existing["narrator_id"])
         else:
-            narrator_id = _resolve_narrator(conn, conv)
+            now = int(ctx.clock().timestamp())
+            narrator_id = _resolve_narrator(conn, conv, ctx.secrets.init, now)
         if existing is None:
             cur = conn.execute(
                 "INSERT INTO calls(narrator_id, el_conversation_id, direction, status, transcript_path, audio_path) "
@@ -127,6 +135,24 @@ def _call_narrator(conn: sqlite3.Connection, call_id: int) -> Narrator:
 def _saved_units(conn: sqlite3.Connection, call_id: int) -> list[StoryUnit] | None:
     raw = db.kv_get(conn, _units_key(call_id))
     return None if raw is None else [StoryUnit(**u) for u in json.loads(raw)]
+
+
+def _privacy_prompt(title: str, p: float) -> str:
+    return f'Keep "{title}" out of the family book? (p={p:.2f})'
+
+
+def _held_p(conn: sqlite3.Connection, story_id: int) -> float:
+    """p of the privacy decision that held a story; 1.0 when it was held without one."""
+    row = conn.execute(
+        "SELECT d.p FROM reviews r JOIN decisions d ON d.id = r.decision_id WHERE r.candidate_story_id=? "
+        "AND r.box_line_key LIKE 'privacy-%' AND d.p IS NOT NULL ORDER BY r.id DESC LIMIT 1",
+        (story_id,),
+    ).fetchone()
+    return 1.0 if row is None else float(row[0])
+
+
+def _telling_texts(conn: sqlite3.Connection, story_id: int) -> list[str]:
+    return [r[0] for r in conn.execute("SELECT text FROM tellings WHERE story_id=? ORDER BY id", (story_id,))]
 
 
 def _drop_orphan_reviews(conn: sqlite3.Connection, call_id: int) -> None:
@@ -155,7 +181,7 @@ async def ingest_conversation(ctx: Ctx, conv_id: str) -> int:
         if resuming:
             call_id = int(row["id"])
         else:
-            call_id = _open_call(conn, conv_id, conv, row, transcript_path, audio_path)
+            call_id = _open_call(ctx, conv_id, conv, row, transcript_path, audio_path)
             await ctx.checkpoint(f"before:ingest:{call_id}")
         units = await segment.split(
             ctx.ollama, ctx.settings.models.extract, conv.transcript, _call_narrator(conn, call_id)
@@ -200,7 +226,15 @@ async def _ingest_unit(
     disagreements: list[retell.Disagreement] = []
     other_telling: int | None = None
     title, status, combined = unit.title, "active", unit.text
-    if decision.kind == "merge":
+    inherited_p: float | None = None
+    if decision.kind == "ask":
+        assert decision.candidate_story_id is not None
+        candidate = load_story(conn, decision.candidate_story_id)
+        if candidate.status == "private":
+            status, inherited_p = "private", _held_p(conn, candidate.id)
+        else:
+            combined = "\n\n".join([*_telling_texts(conn, candidate.id), unit.text])
+    elif decision.kind == "merge":
         assert decision.story_id is not None
         story = load_story(conn, decision.story_id)
         existing_id, title, status = story.id, story.title, story.status
@@ -230,8 +264,8 @@ async def _ingest_unit(
     with transaction(conn):
         if existing_id is None:
             cur = conn.execute(
-                "INSERT INTO stories(family_id, title, status, created_call_id) VALUES(?,?,'active',?)",
-                (family.id, title, call_id),
+                "INSERT INTO stories(family_id, title, status, created_call_id) VALUES(?,?,?,?)",
+                (family.id, title, status, call_id),
             )
             story_id = int(cur.lastrowid or 0)
         else:
@@ -262,13 +296,14 @@ async def _ingest_unit(
                 conn.execute(
                     "INSERT INTO reviews(decision_id, prompt, box_line_key, status, candidate_story_id) "
                     "VALUES(?,?,?,'open',?)",
-                    (
-                        gate.decision_id,
-                        f'Keep "{title}" out of the family book? (p={gate.p:.2f})',
-                        f"privacy-{gate.decision_id}",
-                        story_id,
-                    ),
+                    (gate.decision_id, _privacy_prompt(title, gate.p), f"privacy-{gate.decision_id}", story_id),
                 )
+        if inherited_p is not None:
+            conn.execute(
+                "INSERT INTO reviews(decision_id, prompt, box_line_key, status, candidate_story_id) "
+                "VALUES(NULL,?,?,'open',?)",
+                (_privacy_prompt(title, inherited_p), f"privacy-story-{story_id}", story_id),
+            )
         for d in drafts:
             cur = conn.execute(
                 "INSERT INTO claims(story_id, telling_id, text, kind, when_text, where_text, status) "
@@ -286,6 +321,9 @@ async def research(ctx: Ctx, claim_id: int) -> None:
     conn = ctx.conn
     claim = load_claim(conn, claim_id)
     if claim.status in ("done", "skipped"):
+        return
+    if load_story(conn, claim.story_id).status == "private":
+        conn.execute("UPDATE claims SET status='skipped_private' WHERE id=?", (claim_id,))
         return
     subject = ("claim", claim_id)
     if claim.route is None or claim.route_p is None:
