@@ -53,3 +53,41 @@ def test_cloudflare_challenge_detection() -> None:
     assert smoke.is_challenge(403, {"cf-mitigated": "challenge"}, "")
     assert smoke.is_challenge(503, {}, "<title>Just a moment...</title>")
     assert not smoke.is_challenge(200, {}, "{}")
+
+
+class FakeGw:
+    def __init__(self) -> None:
+        self.requests: list[tuple[str, str, str]] = []
+        self.fail_delete = False
+
+    async def request(self, provider: str, method: str, path: str, **_: Any) -> Any:
+        self.requests.append((provider, method, path))
+        if self.fail_delete and path.endswith("/delete"):
+            raise GatewayError(provider, 404, "no such route")
+        return None
+
+
+async def test_smoke_write_cleans_up_pinecone_and_reuses_one_box_file(tmp_path: Path) -> None:
+    from ibid.providers.pinecone import Hit
+    from tests.fakes import FakeBox, FakePinecone, make_ctx
+    from ibid import db
+
+    conn = db.connect(tmp_path / "x.db")
+    ctx = make_ctx(conn, tmp_path)
+    ctx.gw = FakeGw()  # type: ignore[assignment]
+    ctx.pinecone = FakePinecone(hits=[Hit("smoke-1", 0.9)])  # type: ignore[assignment]
+    box = FakeBox()
+    ctx.box = box  # type: ignore[assignment]
+    for _ in range(2):
+        checks = [c for c in smoke.build_checks(ctx, None, True) if c.provider in ("pinecone", "box")]  # type: ignore[arg-type]
+        results = await smoke.run_checks(checks)
+        assert [r.status for r in results] == ["ok", "ok"], [r.error for r in results]
+    assert len([f for f in box.files.values() if f["name"] == "ibid-smoke.md"]) == 1
+    assert len(box.folders) == 2
+    deletes = [r for r in ctx.gw.requests if r[2].endswith("/delete")]  # type: ignore[attr-defined]
+    assert len(deletes) == 2 and "namespaces/smoke/" in deletes[0][2]
+
+    ctx.gw.fail_delete = True  # type: ignore[attr-defined]
+    results = await smoke.run_checks([c for c in smoke.build_checks(ctx, None, True) if c.provider == "pinecone"])  # type: ignore[arg-type]
+    assert results[0].status == "ok" and "cleanup" in results[0].note
+    conn.close()

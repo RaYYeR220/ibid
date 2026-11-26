@@ -32,6 +32,24 @@ def subject_family(alias: str) -> str:
     return SUBJECT_FAMILY.format(a=alias)
 
 
+PRIVATE_SUBJECT = """(
+  ({a}.subject_type='story' AND EXISTS (SELECT 1 FROM stories s WHERE s.id={a}.subject_id AND s.status != 'active'))
+  OR ({a}.subject_type='claim' AND EXISTS (SELECT 1 FROM claims c JOIN stories s ON s.id=c.story_id
+        WHERE c.id={a}.subject_id AND s.status != 'active'))
+  OR ({a}.subject_type='call' AND EXISTS (SELECT 1 FROM tellings t JOIN stories s ON s.id=t.story_id
+        WHERE t.call_id={a}.subject_id AND s.status != 'active'))
+  OR ({a}.subject_type='review' AND EXISTS (SELECT 1 FROM reviews r
+        LEFT JOIN tellings t ON t.id=r.telling_id LEFT JOIN stories ts ON ts.id=t.story_id
+        LEFT JOIN stories cs ON cs.id=r.candidate_story_id
+        WHERE r.id={a}.subject_id AND (ts.status != 'active' OR cs.status != 'active')))
+)"""
+
+
+def private_subject(alias: str) -> str:
+    """SQL: the decision's subject is, or hangs off, a story that is not active (private, merged)."""
+    return PRIVATE_SUBJECT.format(a=alias)
+
+
 def is_admin(request: Request) -> bool:
     return authorized(request, ctx_of(request).secrets.admin)
 
@@ -54,7 +72,14 @@ def story_filter(admin: bool) -> str:
 
 
 def open_reviews(conn: sqlite3.Connection, family_id: int, admin: bool) -> list[sqlite3.Row]:
-    held = "" if admin else " AND (t.id IS NULL OR ts.status='active')"
+    held = (
+        ""
+        if admin
+        else " AND COALESCE(r.box_line_key, '') NOT LIKE 'privacy-%'"
+        " AND (r.telling_id IS NULL OR ts.status='active')"
+        " AND (r.candidate_story_id IS NULL OR cs.status='active')"
+        f" AND (d.id IS NULL OR NOT {private_subject('d')})"
+    )
     rows: list[sqlite3.Row] = conn.execute(
         "SELECT r.id, r.prompt, d.p, "
         "COALESCE(ts.family_id, cs.family_id, " + subject_family("d") + ") AS family_id "
@@ -174,16 +199,25 @@ async def story(request: Request, story_id: int) -> Response:
                 claim_ids,
             )
         ]
+    both_public = (
+        ""
+        if admin
+        else " AND (x.story_b IS NULL OR EXISTS (SELECT 1 FROM stories b JOIN families bf ON bf.id=b.family_id "
+        "WHERE b.id=x.story_b AND b.status='active' AND bf.public=1))"
+        " AND EXISTS (SELECT 1 FROM stories a JOIN families af ON af.id=a.family_id "
+        "WHERE a.id=x.story_a AND a.status='active' AND af.public=1)"
+    )
     disagreements = conn.execute(
-        "SELECT id, story_a, story_b, field, version_a, version_b, p FROM disagreements "
-        "WHERE story_a=? OR story_b=? ORDER BY id",
+        "SELECT x.id, x.story_a, x.story_b, x.field, x.version_a, x.version_b, x.p FROM disagreements x "
+        f"WHERE (x.story_a=? OR x.story_b=?){both_public} ORDER BY x.id",
         (story_id, story_id),
     ).fetchall()
     call_ids = sorted({int(t["call_id"]) for t in tellings if t["call_id"] is not None})
     subjects = [("story", story_id)] + [("claim", i) for i in claim_ids] + [("call", i) for i in call_ids]
     clause = " OR ".join("(subject_type=? AND subject_id=?)" for _ in subjects)
+    hide = "" if admin else f" AND NOT {private_subject('decisions')}"
     decisions = conn.execute(
-        f"SELECT id, kind, p, confidence, action FROM decisions WHERE {clause} ORDER BY id",
+        f"SELECT id, kind, p, confidence, action FROM decisions WHERE ({clause}){hide} ORDER BY id",
         [v for pair in subjects for v in pair],
     ).fetchall()
     return ok(

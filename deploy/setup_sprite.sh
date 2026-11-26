@@ -12,7 +12,8 @@ ENV_FILE=/data/ibid/ibid.env
 
 remote() { sprite exec -s "$NAME" --stdin -- sh -s; }
 
-if sprite list --json | grep -q "\"$NAME\""; then
+EXISTING="$(sprite list --json)"
+if grep -q "\"$NAME\"" <<<"$EXISTING"; then
   echo "sprite $NAME exists"
 else
   sprite create --skip-console "$NAME"
@@ -22,7 +23,9 @@ if [ "$VISIBILITY" = "--public" ] || { [ "$VISIBILITY" != "--private" ] && [ "$N
   sprite url update --auth public -s "$NAME"
 fi
 
-URL="$(sprite url -s "$NAME" | grep -Eo 'https://[^[:space:]]+' | head -n 1 || true)"
+URL_OUT="$(sprite url -s "$NAME")"
+URL="$(grep -Eo 'https://[^[:space:]]+' <<<"$URL_OUT" | head -n 1 || true)"
+VERSION="$(git -C "$HERE/.." rev-parse --short HEAD)"
 [ -n "$URL" ] || { echo "could not read the Sprite URL from 'sprite url -s $NAME'" >&2; exit 1; }
 echo "sprite URL: $URL"
 
@@ -45,8 +48,8 @@ SH
 remote <<SH
 set -eu
 touch $ENV_FILE
-keep="\$(grep -v '^IBID_DATA=\|^IBID_SPRITE_URL=' $ENV_FILE || true)"
-{ printf 'IBID_DATA=/data/ibid\nIBID_SPRITE_URL=%s\n' '$URL'; [ -z "\$keep" ] || printf '%s\n' "\$keep"; } > $ENV_FILE.tmp
+keep="\$(grep -v '^IBID_DATA=\|^IBID_SPRITE_URL=\|^IBID_VERSION=' $ENV_FILE || true)"
+{ printf 'IBID_DATA=/data/ibid\nIBID_SPRITE_URL=%s\nIBID_VERSION=%s\n' '$URL' '$VERSION'; [ -z "\$keep" ] || printf '%s\n' "\$keep"; } > $ENV_FILE.tmp
 mv $ENV_FILE.tmp $ENV_FILE
 chmod 600 $ENV_FILE
 SH

@@ -269,6 +269,23 @@ async def test_log_sink_takes_rows_off_the_connection(conn: sqlite3.Connection) 
     async with GatewayClient(conn=conn, ids={"box": "cid1"}, log_sink=rows.append) as gw:
         await gw.request("box", "get", "/x?q=secret")
     assert len(rows) == 1
-    provider, method, path, status, ms = rows[0]
+    provider, method, path, status, ms, family = rows[0]
+    assert family is None
     assert (provider, method, path, status) == ("box", "GET", "/x", 200) and ms >= 0
     assert conn.execute("SELECT COUNT(*) FROM gateway_log").fetchone()[0] == 0
+
+
+@respx.mock
+async def test_gateway_rows_stamped_with_current_family(conn: sqlite3.Connection) -> None:
+    from ibid.gateway import current_family
+
+    respx.get(f"{BOX}/x").respond(200)
+    async with GatewayClient(conn=conn, ids={"box": "cid1"}) as gw:
+        await gw.request("box", "get", "/x")
+        token = current_family.set(7)
+        try:
+            await gw.request("box", "get", "/x")
+        finally:
+            current_family.reset(token)
+    rows = conn.execute("SELECT family_id FROM gateway_log ORDER BY id").fetchall()
+    assert [r["family_id"] for r in rows] == [None, 7]

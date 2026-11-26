@@ -10,7 +10,7 @@ from fastapi import APIRouter, Request, Response
 from fastapi.responses import StreamingResponse
 
 from ibid.routes import error
-from ibid.voice.broadcast import Event, broadcaster
+from ibid.voice.broadcast import Event, TooManySubscribers, broadcaster
 
 router = APIRouter()
 HEARTBEAT_S = 15.0
@@ -24,7 +24,11 @@ def frame(event: Event) -> str:
 
 
 async def stream(ref: str) -> AsyncIterator[str]:
-    queue = broadcaster.subscribe(ref)
+    try:
+        queue = broadcaster.subscribe(ref)
+    except TooManySubscribers:
+        yield frame({"type": "end", "reason": "too many viewers"})
+        return
     started = time.monotonic()
     try:
         yield ": open\n\n"
@@ -47,4 +51,8 @@ async def stream(ref: str) -> AsyncIterator[str]:
 async def live(request: Request, ref: str = "") -> Response:
     if not _REF.match(ref):
         return error(400, "ref must be the 64-character hex ref of a call")
+    if not broadcaster.is_registered(ref):
+        return error(404, "no such live call")
+    if not broadcaster.has_room(ref):
+        return error(429, "too many viewers on this call right now")
     return StreamingResponse(stream(ref), media_type="text/event-stream", headers=HEADERS)

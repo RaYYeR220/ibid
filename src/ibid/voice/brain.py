@@ -12,6 +12,7 @@ from pydantic import BaseModel, ConfigDict
 
 from ibid import db, jobs
 from ibid.context import Ctx
+from ibid.gateway import current_family
 from ibid.voice import context, steer
 from ibid.voice.broadcast import broadcaster
 from ibid.voice.context import Caller, Queued, Recalled, TurnContext
@@ -194,6 +195,7 @@ async def reply(ctx: Ctx, req: ChatRequest) -> AsyncIterator[str]:
     try:
         _mark_activity(ctx)
         caller = context.resolve(ctx, parse_markers(req.messages).token)
+        current_family.set(caller.family.id if caller.family is not None else None)
         heard = context.spoken_turns(req.messages)
         if heard and heard[-1][0] == "user":
             _publish_turn(caller, "user", heard[-1][1])

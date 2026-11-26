@@ -1,6 +1,7 @@
 import json
 import sqlite3
 import time
+from contextvars import ContextVar
 from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
 from typing import Any
@@ -94,12 +95,16 @@ def parse_connections(payload: Any) -> dict[str, str]:
     return found
 
 
-LogRow = tuple[str, str, str, int, int]
+LogRow = tuple[str, str, str, int, int, int | None]
+
+# The family whose work a gateway call is part of (set per job by the worker and per turn by the brain);
+# None when it is not known, which keeps the row out of every anonymous view.
+current_family: ContextVar[int | None] = ContextVar("ibid_current_family", default=None)
 
 
 def write_log(conn: sqlite3.Connection, row: LogRow) -> None:
-    """One gateway_log row: provider, method, path without query string, status, ms."""
-    conn.execute("INSERT INTO gateway_log(provider, method, path, status, ms) VALUES(?,?,?,?,?)", row)
+    """One gateway_log row: provider, method, path without query string, status, ms, family."""
+    conn.execute("INSERT INTO gateway_log(provider, method, path, status, ms, family_id) VALUES(?,?,?,?,?,?)", row)
 
 
 class GatewayClient:
@@ -152,7 +157,7 @@ class GatewayClient:
 
     def _log(self, provider: str, method: str, path: str, status: int, started: float) -> None:
         ms = max(0, int((time.monotonic() - started) * 1000))
-        row: LogRow = (provider, method.upper(), path.split("?", 1)[0], status, ms)
+        row: LogRow = (provider, method.upper(), path.split("?", 1)[0], status, ms, current_family.get())
         try:
             if self.log_sink is not None:
                 self.log_sink(row)

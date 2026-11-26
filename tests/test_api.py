@@ -39,15 +39,17 @@ def seed_public(conn: sqlite3.Connection) -> None:
     conn.execute(
         "INSERT INTO calls(id, narrator_id, el_conversation_id, direction, status, started_at) VALUES"
         "(2, NULL, 'conv_guest', 'inbound', 'ingested', '2026-11-20T15:00:00Z'),"
-        "(3, NULL, 'conv_parked', 'inbound', 'parked', '2026-11-21T15:00:00Z')"
+        "(3, NULL, 'conv_parked', 'inbound', 'parked', '2026-11-21T15:00:00Z'),"
+        "(4, NULL, 'conv_g2', 'inbound', 'ingested', '2026-11-22T15:00:00Z')"
     )
     conn.execute(
         "INSERT INTO stories(id, family_id, title, summary, status, created_call_id) VALUES"
-        "(20, 2, 'Pie at the lake', 'a pie', 'active', 2),(21, 2, 'Secret tale', 's', 'private', 2)"
+        "(20, 2, 'Pie at the lake', 'a pie', 'active', 2),(21, 2, 'Secret tale', 's', 'private', 4),"
+        "(22, 2, 'Dock story', 'd', 'active', 2)"
     )
     conn.execute(
         "INSERT INTO tellings(id, story_id, call_id, narrator_id, text) VALUES"
-        "(6, 20, 2, NULL, 'We ate pie by the lake in August 1955.'),(7, 21, 2, NULL, 'Private words.')"
+        "(6, 20, 2, NULL, 'We ate pie by the lake in August 1955.'),(7, 21, 4, NULL, 'Private words.')"
     )
     conn.execute("INSERT INTO details(id, story_id, telling_id, text, source) VALUES(1, 20, 6, 'It was warm', 'agent')")
     conn.execute(
@@ -65,7 +67,9 @@ def seed_public(conn: sqlite3.Connection) -> None:
         "VALUES(1, 1, 1, 'supports', 0.9, 'Open-Meteo reports 80 mm.')"
     )
     conn.execute(
-        "INSERT INTO disagreements(id, story_a, field, version_a, version_b, p) VALUES(1, 20, 'count', 'two', 'three', 0.8)"
+        "INSERT INTO disagreements(id, story_a, story_b, field, version_a, version_b, p) VALUES"
+        "(1, 20, NULL, 'count', 'two', 'three', 0.8),(2, 20, 21, 'who', 'a', 'b', 0.8),"
+        "(3, 20, 10, 'where', 'a', 'b', 0.8),(4, 20, 22, 'when', 'a', 'b', 0.8)"
     )
     conn.execute(
         "INSERT INTO decisions(id, kind, subject_type, subject_id, request_json, response_json, p, confidence, action) VALUES"
@@ -74,20 +78,26 @@ def seed_public(conn: sqlite3.Connection) -> None:
         "(3, 'privacy', 'call', 2, '{}', '{}', 0.1, NULL, 'skip'),"
         "(4, 'privacy', 'call', 1, '{}', '{}', 0.2, NULL, 'skip'),"
         "(5, 'route', 'claim', 2, '{}', '{}', 0.7, NULL, 'auto'),"
-        "(6, 'identity', 'call', 3, '{}', '{}', 0.7, NULL, 'hold')"
+        "(6, 'identity', 'call', 3, '{}', '{}', 0.7, NULL, 'hold'),"
+        "(7, 'privacy', 'story', 21, '{}', '{}', 0.7, NULL, 'hold'),"
+        "(8, 'privacy', 'call', 4, '{}', '{}', 0.7, NULL, 'hold'),"
+        "(9, 'retell', 'review', 3, '{}', '{}', 0.7, NULL, 'ask')"
     )
     conn.execute(
-        "INSERT INTO reviews(id, decision_id, prompt, status, telling_id) VALUES"
-        "(1, 1, 'Same pie story? [ ] yes [ ] no', 'open', 6),(2, 2, 'Halloran review', 'open', 5),"
-        "(3, NULL, 'Keep Secret tale out?', 'open', 7)"
+        "INSERT INTO reviews(id, decision_id, prompt, box_line_key, status, telling_id, candidate_story_id) VALUES"
+        "(1, 1, 'Same pie story? [ ] yes [ ] no', NULL, 'open', 6, NULL),"
+        "(2, 2, 'Halloran review', NULL, 'open', 5, NULL),"
+        "(3, NULL, 'Keep Secret tale out of the book?', 'privacy-story-21', 'open', NULL, 21),"
+        "(4, NULL, 'Is this the same as Secret tale?', 'retell-6-21', 'open', 6, 21),"
+        "(5, NULL, 'Is this the same as Dock story?', 'retell-6-22', 'open', 6, 22)"
     )
     conn.execute(
-        "INSERT INTO gateway_log(provider, method, path, status, ms) VALUES"
-        "('ollama', 'POST', '/v1/chat/completions?key=SECRETKEY', 200, 40),"
-        "('box', 'GET', '/2.0/folders/0/items', 200, 20),"
-        "('pinecone', 'POST', '/indexes/i/records/namespaces/halloran/search', 200, 20),"
-        "('pinecone', 'POST', '/indexes/i/records/namespaces/guestbook/search', 200, 20),"
-        "('elevenlabs', 'GET', '/v1/convai/conversations/conv_old', 200, 20)"
+        "INSERT INTO gateway_log(provider, method, path, status, ms, family_id) VALUES"
+        "('ollama', 'POST', '/v1/chat/completions?key=SECRETKEY', 200, 40, 2),"
+        "('box', 'GET', '/2.0/folders/0/items', 200, 20, 1),"
+        "('pinecone', 'POST', '/indexes/i/records/namespaces/halloran/search', 200, 20, 1),"
+        "('pinecone', 'POST', '/indexes/i/records/namespaces/guestbook/search', 200, 20, 2),"
+        "('elevenlabs', 'GET', '/v1/convai/conversations/conv_old', 200, 20, NULL)"
     )
     db.kv_set(conn, "gateway.connection_ids", json.dumps({"ollama": "conn_abcdef123456", "box": "conn_zzzz999999"}))
     db.kv_set(conn, "wake.last_unix", "1700000000")
@@ -128,10 +138,10 @@ async def test_family_overview_shape(client: httpx.AsyncClient) -> None:
     assert body["narrators"] == [
         {"id": 5, "name": "Pat", "relation": "guest", "call_day": 6, "call_hour": 11, "tz": "America/New_York"}
     ]
-    assert body["counts"] == {"stories": 1, "tellings": 1, "footnotes": 1, "open_reviews": 1}
+    assert body["counts"] == {"stories": 2, "tellings": 1, "footnotes": 1, "open_reviews": 2}
     assert body["book"]["url"].endswith("/777")
     stories = (await get(client, "/api/families/guestbook/stories")).json()
-    assert [s["id"] for s in stories] == [20]
+    assert [s["id"] for s in stories] == [20, 22]
     assert stories[0]["tellings"] == 1 and stories[0]["footnotes"] == 1
     assert stories[0]["last_told"] == "2026-11-20T15:00:00Z"
     assert stories[0]["narrators"] == ["Guest"]
@@ -170,7 +180,7 @@ async def test_story_detail_shape(client: httpx.AsyncClient) -> None:
     assert body["footnotes"] == [
         {"id": 1, "claim_id": 1, "verdict": "supports", "p": 0.9, "text": "Open-Meteo reports 80 mm."}
     ]
-    assert body["disagreements"][0]["field"] == "count"
+    assert [d["id"] for d in body["disagreements"]] == [1, 4]
     kinds = {(d["kind"], d["p"], d["action"]) for d in body["decisions"]}
     assert ("route", 0.9, "auto") in kinds and ("privacy", 0.1, "skip") in kinds
     assert all(d["id"] != 2 for d in body["decisions"])
@@ -187,9 +197,9 @@ async def test_private_story_404_for_anonymous(client: httpx.AsyncClient) -> Non
 
 async def test_reviews(client: httpx.AsyncClient) -> None:
     anon = (await get(client, "/api/reviews?family=guestbook")).json()
-    assert [r["id"] for r in anon] == [1]
+    assert [r["id"] for r in anon] == [1, 5]
     assert anon[0]["prompt"].startswith("Same pie") and anon[0]["p"] == 0.9
-    assert [r["id"] for r in (await get(client, "/api/reviews")).json()] == [1]
+    assert [r["id"] for r in (await get(client, "/api/reviews")).json()] == [1, 5]
     full = (await get(client, "/api/reviews?family=halloran", admin=True)).json()
     assert [r["id"] for r in full] == [2]
 
@@ -198,8 +208,8 @@ async def test_ledgers_filtered_to_public_family(client: httpx.AsyncClient) -> N
     anon = (await get(client, "/api/ledger/decisions")).json()
     assert sorted(d["id"] for d in anon) == [1, 3]
     admin = (await get(client, "/api/ledger/decisions", admin=True)).json()
-    assert sorted(d["id"] for d in admin) == [1, 2, 3, 4, 5, 6]
-    assert [d["id"] for d in (await get(client, "/api/ledger/decisions?limit=1", admin=True)).json()] == [6]
+    assert sorted(d["id"] for d in admin) == list(range(1, 10))
+    assert [d["id"] for d in (await get(client, "/api/ledger/decisions?limit=1", admin=True)).json()] == [9]
     gw = (await get(client, "/api/ledger/gateway")).json()
     paths = {r["path"] for r in gw}
     assert "/2.0/folders/0/items" not in paths
@@ -219,7 +229,7 @@ async def test_ledger_hides_query_strings(client: httpx.AsyncClient) -> None:
 
 
 async def test_computer_endpoint_without_socket(client: httpx.AsyncClient) -> None:
-    body = (await get(client, "/api/computer")).json()
+    body = (await get(client, "/api/computer", admin=True)).json()
     assert body["checkpoints"] == []
     assert body["sprite"]["url"] is None
     assert body["jobs"]["by_status"] == {"done": 1, "failed": 1, "queued": 1}
@@ -228,6 +238,30 @@ async def test_computer_endpoint_without_socket(client: httpx.AsyncClient) -> No
     assert body["providers"] == ["box", "ollama"]
     assert "version" in body
     assert "conn_abcdef" not in json.dumps(body) and "boom" not in json.dumps(body)
+
+
+async def test_computer_anonymous_minimal(client: httpx.AsyncClient, ctx: Ctx, monkeypatch: pytest.MonkeyPatch) -> None:
+    from ibid import sprite
+
+    async def fake() -> list[sprite.CheckpointInfo]:
+        return [
+            sprite.CheckpointInfo("v1", "2026-11-01T00:00:00Z", "before:merge:12"),
+            sprite.CheckpointInfo("v3", "2026-11-03T00:00:00Z", "after-call:9"),
+            sprite.CheckpointInfo("v2", "2026-11-02T00:00:00Z", None),
+        ]
+
+    monkeypatch.setattr(sprite, "list_checkpoints", fake)
+    body = (await get(client, "/api/computer")).json()
+    times = ["2026-11-03T00:00:00Z", "2026-11-02T00:00:00Z", "2026-11-01T00:00:00Z"]
+    assert body["checkpoints"] == {"count": 3, "times": times}
+    assert body["jobs"] == {"queued_or_running": 1}
+    assert "last_brain_activity_unix" not in body and "before:merge" not in json.dumps(body)
+    assert body["providers"] == ["box", "ollama"] and "version" in body
+    ctx.conn.execute("INSERT INTO jobs(kind, status) VALUES('book','queued')")
+    assert (await get(client, "/api/computer")).json()["jobs"] == {"queued_or_running": 1}
+    full = (await get(client, "/api/computer", admin=True)).json()
+    assert full["jobs"]["by_status"]["queued"] == 2
+    assert [c["id"] for c in full["checkpoints"]] == ["v3", "v2", "v1"]
 
 
 async def test_no_phone_or_token_in_any_response(client: httpx.AsyncClient) -> None:
@@ -284,3 +318,44 @@ async def test_spa_fallback_and_placeholder(ctx: Ctx, tmp_path: Path, monkeypatc
     assert "root:" not in (await fetch(app, "/..%2f..%2fetc/passwd")).text
     if ctx.writer is not None:
         ctx.writer.close()
+
+
+async def test_anonymous_never_sees_privacy_reviews(client: httpx.AsyncClient) -> None:
+    for path in ("/api/reviews?family=guestbook", "/api/reviews"):
+        assert "Secret tale" not in (await get(client, path)).text
+    assert 3 not in [r["id"] for r in (await get(client, "/api/reviews")).json()]
+    admin = [r["id"] for r in (await get(client, "/api/reviews?family=guestbook", admin=True)).json()]
+    assert 3 in admin
+
+
+async def test_anonymous_ask_review_hidden_when_candidate_private(client: httpx.AsyncClient) -> None:
+    ids = [r["id"] for r in (await get(client, "/api/reviews?family=guestbook")).json()]
+    assert 4 not in ids and 5 in ids
+
+
+async def test_open_reviews_count_matches_filtered_list(client: httpx.AsyncClient) -> None:
+    listed = (await get(client, "/api/reviews?family=guestbook")).json()
+    counts = (await get(client, "/api/families/guestbook")).json()["counts"]
+    assert counts["open_reviews"] == len(listed) == 2
+    admin_counts = (await get(client, "/api/families/guestbook", admin=True)).json()["counts"]
+    assert admin_counts["open_reviews"] == 4
+
+
+async def test_anonymous_disagreement_with_private_side_hidden(client: httpx.AsyncClient) -> None:
+    ids = [d["id"] for d in (await get(client, "/api/stories/20")).json()["disagreements"]]
+    assert ids == [1, 4]
+    full = [d["id"] for d in (await get(client, "/api/stories/20", admin=True)).json()["disagreements"]]
+    assert full == [1, 2, 3, 4]
+
+
+async def test_anonymous_decisions_exclude_private_story_subjects(client: httpx.AsyncClient) -> None:
+    ids = {d["id"] for d in (await get(client, "/api/ledger/decisions")).json()}
+    assert ids == {1, 3}
+    detail = {d["id"] for d in (await get(client, "/api/stories/20")).json()["decisions"]}
+    assert 8 not in detail
+
+
+async def test_anonymous_gateway_ledger_hides_private_and_unattributed(client: httpx.AsyncClient) -> None:
+    rows = (await get(client, "/api/ledger/gateway")).json()
+    assert {r["path"] for r in rows} == {"/v1/chat/completions", "/indexes/i/records/namespaces/guestbook/search"}
+    assert len((await get(client, "/api/ledger/gateway", admin=True)).json()) == 5

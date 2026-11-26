@@ -12,7 +12,7 @@ import httpx
 from ibid import boxsync, db, jobs
 from ibid.config import get_settings, load_secrets
 from ibid.context import Ctx, build_ctx
-from ibid.gateway import GatewayClient, GatewayError
+from ibid.gateway import GatewayClient, GatewayError, current_family
 from ibid.pipeline import ingest, publishing
 from ibid.pipeline.rows import load_family
 from ibid.sprite import KeepAwake
@@ -88,11 +88,39 @@ class Outcome:
     retry_in_s: int | None = None
 
 
+FAMILY_OF = {
+    "family_id": "SELECT id FROM families WHERE id=?",
+    "narrator_id": "SELECT family_id FROM narrators WHERE id=?",
+    "story_id": "SELECT family_id FROM stories WHERE id=?",
+    "claim_id": "SELECT s.family_id FROM claims c JOIN stories s ON s.id=c.story_id WHERE c.id=?",
+    "conv_id": (
+        "SELECT COALESCE(n.family_id, CASE WHEN c.narrator_id IS NULL AND c.status != 'parked' THEN "
+        "(SELECT id FROM families WHERE public=1 ORDER BY id LIMIT 1) END) "
+        "FROM calls c LEFT JOIN narrators n ON n.id=c.narrator_id WHERE c.el_conversation_id=?"
+    ),
+}
+
+
+def job_family(conn: sqlite3.Connection, payload: dict[str, Any]) -> int | None:
+    """The family a job works for, for the connector log; None when the payload does not say."""
+    for key, sql in FAMILY_OF.items():
+        value = payload.get(key)
+        if value is None:
+            continue
+        try:
+            row = conn.execute(sql, (value,)).fetchone()
+        except sqlite3.Error:
+            return None
+        return None if row is None or row[0] is None else int(row[0])
+    return None
+
+
 async def execute(ctx: Ctx, job: jobs.Job, handlers: dict[str, Handler] | None = None) -> Outcome:
     table = HANDLERS if handlers is None else handlers
     handler = table.get(job.kind)
     if handler is None:
         return Outcome(job.id, f"unknown job kind {job.kind!r}", None)
+    marker = current_family.set(job_family(ctx.conn, job.payload))
     try:
         await handler(ctx, job.payload)
     except Exception as exc:
@@ -101,6 +129,8 @@ async def execute(ctx: Ctx, job: jobs.Job, handlers: dict[str, Handler] | None =
         error = jobs.describe(exc)
         log.warning("job %s (%s) attempt %s failed: %s", job.id, job.kind, job.attempts, error)
         return Outcome(job.id, error, RETRY_STEP_S * job.attempts)
+    finally:
+        current_family.reset(marker)
     return Outcome(job.id)
 
 

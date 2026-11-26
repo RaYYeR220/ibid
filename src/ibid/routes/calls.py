@@ -5,10 +5,11 @@ import logging
 from fastapi import APIRouter, Request, Response
 from fastapi.responses import JSONResponse
 
-from ibid import db
+from ibid import calltoken, db
 from ibid.gateway import GatewayError
 from ibid.routes import NO_STORE, ctx_of, error
 from ibid.voice import calls
+from ibid.voice.broadcast import broadcaster
 
 log = logging.getLogger(__name__)
 
@@ -48,4 +49,9 @@ async def session(request: Request) -> Response:
         log.warning("signed url failed: %s %s", exc.provider, exc.status)
         return error(502, "could not open a voice session")
     limiter.spend()
+    token = body.get("dynamic_variables", {}).get("ibid_call")
+    if token:
+        ref = calltoken.ref(token)
+        broadcaster.register(ref)
+        body = {**body, "call_ref": ref}
     return JSONResponse(body, headers=NO_STORE)

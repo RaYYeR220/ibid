@@ -3,7 +3,9 @@
     uv run python scripts/smoke.py [--write]
 
 Prints provider | check | status | ms | note for each check. Without --write nothing is created at a provider
-(Pinecone upsert and Box upload are skipped). Connection ids and long hex strings are masked to their last four
+(Pinecone upsert and Box upload are skipped), except that ensure_index may create the Pinecone index if it is
+missing. With --write the Pinecone record is deleted again afterwards (best effort), and Box, which the
+connector does not let us delete from, reuses one fixed folder and file (new versions only). Connection ids and long hex strings are masked to their last four
 characters. Exit code 1 when a required check fails."""
 
 import argparse
@@ -29,6 +31,7 @@ STROUDSBURG = (40.9865, -75.1946)
 EXPECTED_MM = 80.1
 LOC_URL = "https://www.loc.gov/collections/chronicling-america/"
 SMOKE_NS = "smoke"
+SMOKE_RECORD = "smoke-1"
 SMOKE_FOLDER = "Ibid smoke"
 SMOKE_FILE = "ibid-smoke.md"
 PINECONE_TRIES = 6
@@ -112,6 +115,21 @@ def is_challenge(status: int, headers: Mapping[str, str], body: str) -> bool:
     return status in (403, 429, 503) and ("just a moment" in body.lower() or "cf-chl" in body.lower())
 
 
+async def _delete_record(gw: GatewayClient, index: str) -> str:
+    """Best effort: the smoke record has a fixed id in its own namespace, so a failed delete leaves one row."""
+    try:
+        await gw.request(
+            "pinecone",
+            "POST",
+            f"/indexes/{index}/records/namespaces/{SMOKE_NS}/delete",
+            json={"ids": [SMOKE_RECORD]},
+            headers={"X-Pinecone-API-Version": "2025-04"},
+        )
+    except GatewayError as exc:
+        return f"cleanup skipped ({exc.status}); record {SMOKE_RECORD} stays in namespace '{SMOKE_NS}'"
+    return f"cleanup: deleted {SMOKE_RECORD}"
+
+
 def build_checks(ctx: Ctx, http: httpx.AsyncClient, write: bool) -> list[Check]:
     gw = ctx.gw
     assert gw is not None
@@ -141,10 +159,11 @@ def build_checks(ctx: Ctx, http: httpx.AsyncClient, write: bool) -> list[Check]:
 
     async def pinecone() -> str:
         await ctx.pinecone.ensure_index()
+        index = ctx.settings.pinecone_index
         if not write:
-            return f"index {ctx.pinecone.index} present (read-only; --write adds upsert+search)"
+            return f"index {index} present (read-only; --write adds upsert+search)"
         record = {
-            "_id": "smoke-1",
+            "_id": SMOKE_RECORD,
             "text": "The creek took the old bridge in the August flood.",
             "story_id": 0,
             "telling_id": 0,
@@ -152,12 +171,19 @@ def build_checks(ctx: Ctx, http: httpx.AsyncClient, write: bool) -> list[Check]:
             "family_id": 0,
         }
         await ctx.pinecone.upsert(SMOKE_NS, [record])
-        for _ in range(PINECONE_TRIES):
-            hits = await ctx.pinecone.search(SMOKE_NS, "flood that destroyed a bridge", top_k=1, rerank=False)
-            if hits:
-                return f"upsert + search round trip ok (top hit {hits[0].id}, score {hits[0].score:.2f})"
-            await asyncio.sleep(PINECONE_WAIT_S)
-        raise RuntimeError("upserted record not searchable after retries")
+        found = ""
+        try:
+            for _ in range(PINECONE_TRIES):
+                hits = await ctx.pinecone.search(SMOKE_NS, "flood that destroyed a bridge", top_k=1, rerank=False)
+                if hits:
+                    found = f"upsert + search round trip ok (top hit {hits[0].id}, score {hits[0].score:.2f})"
+                    break
+                await asyncio.sleep(PINECONE_WAIT_S)
+        finally:
+            cleanup = await _delete_record(gw, index)
+        if not found:
+            raise RuntimeError(f"upserted record not searchable after retries; {cleanup}")
+        return f"{found}; {cleanup}"
 
     async def box() -> str:
         items = await ctx.box.list_folder("0")

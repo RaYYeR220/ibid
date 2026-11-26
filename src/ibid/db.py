@@ -193,6 +193,7 @@ ADDED_COLUMNS: dict[str, dict[str, str]] = {
     "details": {"source": "TEXT NOT NULL DEFAULT 'agent' CHECK (source IN ('agent','family'))"},
     "jobs": {"dedupe_key": "TEXT"},
     "narrators": {"phone_verified_at": "TEXT"},
+    "gateway_log": {"family_id": "INTEGER"},
 }
 INDEXES = """
 CREATE INDEX IF NOT EXISTS jobs_ready ON jobs(status, run_after);

@@ -40,7 +40,7 @@ def _default_data_dir() -> Path:
 class Settings(BaseSettings):
     model_config = SettingsConfigDict(env_prefix="IBID_", env_nested_delimiter="__", populate_by_name=True)
 
-    data_dir: Path = Field(default_factory=_default_data_dir, validation_alias=AliasChoices("IBID_DATA", "IBID_DATA_DIR", "data_dir"))
+    data_dir: Path = Field(default_factory=_default_data_dir, validation_alias=AliasChoices("IBID_DATA", "IBID_DATA_DIR"))
     sprite_url: str = ""
     models: Models = Models()
     thresholds: Thresholds = Thresholds()
