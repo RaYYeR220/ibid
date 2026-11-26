@@ -1,0 +1,366 @@
+import json
+import logging
+import re
+import sqlite3
+from dataclasses import asdict
+
+from ibid import db, jobs
+from ibid.context import Ctx
+from ibid.db import transaction
+from ibid.gateway import GatewayError
+from ibid.models import Family, Narrator
+from ibid.pipeline import claims, memory, privacy, retell, route, segment, verify
+from ibid.pipeline.rows import load_claim, load_family, load_narrator, load_story, teller_name
+from ibid.pipeline.segment import StoryUnit
+from ibid.providers.elevenlabs import Conversation
+
+log = logging.getLogger(__name__)
+
+INGESTING = "ingesting"
+INGESTED = "ingested"
+NOT_READY = frozenset({"initiated", "in-progress", "processing"})
+FINISHED = frozenset({"done", "failed"})
+GUEST_NAME = "Guest"
+GUEST_RELATION = "guest"
+EARLIER_TELLINGS = 5
+DIRECTIONS = ("inbound", "outbound", "browser")
+AGENT_KEY = "elevenlabs.agent_id"
+POLL_MARK_KEY = "poll.since_unix"
+_SAFE_ID = re.compile(r"^[A-Za-z0-9_-]{1,128}$")
+
+
+class ConversationNotReady(Exception):
+    pass
+
+
+def _units_key(call_id: int) -> str:
+    return f"ingest.units:{call_id}"
+
+
+def _unit_key(call_id: int, index: int) -> str:
+    return f"ingest.unit:{call_id}:{index}"
+
+
+def _phone(number: str | None) -> str:
+    return re.sub(r"[^\d+]", "", number or "")
+
+
+def _direction(conv: Conversation) -> str:
+    given = conv.dynamic_vars.get("direction")
+    if isinstance(given, str) and given in DIRECTIONS:
+        return given
+    return "inbound" if conv.caller else "browser"
+
+
+def _resolve_narrator(conn: sqlite3.Connection, conv: Conversation) -> int:
+    raw = conv.dynamic_vars.get("narrator_id")
+    if raw is not None and str(raw).strip().isdigit():
+        nid = int(str(raw).strip())
+        if conn.execute("SELECT 1 FROM narrators WHERE id=?", (nid,)).fetchone():
+            return nid
+    phone = _phone(conv.caller)
+    if phone:
+        for r in conn.execute(
+            "SELECT id, phone_e164 FROM narrators WHERE phone_e164 IS NOT NULL ORDER BY id"
+        ):
+            if _phone(r["phone_e164"]) == phone:
+                return int(r["id"])
+    family = conn.execute("SELECT id FROM families WHERE public=1 ORDER BY id LIMIT 1").fetchone()
+    if family is None:
+        raise LookupError("no public family to receive a guest call")
+    cur = conn.execute(
+        "INSERT INTO narrators(family_id, name, relation) VALUES(?,?,?)",
+        (family[0], GUEST_NAME, GUEST_RELATION),
+    )
+    return int(cur.lastrowid or 0)
+
+
+async def _save_files(ctx: Ctx, conv_id: str, conv: Conversation) -> tuple[str, str | None]:
+    folder = ctx.data_dir / "calls"
+    folder.mkdir(parents=True, exist_ok=True)
+    transcript = folder / f"{conv_id}.json"
+    transcript.write_text(json.dumps(asdict(conv), ensure_ascii=False, indent=1), encoding="utf-8")
+    try:
+        audio = await ctx.elevenlabs.get_audio(conv_id)
+    except GatewayError as exc:
+        if exc.status != 404:
+            raise
+        log.warning("no audio for conversation %s", conv_id)
+        return str(transcript), None
+    audio_path = folder / f"{conv_id}.mp3"
+    audio_path.write_bytes(audio)
+    return str(transcript), str(audio_path)
+
+
+def _open_call(
+    conn: sqlite3.Connection,
+    conv_id: str,
+    conv: Conversation,
+    existing: sqlite3.Row | None,
+    transcript_path: str,
+    audio_path: str | None,
+) -> int:
+    with transaction(conn):
+        if existing is not None and existing["narrator_id"] is not None:
+            narrator_id = int(existing["narrator_id"])
+        else:
+            narrator_id = _resolve_narrator(conn, conv)
+        if existing is None:
+            cur = conn.execute(
+                "INSERT INTO calls(narrator_id, el_conversation_id, direction, status, transcript_path, audio_path) "
+                "VALUES(?,?,?,?,?,?)",
+                (narrator_id, conv_id, _direction(conv), INGESTING, transcript_path, audio_path),
+            )
+            return int(cur.lastrowid or 0)
+        conn.execute(
+            "UPDATE calls SET narrator_id=?, status=?, transcript_path=?, audio_path=? WHERE id=?",
+            (narrator_id, INGESTING, transcript_path, audio_path, existing["id"]),
+        )
+        return int(existing["id"])
+
+
+def _call_narrator(conn: sqlite3.Connection, call_id: int) -> Narrator:
+    row = conn.execute("SELECT narrator_id FROM calls WHERE id=?", (call_id,)).fetchone()
+    return load_narrator(conn, int(row[0]))
+
+
+def _saved_units(conn: sqlite3.Connection, call_id: int) -> list[StoryUnit] | None:
+    raw = db.kv_get(conn, _units_key(call_id))
+    return None if raw is None else [StoryUnit(**u) for u in json.loads(raw)]
+
+
+def _drop_orphan_reviews(conn: sqlite3.Connection, call_id: int) -> None:
+    """A unit interrupted after its retell decision leaves an unlinked review; the redo asks again."""
+    conn.execute(
+        "DELETE FROM reviews WHERE telling_id IS NULL AND box_line_key LIKE 'review-%' AND decision_id IN "
+        "(SELECT id FROM decisions WHERE subject_type='call' AND subject_id=?)",
+        (call_id,),
+    )
+
+
+async def ingest_conversation(ctx: Ctx, conv_id: str) -> int:
+    if not _SAFE_ID.match(conv_id):
+        raise ValueError(f"refusing unsafe conversation id {conv_id!r}")
+    conn = ctx.conn
+    row = conn.execute("SELECT * FROM calls WHERE el_conversation_id=?", (conv_id,)).fetchone()
+    if row is not None and row["status"] == INGESTED:
+        return int(row["id"])
+    resuming = row is not None and row["status"] == INGESTING
+    units = _saved_units(conn, int(row["id"])) if resuming else None
+    if units is None:
+        conv = await ctx.elevenlabs.get_conversation(conv_id)
+        if conv.status in NOT_READY:
+            raise ConversationNotReady(f"conversation {conv_id} is still {conv.status}")
+        transcript_path, audio_path = await _save_files(ctx, conv_id, conv)
+        if resuming:
+            call_id = int(row["id"])
+        else:
+            call_id = _open_call(conn, conv_id, conv, row, transcript_path, audio_path)
+            await ctx.checkpoint(f"before:ingest:{call_id}")
+        units = await segment.split(
+            ctx.ollama, ctx.settings.models.extract, conv.transcript, _call_narrator(conn, call_id)
+        )
+        db.kv_set(conn, _units_key(call_id), json.dumps([asdict(u) for u in units]))
+    else:
+        call_id = int(row["id"])
+
+    narrator = _call_narrator(conn, call_id)
+    family = load_family(conn, narrator.family_id)
+    _drop_orphan_reviews(conn, call_id)
+    touched: list[int] = []
+    for index, unit in enumerate(units):
+        story_id = await _ingest_unit(ctx, call_id, index, unit, narrator, family)
+        if story_id not in touched:
+            touched.append(story_id)
+    for story_id in touched:
+        jobs.enqueue(conn, jobs.CHAPTER, {"story_id": story_id}, dedupe_key=f"chapter:{story_id}")
+    await ctx.checkpoint(f"after-call:{call_id}")
+    with transaction(conn):
+        conn.execute("UPDATE calls SET status=? WHERE id=?", (INGESTED, call_id))
+        conn.execute("DELETE FROM kv WHERE key LIKE ?", (f"ingest.unit:{call_id}:%",))
+        db.kv_delete(conn, _units_key(call_id))
+    return call_id
+
+
+async def _ingest_unit(
+    ctx: Ctx, call_id: int, index: int, unit: StoryUnit, narrator: Narrator, family: Family
+) -> int:
+    conn = ctx.conn
+    done = db.kv_get(conn, _unit_key(call_id, index))
+    if done is not None:
+        mark = json.loads(done)
+        await memory.remember(ctx.pinecone, family, unit.text, mark["story_id"], mark["telling_id"], narrator.id)
+        return int(mark["story_id"])
+
+    model = ctx.settings.models.extract
+    found = await memory.candidates(ctx.pinecone, family, unit.text, ctx.thresholds)
+    decision = await retell.decide(conn, ctx.jev, ctx.thresholds, unit, found, narrator, call_id)
+    existing_id: int | None = None
+    details: list[str] = []
+    disagreements: list[retell.Disagreement] = []
+    other_telling: int | None = None
+    title, status, combined = unit.title, "active", unit.text
+    if decision.kind == "merge":
+        assert decision.story_id is not None
+        story = load_story(conn, decision.story_id)
+        existing_id, title, status = story.id, story.title, story.status
+        earlier = conn.execute(
+            "SELECT id, text, narrator_id FROM tellings WHERE story_id=? ORDER BY id", (story.id,)
+        ).fetchall()
+        details = await retell.new_details(
+            ctx.ollama, model, unit, [t["text"] for t in earlier[-EARLIER_TELLINGS:]]
+        )
+        other = next(
+            (t for t in reversed(earlier) if t["narrator_id"] is not None and t["narrator_id"] != narrator.id),
+            None,
+        )
+        if other is not None:
+            other_telling = int(other["id"])
+            disagreements = await retell.two_versions(
+                ctx.ollama, ctx.jev, model, ctx.thresholds,
+                other["text"], load_narrator(conn, int(other["narrator_id"])),
+                unit.text, narrator, call_id,
+            )
+        combined = "\n\n".join([*(t["text"] for t in earlier), unit.text])
+    gate = None
+    if status == "active":
+        gate = await privacy.gate(ctx.jev, ctx.thresholds, title, combined, ("call", call_id))
+    drafts = await claims.extract(ctx.ollama, model, unit.text, narrator.name, None)
+
+    with transaction(conn):
+        if existing_id is None:
+            cur = conn.execute(
+                "INSERT INTO stories(family_id, title, status, created_call_id) VALUES(?,?,'active',?)",
+                (family.id, title, call_id),
+            )
+            story_id = int(cur.lastrowid or 0)
+        else:
+            story_id = existing_id
+        cur = conn.execute(
+            "INSERT INTO tellings(story_id, call_id, narrator_id, text, start_s, end_s) VALUES(?,?,?,?,?,?)",
+            (story_id, call_id, narrator.id, unit.text, unit.start_s, unit.end_s),
+        )
+        telling_id = int(cur.lastrowid or 0)
+        if decision.kind == "ask":
+            assert decision.review_id is not None
+            retell.link_review(conn, decision.review_id, telling_id)
+        conn.executemany(
+            "INSERT INTO details(story_id, telling_id, text, first_seen_call_id) VALUES(?,?,?,?)",
+            [(story_id, telling_id, d, call_id) for d in details],
+        )
+        conn.executemany(
+            "INSERT INTO disagreements(story_a, story_b, field, version_a, version_b, p, telling_a, telling_b) "
+            "VALUES(?,NULL,?,?,?,?,?,?)",
+            [(story_id, d.field, d.version_a, d.version_b, d.p, other_telling, telling_id) for d in disagreements],
+        )
+        if gate is not None:
+            conn.execute(
+                "UPDATE decisions SET subject_type='story', subject_id=? WHERE id=?", (story_id, gate.decision_id)
+            )
+            if gate.held:
+                conn.execute("UPDATE stories SET status='private' WHERE id=?", (story_id,))
+                conn.execute(
+                    "INSERT INTO reviews(decision_id, prompt, box_line_key, status, candidate_story_id) "
+                    "VALUES(?,?,?,'open',?)",
+                    (
+                        gate.decision_id,
+                        f'Keep "{title}" out of the family book? (p={gate.p:.2f})',
+                        f"privacy-{gate.decision_id}",
+                        story_id,
+                    ),
+                )
+        for d in drafts:
+            cur = conn.execute(
+                "INSERT INTO claims(story_id, telling_id, text, kind, when_text, where_text, status) "
+                "VALUES(?,?,?,?,?,?,'pending')",
+                (story_id, telling_id, d.text, d.kind, d.when_text, d.where_text),
+            )
+            claim_id = int(cur.lastrowid or 0)
+            jobs.enqueue(conn, jobs.RESEARCH, {"claim_id": claim_id}, dedupe_key=f"research:{claim_id}")
+        db.kv_set(conn, _unit_key(call_id, index), json.dumps({"story_id": story_id, "telling_id": telling_id}))
+    await memory.remember(ctx.pinecone, family, unit.text, story_id, telling_id, narrator.id)
+    return story_id
+
+
+async def research(ctx: Ctx, claim_id: int) -> None:
+    conn = ctx.conn
+    claim = load_claim(conn, claim_id)
+    if claim.status in ("done", "skipped"):
+        return
+    subject = ("claim", claim_id)
+    if claim.route is None or claim.route_p is None:
+        chosen = await route.choose(ctx.jev, ctx.thresholds, claim, subject)
+        label, act = chosen.label, chosen.act
+        conn.execute(
+            "UPDATE claims SET route=?, route_p=? WHERE id=?", (chosen.label, chosen.confidence, claim_id)
+        )
+    else:
+        label, act = claim.route, route.acts(claim.route, claim.route_p, ctx.thresholds)
+    if not act:
+        conn.execute("UPDATE claims SET status='skipped', error=NULL WHERE id=?", (claim_id,))
+        return
+    name = teller_name(conn, claim.telling_id) or "The narrator"
+    try:
+        found, draft = await verify.check_claim(
+            ctx.jev, ctx.thresholds, claim, label, ctx.source_deps, subject, narrator_name=name
+        )
+    except Exception as exc:
+        conn.execute("UPDATE claims SET status='error', error=? WHERE id=?", (jobs.describe(exc), claim_id))
+        raise
+    with transaction(conn):
+        evidence_ids: list[int] = []
+        for f in found:
+            cur = conn.execute(
+                "INSERT INTO evidence(claim_id, source, url, title, published, excerpt, image_path, raw_json) "
+                "VALUES(?,?,?,?,?,?,NULL,?)",
+                (claim_id, f.source, f.url, f.title, f.published, f.excerpt, json.dumps(f.raw, ensure_ascii=False)),
+            )
+            evidence_ids.append(int(cur.lastrowid or 0))
+        if draft is not None:
+            conn.execute(
+                "INSERT INTO footnotes(claim_id, evidence_id, verdict, p, text) VALUES(?,?,?,?,?)",
+                (claim_id, evidence_ids[draft.found_index], draft.verdict, draft.p, draft.text),
+            )
+            jobs.enqueue(
+                conn, jobs.CHAPTER, {"story_id": claim.story_id}, dedupe_key=f"chapter:{claim.story_id}"
+            )
+        conn.execute("UPDATE claims SET status='done', error=NULL WHERE id=?", (claim_id,))
+
+
+def _seen(conn: sqlite3.Connection, conv_id: str) -> bool:
+    if conn.execute(
+        "SELECT 1 FROM calls WHERE el_conversation_id=? AND status=?", (conv_id, INGESTED)
+    ).fetchone():
+        return True
+    return (
+        conn.execute(
+            "SELECT 1 FROM jobs WHERE kind=? AND dedupe_key=? AND status IN ('queued','running')",
+            (jobs.INGEST, f"ingest:{conv_id}"),
+        ).fetchone()
+        is not None
+    )
+
+
+async def poll(ctx: Ctx) -> list[str]:
+    conn = ctx.conn
+    agent_id = db.kv_get(conn, AGENT_KEY)
+    if not agent_id:
+        return []
+    since = int(db.kv_get(conn, POLL_MARK_KEY) or 0)
+    convs = await ctx.elevenlabs.list_conversations(agent_id, since)
+    queued: list[str] = []
+    for c in sorted(convs, key=lambda c: (c.start_unix, c.id)):
+        if c.status != "done" or _seen(conn, c.id):
+            continue
+        if not _SAFE_ID.match(c.id):
+            log.warning("skipping conversation with unexpected id %r", c.id)
+            continue
+        jobs.enqueue(conn, jobs.INGEST, {"conv_id": c.id}, dedupe_key=f"ingest:{c.id}")
+        queued.append(c.id)
+    unfinished = [c.start_unix for c in convs if c.status not in FINISHED]
+    if unfinished:
+        mark = min(unfinished) - 1
+    else:
+        mark = max((c.start_unix for c in convs), default=since)
+    db.kv_set(conn, POLL_MARK_KEY, str(max(since, mark)))
+    return queued

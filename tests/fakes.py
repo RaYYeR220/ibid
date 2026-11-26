@@ -2,15 +2,21 @@ import hashlib
 import json
 import sqlite3
 from collections.abc import AsyncIterator
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
 from typing import Any
 
 from pydantic import BaseModel, TypeAdapter, ValidationError
 
+from ibid.config import Settings
+from ibid.context import Ctx
 from ibid.gateway import GatewayError
 from ibid.providers.box import BoxConflict, BoxItem
+from ibid.providers.elevenlabs import Conversation, ConvSummary
 from ibid.providers.jev import ACTIONS, ChoiceResult, NoulResult
 from ibid.providers.ollama import LLMFormatError, _json_candidates
 from ibid.providers.pinecone import Hit
+from ibid.sources import SourceDeps
 
 Answer = float | tuple[str, float] | dict[str, float]
 
@@ -264,3 +270,79 @@ class FakeApify:
     ) -> list[dict[str, Any]]:
         self.runs.append((actor, input))
         return list(self.items_by_actor.get(actor, []))
+
+
+class FakeElevenLabs:
+    """Serves configured conversations, audio and conversation listings."""
+
+    def __init__(
+        self,
+        conversations: list[Conversation] | None = None,
+        audio: dict[str, bytes] | None = None,
+        summaries: list[ConvSummary] | None = None,
+    ) -> None:
+        self.conversations: dict[str, Conversation] = {c.id: c for c in conversations or []}
+        self.audio: dict[str, bytes] = dict(audio or {})
+        self.summaries: list[ConvSummary] = list(summaries or [])
+        self.fetched: list[str] = []
+        self.listed: list[tuple[str, int]] = []
+
+    def add(self, conv: Conversation, audio: bytes | None = b"ID3fake") -> None:
+        self.conversations[conv.id] = conv
+        if audio is not None:
+            self.audio[conv.id] = audio
+
+    async def get_conversation(self, conv_id: str) -> Conversation:
+        self.fetched.append(conv_id)
+        if conv_id not in self.conversations:
+            raise GatewayError("elevenlabs", 404, f"conversation {conv_id} not found")
+        return self.conversations[conv_id]
+
+    async def get_audio(self, conv_id: str) -> bytes:
+        if conv_id not in self.audio:
+            raise GatewayError("elevenlabs", 404, f"no audio for {conv_id}")
+        return self.audio[conv_id]
+
+    async def list_conversations(self, agent_id: str, since_unix: int) -> list[ConvSummary]:
+        self.listed.append((agent_id, since_unix))
+        return [s for s in self.summaries if s.start_unix > since_unix]
+
+
+class FakeClock:
+    def __init__(self, now: datetime = datetime(2026, 11, 26, 12, 0, tzinfo=UTC)) -> None:
+        self.now = now
+
+    def __call__(self) -> datetime:
+        return self.now
+
+    def advance(self, seconds: float) -> None:
+        self.now += timedelta(seconds=seconds)
+
+
+class CheckpointRecorder:
+    def __init__(self) -> None:
+        self.comments: list[str] = []
+
+    async def __call__(self, comment: str) -> str | None:
+        self.comments.append(comment)
+        return f"v{len(self.comments)}"
+
+
+def make_ctx(conn: sqlite3.Connection, data_dir: Path, clock: FakeClock | None = None) -> Ctx:
+    settings = Settings(data_dir=data_dir)
+    return Ctx(
+        conn=conn,
+        settings=settings,
+        gw=None,
+        ollama=FakeOllama(),  # type: ignore[arg-type]
+        jev=FakeJev(conn),  # type: ignore[arg-type]
+        pinecone=FakePinecone(),  # type: ignore[arg-type]
+        box=FakeBox(),  # type: ignore[arg-type]
+        apify=FakeApify(),  # type: ignore[arg-type]
+        elevenlabs=FakeElevenLabs(),  # type: ignore[arg-type]
+        source_deps=SourceDeps(http=None),  # type: ignore[arg-type]
+        thresholds=settings.thresholds,
+        data_dir=data_dir,
+        clock=clock or FakeClock(),
+        checkpoint=CheckpointRecorder(),
+    )

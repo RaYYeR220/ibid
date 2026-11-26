@@ -22,6 +22,10 @@ class RouteResult:
     act: bool
 
 
+def acts(label: str, confidence: float, thresholds: Thresholds) -> bool:
+    return label != "skip" and confidence >= thresholds.route_confidence
+
+
 async def choose(
     jev: Jev, thresholds: Thresholds, claim: Claim, subject: tuple[str, int]
 ) -> RouteResult:
@@ -33,6 +37,6 @@ async def choose(
         state,
         subject,
     )
-    act = res.label != "skip" and res.confidence >= thresholds.route_confidence
+    act = acts(res.label, res.confidence, thresholds)
     jev.record_action(res.decision_id, "auto" if act else "skip")
     return RouteResult(res.label, res.confidence, res.decision_id, act)

@@ -1,0 +1,386 @@
+import sqlite3
+from typing import Any
+
+import pytest
+
+from ibid import db, jobs, worker
+from ibid.context import Ctx
+from ibid.models import Claim
+from ibid.pipeline import ingest, publishing
+from ibid.providers.elevenlabs import Conversation, ConvSummary, Turn
+from ibid.providers.ollama import LLMFormatError
+from ibid.providers.pinecone import Hit
+from ibid.sources import LOOKUPS, Found, SourceDeps, SourceError
+from tests.fakes import FakeClock
+
+BARN = (
+    "My father built the barn on Mill Road in the spring of 1951 and every Saturday night that "
+    "summer the whole valley came out to dance there until the lamps ran dry."
+)
+FLOOD = (
+    "The flood came in August 1955 when the Brodhead Creek rose over the bridge and we watched "
+    "the Henry house float past from the bridge while it rained eighty millimetres in one day."
+)
+ERA5 = Found(
+    source="era5",
+    url="https://archive-api.open-meteo.com/v1/archive?latitude=41&longitude=-75",
+    title="ERA5 daily reanalysis, Stroudsburg, PA",
+    published="1955-08-18",
+    excerpt="1955-08-18: precipitation 80.1 mm. ERA5 daily reanalysis for Stroudsburg, PA.",
+    image_url=None,
+    raw={"lat": 41.0},
+)
+RAIN_CLAIM = {
+    "text": "It rained about 80 mm in one day in August 1955",
+    "kind": "weather",
+    "when_text": "1955-08-18",
+    "where_text": "Stroudsburg, PA",
+}
+
+
+def conversation(
+    conv_id: str,
+    stories: list[str],
+    dynamic_vars: dict[str, Any] | None = None,
+    caller: str | None = None,
+) -> Conversation:
+    turns: list[Turn] = []
+    for i, text in enumerate(stories):
+        turns.append(Turn("agent", "Tell me more about that.", i * 40.0))
+        turns.append(Turn("user", text, i * 40.0 + 5))
+    return Conversation(conv_id, turns, dynamic_vars or {}, caller, "done")
+
+
+def units(*titles_and_starts: tuple[str, float]) -> list[dict[str, Any]]:
+    return [
+        {"title": t, "text": "...", "start_s": s - 1, "end_s": s + 1} for t, s in titles_and_starts
+    ]
+
+
+def count(conn: sqlite3.Connection, table: str, where: str = "1=1", args: tuple = ()) -> int:
+    return conn.execute(f"SELECT COUNT(*) FROM {table} WHERE {where}", args).fetchone()[0]
+
+
+def snapshot(conn: sqlite3.Connection) -> dict[str, int]:
+    tables = ["calls", "narrators", "stories", "tellings", "details", "disagreements", "claims",
+              "reviews", "jobs", "decisions", "evidence", "footnotes"]
+    return {t: count(conn, t) for t in tables}
+
+
+async def drain(ctx: Ctx) -> None:
+    for _ in range(50):
+        if not await worker.step(ctx):
+            return
+    raise AssertionError("job queue did not drain")
+
+
+@pytest.fixture
+def fake_pdf(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(publishing.typeset, "build", lambda name, chapters: f"%PDF {len(chapters)}".encode())
+
+
+async def test_ingest_end_to_end_with_fakes(
+    ctx: Ctx, halloran: dict[str, int], monkeypatch: pytest.MonkeyPatch, fake_pdf: None
+) -> None:
+    ctx.elevenlabs.add(conversation("conv_a", [BARN, FLOOD], {"narrator_id": "1"}, "+15705550101"))
+    ctx.pinecone.by_query = {FLOOD: [Hit("telling-5", 0.8, {"story_id": 10})]}
+    ctx.jev.answers.update(
+        {"privacy": 0.1, "retell_": 0.9, "two_versions_": 0.9, "route": ("weather", 0.9),
+         "verdict_e": ("supports", 0.9)}
+    )
+    ctx.ollama.queue(
+        units(("The barn dance", 5), ("The flood again", 45)),
+        [],
+        {"details": ["The Henry house floated past."]},
+        [{"field": "where they watched from", "version_a": "the hill", "version_b": "the bridge"}],
+        [RAIN_CLAIM],
+        BARN,
+        FLOOD,
+    )
+
+    async def era5(claim: Claim, deps: SourceDeps) -> list[Found]:
+        return [ERA5]
+
+    monkeypatch.setitem(LOOKUPS, "weather", era5)
+
+    call_id = await ingest.ingest_conversation(ctx, "conv_a")
+
+    call = ctx.conn.execute("SELECT * FROM calls WHERE id=?", (call_id,)).fetchone()
+    assert (call["narrator_id"], call["status"], call["el_conversation_id"]) == (1, "ingested", "conv_a")
+    assert (ctx.data_dir / "calls" / "conv_a.json").read_text(encoding="utf-8")
+    assert (ctx.data_dir / "calls" / "conv_a.mp3").read_bytes() == b"ID3fake"
+    assert call["transcript_path"].endswith("conv_a.json") and call["audio_path"].endswith("conv_a.mp3")
+    stories = ctx.conn.execute("SELECT * FROM stories ORDER BY id").fetchall()
+    assert [(s["id"], s["title"], s["status"]) for s in stories] == [
+        (10, "The '55 flood", "active"),
+        (11, "The barn dance", "active"),
+    ]
+    assert stories[1]["created_call_id"] == call_id
+    assert count(ctx.conn, "tellings", "story_id=10") == 2
+    assert count(ctx.conn, "tellings", "story_id=11") == 1
+    merged = ctx.conn.execute("SELECT * FROM tellings WHERE story_id=10 AND call_id=?", (call_id,)).fetchone()
+    assert (merged["narrator_id"], merged["text"]) == (1, FLOOD)
+    detail = ctx.conn.execute("SELECT * FROM details").fetchone()
+    assert (detail["story_id"], detail["telling_id"], detail["first_seen_call_id"]) == (10, merged["id"], call_id)
+    dis = ctx.conn.execute("SELECT * FROM disagreements").fetchone()
+    assert (dis["story_a"], dis["story_b"], dis["telling_a"], dis["telling_b"]) == (10, None, 5, merged["id"])
+    assert (dis["version_a"], dis["version_b"]) == ("the hill", "the bridge")
+    claim = ctx.conn.execute("SELECT * FROM claims").fetchone()
+    assert (claim["story_id"], claim["telling_id"], claim["kind"]) == (10, merged["id"], "weather")
+    assert [u[1][0]["story_id"] for u in ctx.pinecone.upserts] == [11, 10]
+    assert ctx.checkpoint.comments == [f"before:ingest:{call_id}", f"after-call:{call_id}"]
+    queued = [(r["kind"], r["payload_json"]) for r in ctx.conn.execute("SELECT * FROM jobs ORDER BY id")]
+    assert [k for k, _ in queued] == ["research", "chapter", "chapter"]
+
+    await drain(ctx)
+
+    assert count(ctx.conn, "jobs", "status!='done'") == 0
+    assert tuple(ctx.conn.execute("SELECT status, route FROM claims").fetchone()) == ("done", "weather")
+    assert count(ctx.conn, "evidence") == 1
+    assert count(ctx.conn, "footnotes") >= 1
+    box = ctx.box
+    chapters = {f["name"]: f["data"].decode() for f in box.files.values() if f["name"].endswith(".md")}
+    assert set(chapters) == {"010-the-55-flood.md", "011-the-barn-dance.md"}
+    flood_md = chapters["010-the-55-flood.md"]
+    assert "[^1]:" in flood_md and "ERA5" in flood_md
+    assert "June remembers where they watched from as the hill. Walt remembers it as the bridge." in flood_md
+    assert "Walt & June" in flood_md or "June & Walt" in flood_md
+    assert "The Henry house floated past." in flood_md
+    assert any(f["name"] == "Book.pdf" for f in box.files.values())
+
+
+async def test_ingest_idempotent(ctx: Ctx, halloran: dict[str, int]) -> None:
+    ctx.elevenlabs.add(conversation("conv_b", [BARN], {"narrator_id": 1}))
+    ctx.jev.answers["privacy"] = 0.1
+    ctx.ollama.queue(units(("The barn dance", 5)), [])
+    first = await ingest.ingest_conversation(ctx, "conv_b")
+    before = snapshot(ctx.conn)
+    assert before["stories"] == 2 and before["tellings"] == 2
+    second = await ingest.ingest_conversation(ctx, "conv_b")
+    assert second == first
+    assert snapshot(ctx.conn) == before
+    assert ctx.elevenlabs.fetched == ["conv_b"]
+    assert len(ctx.pinecone.upserts) == 1
+
+
+async def test_ingest_resumes_mid_call_without_duplicates(ctx: Ctx, halloran: dict[str, int]) -> None:
+    ctx.elevenlabs.add(conversation("conv_c", [BARN, FLOOD], {"narrator_id": 1}))
+    ctx.pinecone.by_query = {FLOOD: [Hit("telling-5", 0.8, {"story_id": 10})]}
+    ctx.jev.answers.update({"privacy": 0.1, "retell_": 0.6})
+    ctx.ollama.queue(units(("The barn dance", 5), ("The flood again", 45)), [], "not json at all")
+    with pytest.raises(LLMFormatError):
+        await ingest.ingest_conversation(ctx, "conv_c")
+    call = ctx.conn.execute("SELECT * FROM calls WHERE el_conversation_id='conv_c'").fetchone()
+    assert call["status"] == "ingesting"
+    assert count(ctx.conn, "stories") == 2 and count(ctx.conn, "reviews") == 1
+
+    ctx.ollama.queue([])
+    assert await ingest.ingest_conversation(ctx, "conv_c") == call["id"]
+
+    assert count(ctx.conn, "stories") == 3
+    assert count(ctx.conn, "tellings", "call_id=?", (call["id"],)) == 2
+    reviews = ctx.conn.execute("SELECT * FROM reviews").fetchall()
+    assert len(reviews) == 1 and reviews[0]["telling_id"] is not None
+    assert ctx.elevenlabs.fetched == ["conv_c"]
+    assert ctx.checkpoint.comments == [f"before:ingest:{call['id']}", f"after-call:{call['id']}"]
+    assert ctx.conn.execute("SELECT status FROM calls WHERE id=?", (call["id"],)).fetchone()[0] == "ingested"
+    assert count(ctx.conn, "kv", "key LIKE 'ingest.%'") == 0
+    assert {u[1][0]["story_id"] for u in ctx.pinecone.upserts} == {11, 12}
+
+
+async def test_ingest_waits_for_unfinished_conversation(ctx: Ctx, halloran: dict[str, int]) -> None:
+    conv = conversation("conv_p", [BARN], {"narrator_id": 1})
+    ctx.elevenlabs.add(Conversation(conv.id, conv.transcript, conv.dynamic_vars, None, "processing"))
+    with pytest.raises(ingest.ConversationNotReady):
+        await ingest.ingest_conversation(ctx, "conv_p")
+    assert count(ctx.conn, "calls", "el_conversation_id='conv_p'") == 0
+
+
+async def test_ingest_rejects_unsafe_conversation_id(ctx: Ctx) -> None:
+    with pytest.raises(ValueError):
+        await ingest.ingest_conversation(ctx, "../../etc/passwd")
+
+
+async def test_guest_call_goes_to_public_family(ctx: Ctx, halloran: dict[str, int]) -> None:
+    ctx.conn.execute(
+        "INSERT INTO families(id, slug, name, box_folder_id, pinecone_ns, public) "
+        "VALUES(2, 'guestbook', 'Guestbook', '0', 'guestbook', 1)"
+    )
+    ctx.elevenlabs.add(conversation("conv_g", [BARN], caller="+19995550000"))
+    ctx.jev.answers["privacy"] = 0.1
+    ctx.ollama.queue(units(("The barn dance", 5)), [])
+    call_id = await ingest.ingest_conversation(ctx, "conv_g")
+    guest = ctx.conn.execute("SELECT * FROM narrators WHERE relation='guest'").fetchone()
+    assert (guest["name"], guest["family_id"], guest["phone_e164"]) == ("Guest", 2, None)
+    assert ctx.conn.execute("SELECT narrator_id FROM calls WHERE id=?", (call_id,)).fetchone()[0] == guest["id"]
+    story = ctx.conn.execute("SELECT * FROM stories WHERE created_call_id=?", (call_id,)).fetchone()
+    assert story["family_id"] == 2
+    assert ctx.pinecone.searches[0]["ns"] == "guestbook"
+    assert ctx.pinecone.upserts[0][0] == "guestbook"
+
+
+async def test_caller_phone_matches_narrator(ctx: Ctx, halloran: dict[str, int]) -> None:
+    ctx.elevenlabs.add(conversation("conv_w", [BARN], caller="+1 570-555-0101"))
+    ctx.jev.answers["privacy"] = 0.1
+    ctx.ollama.queue(units(("The barn dance", 5)), [])
+    call_id = await ingest.ingest_conversation(ctx, "conv_w")
+    assert ctx.conn.execute("SELECT narrator_id FROM calls WHERE id=?", (call_id,)).fetchone()[0] == 1
+    assert count(ctx.conn, "narrators") == 2
+
+
+async def test_ask_creates_provisional_story_and_links_review(ctx: Ctx, halloran: dict[str, int]) -> None:
+    ctx.elevenlabs.add(conversation("conv_k", [FLOOD], {"narrator_id": 1}))
+    ctx.pinecone.by_query = {FLOOD: [Hit("telling-5", 0.8, {"story_id": 10})]}
+    ctx.jev.answers.update({"privacy": 0.1, "retell_": 0.6})
+    ctx.ollama.queue(units(("The flood again", 5)), [])
+    call_id = await ingest.ingest_conversation(ctx, "conv_k")
+    story = ctx.conn.execute("SELECT * FROM stories WHERE created_call_id=?", (call_id,)).fetchone()
+    assert (story["title"], story["status"]) == ("The flood again", "active")
+    telling = ctx.conn.execute("SELECT * FROM tellings WHERE story_id=?", (story["id"],)).fetchone()
+    review = ctx.conn.execute("SELECT * FROM reviews").fetchone()
+    assert (review["telling_id"], review["candidate_story_id"], review["status"]) == (telling["id"], 10, "open")
+    assert review["prompt"] == "Is this the same story as \"The '55 flood\"? (p=0.60)"
+    assert count(ctx.conn, "tellings", "story_id=10") == 1
+    assert ctx.pinecone.upserts[0][1][0]["story_id"] == story["id"]
+
+
+async def test_private_story_is_held_with_review(ctx: Ctx, halloran: dict[str, int]) -> None:
+    ctx.elevenlabs.add(conversation("conv_h", [BARN], {"narrator_id": 1}))
+    ctx.jev.answers["privacy"] = 0.8
+    ctx.ollama.queue(units(("The barn dance", 5)), [])
+    call_id = await ingest.ingest_conversation(ctx, "conv_h")
+    story = ctx.conn.execute("SELECT * FROM stories WHERE created_call_id=?", (call_id,)).fetchone()
+    assert story["status"] == "private"
+    decision = ctx.conn.execute("SELECT * FROM decisions WHERE kind='privacy'").fetchone()
+    assert (decision["subject_type"], decision["subject_id"], decision["action"]) == ("story", story["id"], "hold")
+    review = ctx.conn.execute("SELECT * FROM reviews").fetchone()
+    assert review["prompt"] == 'Keep "The barn dance" out of the family book? (p=0.80)'
+    assert review["box_line_key"] == f"privacy-{decision['id']}"
+    assert review["candidate_story_id"] == story["id"] and review["decision_id"] == decision["id"]
+
+
+async def test_merge_into_private_story_skips_gate(ctx: Ctx, halloran: dict[str, int]) -> None:
+    ctx.conn.execute("UPDATE stories SET status='private' WHERE id=10")
+    ctx.elevenlabs.add(conversation("conv_m", [FLOOD], {"narrator_id": 2}))
+    ctx.pinecone.by_query = {FLOOD: [Hit("telling-5", 0.8, {"story_id": 10})]}
+    ctx.jev.answers.update({"retell_": 0.95})
+    ctx.ollama.queue(units(("The flood again", 5)), {"details": []}, [])
+    await ingest.ingest_conversation(ctx, "conv_m")
+    assert count(ctx.conn, "decisions", "kind='privacy'") == 0
+    assert count(ctx.conn, "tellings", "story_id=10") == 2
+    assert count(ctx.conn, "disagreements") == 0
+
+
+async def test_failed_source_marks_job_failed_no_footnote(
+    ctx: Ctx, halloran: dict[str, int], clock: FakeClock, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    ctx.conn.execute(
+        "INSERT INTO claims(id, story_id, telling_id, text, kind, when_text, where_text, status) "
+        "VALUES(1, 10, 5, 'It rained 80 mm', 'weather', '1955-08-18', 'Stroudsburg, PA', 'pending')"
+    )
+    ctx.jev.answers.update({"route": ("weather", 0.9), "verdict_e": ("supports", 0.9)})
+
+    async def down(claim: Claim, deps: SourceDeps) -> list[Found]:
+        raise SourceError("era5", 503, "archive unavailable")
+
+    monkeypatch.setitem(LOOKUPS, "weather", down)
+    jid = jobs.enqueue(ctx.conn, "research", {"claim_id": 1})
+    for attempt in (1, 2, 3):
+        assert await worker.step(ctx) is True
+        claim = ctx.conn.execute("SELECT * FROM claims WHERE id=1").fetchone()
+        assert claim["status"] == "error" and "archive unavailable" in claim["error"]
+        clock.advance(30 * attempt)
+    job = ctx.conn.execute("SELECT * FROM jobs WHERE id=?", (jid,)).fetchone()
+    assert (job["status"], job["attempts"]) == ("failed", 3)
+    assert "archive unavailable" in job["error"]
+    assert count(ctx.conn, "evidence") == 0 and count(ctx.conn, "footnotes") == 0
+    assert count(ctx.conn, "decisions", "kind='route'") == 1
+    assert count(ctx.conn, "decisions", "kind LIKE 'verdict%'") == 0
+    assert count(ctx.conn, "jobs", "kind='chapter'") == 0
+
+
+async def test_research_skip_route(ctx: Ctx, halloran: dict[str, int]) -> None:
+    ctx.conn.execute(
+        "INSERT INTO claims(id, story_id, telling_id, text, kind, status) VALUES(1, 10, 5, 'Mom was kind', 'web', 'pending')"
+    )
+    ctx.jev.answers["route"] = ("skip", 0.9)
+    await ingest.research(ctx, 1)
+    claim = ctx.conn.execute("SELECT * FROM claims WHERE id=1").fetchone()
+    assert (claim["status"], claim["route"]) == ("skipped", "skip")
+    assert count(ctx.conn, "jobs") == 0
+
+
+async def test_research_low_confidence_route_skips(ctx: Ctx, halloran: dict[str, int]) -> None:
+    ctx.conn.execute(
+        "INSERT INTO claims(id, story_id, telling_id, text, kind, status) VALUES(1, 10, 5, 'x', 'web', 'pending')"
+    )
+    ctx.jev.answers["route"] = ("web", 0.59)
+    await ingest.research(ctx, 1)
+    claim = ctx.conn.execute("SELECT * FROM claims WHERE id=1").fetchone()
+    assert (claim["status"], claim["route"], claim["route_p"]) == ("skipped", "web", 0.59)
+
+
+async def test_research_writes_evidence_and_footnote_with_real_name(
+    ctx: Ctx, halloran: dict[str, int], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    ctx.conn.execute(
+        "INSERT INTO claims(id, story_id, telling_id, text, kind, when_text, where_text, status) "
+        "VALUES(1, 10, 5, 'It rained 30 mm', 'weather', '1955-08-18', 'Stroudsburg, PA', 'pending')"
+    )
+    ctx.jev.answers.update({"route": ("weather", 0.9), "verdict_e": ("contradicts", 0.9)})
+
+    async def era5(claim: Claim, deps: SourceDeps) -> list[Found]:
+        return [ERA5]
+
+    monkeypatch.setitem(LOOKUPS, "weather", era5)
+    await ingest.research(ctx, 1)
+    ev = ctx.conn.execute("SELECT * FROM evidence").fetchone()
+    assert (ev["claim_id"], ev["source"], ev["url"], ev["published"], ev["image_path"]) == (
+        1, "era5", ERA5.url, "1955-08-18", None)
+    assert ev["raw_json"] == '{"lat": 41.0}'
+    fn = ctx.conn.execute("SELECT * FROM footnotes").fetchone()
+    assert (fn["claim_id"], fn["evidence_id"], fn["verdict"]) == (1, ev["id"], "contradicts")
+    assert "June remembers it differently." in fn["text"]
+    assert ctx.conn.execute("SELECT status FROM claims WHERE id=1").fetchone()[0] == "done"
+    assert [r["kind"] for r in ctx.conn.execute("SELECT kind FROM jobs")] == ["chapter"]
+
+
+async def test_poll_enqueues_new_done_conversations(ctx: Ctx, halloran: dict[str, int]) -> None:
+    db.kv_set(ctx.conn, "elevenlabs.agent_id", "agent_1")
+    db.kv_set(ctx.conn, "poll.since_unix", "1000")
+    ctx.elevenlabs.summaries = [
+        ConvSummary("conv_new", "done", 1100),
+        ConvSummary("conv_old", "done", 1200),
+        ConvSummary("conv_live", "in-progress", 1080),
+        ConvSummary("conv_bad", "failed", 1050),
+        ConvSummary("conv_ancient", "done", 900),
+    ]
+    assert await ingest.poll(ctx) == ["conv_new"]
+    assert ctx.elevenlabs.listed == [("agent_1", 1000)]
+    job = ctx.conn.execute("SELECT * FROM jobs").fetchone()
+    assert (job["kind"], job["payload_json"], job["dedupe_key"]) == ("ingest", '{"conv_id": "conv_new"}', "ingest:conv_new")
+    assert db.kv_get(ctx.conn, "poll.since_unix") == "1079"
+
+    assert await ingest.poll(ctx) == []
+    assert ctx.elevenlabs.listed[-1] == ("agent_1", 1079)
+    assert count(ctx.conn, "jobs") == 1
+
+    ctx.elevenlabs.summaries[2] = ConvSummary("conv_live", "done", 1080)
+    assert await ingest.poll(ctx) == ["conv_live"]
+    assert db.kv_get(ctx.conn, "poll.since_unix") == "1200"
+
+
+async def test_poll_without_agent_is_noop(ctx: Ctx) -> None:
+    assert await ingest.poll(ctx) == []
+    assert ctx.elevenlabs.listed == []
+
+
+async def test_ingest_job_dispatch(ctx: Ctx, halloran: dict[str, int]) -> None:
+    ctx.elevenlabs.add(conversation("conv_j", [BARN], {"narrator_id": 1}))
+    ctx.jev.answers["privacy"] = 0.1
+    ctx.ollama.queue(units(("The barn dance", 5)), [])
+    jid = jobs.enqueue(ctx.conn, "ingest", {"conv_id": "conv_j"}, dedupe_key="ingest:conv_j")
+    await worker.step(ctx)
+    assert ctx.conn.execute("SELECT status FROM jobs WHERE id=?", (jid,)).fetchone()[0] == "done"
+    assert count(ctx.conn, "calls", "el_conversation_id='conv_j' AND status='ingested'") == 1
+

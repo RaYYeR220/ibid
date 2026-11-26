@@ -71,6 +71,7 @@ class Claim:
     route: str | None = None
     route_p: float | None = None
     status: str | None = None
+    error: str | None = None
 
 
 @dataclass
