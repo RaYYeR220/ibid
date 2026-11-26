@@ -95,6 +95,7 @@ async def test_weather_excerpt_numbers(http: httpx.AsyncClient) -> None:
     assert f.published == "1955-08-17"
     assert "1955-08-18: precipitation 80.1 mm, snowfall 0.0 cm, max 22.1 °C, min 17.9 °C" in f.excerpt
     assert "Stroudsburg" in f.excerpt and "40.9869" in f.excerpt
+    assert f.excerpt.startswith("1955-08-17: precipitation") and f.excerpt.splitlines()[-1].startswith("ERA5 reanalysis for")
     assert f.raw == STROUDSBURG_1955
     assert f.url == str(arch.calls[0].request.url)
     assert f.url.startswith(ARCHIVE) and "start_date=1955-08-17" in f.url

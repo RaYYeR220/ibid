@@ -66,7 +66,7 @@ def _excerpt(place: str, lat: float, lon: float, start: date, end: date, daily: 
             f"max {_num(tmax[i])} °C, min {_num(tmin[i])} °C"
             for i, t in enumerate(times)
         ]
-        return head + "\n" + "\n".join(lines)
+        return "\n".join(lines) + "\n" + head
     p_vals = [(v, i) for i, v in enumerate(precip) if v is not None]
     s_vals = [(v, i) for i, v in enumerate(snow) if v is not None]
     parts = [
@@ -79,7 +79,7 @@ def _excerpt(place: str, lat: float, lon: float, start: date, end: date, daily: 
     if s_vals:
         v, i = max(s_vals)
         parts.append(f"snowiest day {times[i]} ({v:.1f} cm)")
-    return head + "\n" + ", ".join(parts)
+    return ", ".join(parts) + "\n" + head
 
 
 def _check(resp: httpx.Response) -> None:

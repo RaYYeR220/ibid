@@ -14,8 +14,18 @@ VERDICT_CRITERIA = {
 }
 NO_SUPPORT_SOURCES = {"loc_search"}
 MAX_EXCERPT = 220
+MIN_EXCERPT = 60
+_ABBREV = re.compile(r"[\(\"“]?[A-Z][A-Za-z]{0,3}\.?")
+SOURCE_NAMES = {
+    "era5": "ERA5 reanalysis",
+    "loc": "Chronicling America",
+    "loc_search": "Chronicling America search",
+    "web": "Web source",
+    "places": "Google Maps listing",
+    "bls_cpi": "BLS CPI-U",
+}
 CONTEXT_UNRELATED_BELOW = 0.5
-_BANNED = re.compile(r"\b(wrong|incorrect|false)\b", re.IGNORECASE)
+_BANNED = re.compile(r"\b(wrong|incorrect|false)", re.IGNORECASE)
 
 Verdict = Literal["supports", "contradicts", "context"]
 
@@ -29,13 +39,31 @@ class FootnoteDraft:
     decision_id: int
 
 
+def _sentences(text: str) -> list[str]:
+    parts: list[str] = []
+    start = 0
+    for m in re.finditer(r"[.!?]+\s+", text):
+        before = text[start : m.start()].split(" ")[-1]
+        if m.group().startswith(".") and _ABBREV.fullmatch(before):
+            continue
+        parts.append(text[start : m.start() + 1].strip())
+        start = m.end()
+    if text[start:].strip():
+        parts.append(text[start:].strip())
+    return parts
+
+
 def _trim(excerpt: str) -> str:
     text = " ".join(excerpt.split())
-    first = re.split(r"(?<=[.!?])\s", text, maxsplit=1)[0]
-    if len(first) <= MAX_EXCERPT:
-        return first
-    cut = first[:MAX_EXCERPT]
-    if not first[MAX_EXCERPT].isspace():
+    out = ""
+    for sentence in _sentences(text):
+        out = f"{out} {sentence}".strip()
+        if len(out) >= MIN_EXCERPT:
+            break
+    if len(out) <= MAX_EXCERPT:
+        return out
+    cut = out[:MAX_EXCERPT]
+    if not out[MAX_EXCERPT].isspace():
         head, sep, _ = cut.rpartition(" ")
         cut = head if sep else cut
     return cut.rstrip(" ,;:")
@@ -47,12 +75,15 @@ def _cite(title: str, published: str | None) -> str:
 
 def footnote_text(claim: Claim, found: Found, verdict: Verdict, narrator_name: str) -> str:
     excerpt = _trim(found.excerpt)
-    if _BANNED.search(excerpt) or _BANNED.search(found.title) or _BANNED.search(claim.text):
-        title = found.source if _BANNED.search(found.title) else found.title
+    title = found.title
+    if _BANNED.search(title):
+        title = SOURCE_NAMES.get(found.source, "Public record")
+    if not excerpt or _BANNED.search(excerpt):
         return f"{_cite(title, found.published)}."
     if verdict == "contradicts":
-        return f"The record says: {excerpt.rstrip('.!?')}. {narrator_name} remembers: “{claim.text}”."
-    return f"{_cite(found.title, found.published)}: {excerpt}"
+        who = "The narrator" if _BANNED.search(narrator_name) else narrator_name
+        return f"The record says: {excerpt.rstrip('.!?')}. {who} remembers it differently."
+    return f"{_cite(title, found.published)}: {excerpt}"
 
 
 def _p_unrelated(res: ChoiceResult) -> float:
@@ -98,16 +129,23 @@ async def judge(
         return r.label, r.probabilities.get(r.label, 0.0)
 
     eligible = [i for i in range(len(found)) if label_p(i)[0] != "unrelated"]
-    best = max(eligible, key=lambda i: label_p(i)[1], default=None)
+    supporting = [i for i in eligible if label_p(i)[0] == "supports"]
+    contradicting = [i for i in eligible if label_p(i)[0] == "contradicts"]
     pick: tuple[int, Verdict, float] | None = None
-    if best is not None:
-        label, p = label_p(best)
-        if label == "supports" and p >= thresholds.verdict_supports:
-            pick = (best, "supports", p)
-        elif label == "contradicts" and p >= thresholds.verdict_contradicts:
-            pick = (best, "contradicts", p)
+    strong = [i for i in supporting if label_p(i)[1] >= thresholds.verdict_supports]
+    if strong:
+        best = max(strong, key=lambda i: label_p(i)[1])
+        pick = (best, "supports", label_p(best)[1])
+    elif not supporting:
+        strong = [i for i in contradicting if label_p(i)[1] >= thresholds.verdict_contradicts]
+        if strong:
+            best = max(strong, key=lambda i: label_p(i)[1])
+            pick = (best, "contradicts", label_p(best)[1])
     if pick is None:
-        i = min(range(len(found)), key=lambda k: _p_unrelated(results[k]))
+        i = min(
+            range(len(found)),
+            key=lambda k: (results[k].label == "contradicts", _p_unrelated(results[k])),
+        )
         if _p_unrelated(results[i]) >= CONTEXT_UNRELATED_BELOW:
             for r in results:
                 jev.record_action(r.decision_id, "skip")

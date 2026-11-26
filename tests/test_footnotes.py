@@ -1,4 +1,5 @@
 import sqlite3
+from datetime import date
 from typing import Any
 
 import pytest
@@ -7,6 +8,7 @@ from ibid.config import Thresholds
 from ibid.gateway import GatewayUpstreamError
 from ibid.models import Claim
 from ibid.pipeline import claims, route, verify
+from ibid.sources import weather
 from ibid.sources import LOOKUPS, Found, SourceDeps
 from tests.fakes import FakeJev, FakeOllama
 
@@ -64,7 +66,7 @@ async def test_supports_at_070(conn: sqlite3.Connection) -> None:
     jev = FakeJev(conn, {"verdict_e": {"supports": 0.7, "contradicts": 0.1, "unrelated": 0.2}})
     d = await verify.judge(jev, TH, CLAIM, [found()], SUBJECT)
     assert d is not None and d.verdict == "supports" and d.p == 0.7
-    assert d.text == "Diane flood, 1955-08-18: Heavy rain fell."
+    assert d.text == "Diane flood, 1955-08-18: Heavy rain fell. More followed."
     assert action(conn, d.decision_id) == "auto"
 
 
@@ -84,8 +86,9 @@ async def test_contradicts_without_context_is_none(conn: sqlite3.Connection) -> 
 
 async def test_contradiction_wording_is_gentle() -> None:
     text = verify.footnote_text(CLAIM, found(), "contradicts", "Walt")
-    assert text == "The record says: Heavy rain fell. Walt remembers: “it rained all day”."
+    assert text == "The record says: Heavy rain fell. More followed. Walt remembers it differently."
     assert not any(w in text.lower() for w in ("wrong", "incorrect", "false"))
+    assert "“" not in text and CLAIM.text not in text
 
 
 def test_banned_word_in_excerpt_falls_back() -> None:
@@ -97,7 +100,7 @@ def test_banned_word_in_excerpt_falls_back() -> None:
 
 def test_footnote_omits_published_when_none() -> None:
     f = found(published=None)
-    assert verify.footnote_text(CLAIM, f, "supports", "Walt") == "Diane flood: Heavy rain fell."
+    assert verify.footnote_text(CLAIM, f, "supports", "Walt") == "Diane flood: Heavy rain fell. More followed."
 
 
 def test_excerpt_trimmed_at_word_boundary() -> None:
@@ -178,3 +181,67 @@ async def test_extract_drops_unknown_kind() -> None:
 async def test_extract_caps_at_six() -> None:
     ollama = FakeOllama([[draft_reply(text=f"c{i}") for i in range(9)]])
     assert len(await claims.extract(ollama, "m", "story", "Walt", None)) == 6
+
+
+def test_era5_footnote_keeps_the_figure() -> None:
+    daily = {
+        "time": ["1955-08-17", "1955-08-18", "1955-08-19"],
+        "precipitation_sum": [2.0, 80.1, 5.5],
+        "snowfall_sum": [0.0, 0.0, 0.0],
+        "temperature_2m_max": [24.0, 22.1, 21.0],
+        "temperature_2m_min": [18.0, 17.9, 16.0],
+    }
+    ex = weather._excerpt("Stroudsburg, Pennsylvania, United States", 40.9869, -75.1946, date(1955, 8, 17), date(1955, 8, 19), daily)
+    f = Found("era5", "u", "ERA5 reanalysis (Open-Meteo archive)", "1955-08-17", ex, None, {})
+    for verdict in ("supports", "contradicts", "context"):
+        assert "80.1 mm" in verify.footnote_text(CLAIM, f, verdict, "Walt")  # type: ignore[arg-type]
+
+
+def test_trim_does_not_split_on_abbreviations() -> None:
+    assert verify._trim("On Aug. 18 the Brodhead Creek rose eleven feet.") == "On Aug. 18 the Brodhead Creek rose eleven feet."
+    assert verify._trim("Mrs. J. Smith of St. Louis, Pa. reported the rise.") == "Mrs. J. Smith of St. Louis, Pa. reported the rise."
+
+
+def test_trim_takes_sentences_until_long_enough() -> None:
+    long_first = "The river rose past the porch on the night of the great storm. Then it fell. Later still."
+    assert verify._trim(long_first) == "The river rose past the porch on the night of the great storm."
+    assert verify._trim("Rain fell. It kept falling through the whole night until dawn. Done.") == (
+        "Rain fell. It kept falling through the whole night until dawn."
+    )
+
+
+async def test_conflicting_evidence_never_contradicts(conn: sqlite3.Connection) -> None:
+    jev = FakeJev(conn, {"verdict_e0": ("supports", 0.72), "verdict_e1": ("contradicts", 0.90)})
+    d = await verify.judge(jev, TH, CLAIM, [found(), found()], SUBJECT)
+    assert d is not None and d.verdict == "supports" and d.found_index == 0
+
+
+async def test_subthreshold_contradicts_does_not_block_supports(conn: sqlite3.Connection) -> None:
+    jev = FakeJev(conn, {"verdict_e0": ("supports", 0.80), "verdict_e1": ("contradicts", 0.84)})
+    d = await verify.judge(jev, TH, CLAIM, [found(), found()], SUBJECT)
+    assert d is not None and d.verdict == "supports" and d.found_index == 0
+
+
+async def test_subthreshold_supports_blocks_contradicts(conn: sqlite3.Connection) -> None:
+    jev = FakeJev(conn, {"verdict_e0": ("supports", 0.60), "verdict_e1": ("contradicts", 0.90)})
+    d = await verify.judge(jev, TH, CLAIM, [found(), found()], SUBJECT)
+    assert d is not None and d.verdict == "context" and d.found_index == 0
+
+
+def test_banned_inflections_trigger_fallback() -> None:
+    f = found(excerpt="The flood was incorrectly reported in town.")
+    assert verify.footnote_text(CLAIM, f, "supports", "Walt") == "Diane flood, 1955-08-18."
+
+
+def test_banned_narrator_name_is_replaced() -> None:
+    text = verify.footnote_text(CLAIM, found(), "contradicts", "Wrongway")
+    assert text == "The record says: Heavy rain fell. More followed. The narrator remembers it differently."
+
+
+def test_empty_excerpt_is_citation_only() -> None:
+    assert verify.footnote_text(CLAIM, found(excerpt="  "), "supports", "Walt") == "Diane flood, 1955-08-18."
+
+
+def test_title_fallback_uses_human_source_name() -> None:
+    f = Found("loc_search", "u", "a false alarm", None, "x", None, {})
+    assert verify.footnote_text(CLAIM, f, "context", "Walt") == "Chronicling America search: x"
