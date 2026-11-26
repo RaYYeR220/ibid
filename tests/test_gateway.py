@@ -222,3 +222,41 @@ async def test_new_client_loads_stored_ids(conn: sqlite3.Connection) -> None:
     async with GatewayClient(conn=conn) as c2:
         await c2.request("box", "GET", "/x")
     assert route.called
+
+
+@respx.mock
+async def test_stream_open_transport_error_logs_status_0(
+    client: GatewayClient, conn: sqlite3.Connection
+) -> None:
+    respx.get(f"{BOX}/dl").mock(side_effect=httpx.ConnectError("down"))
+    with pytest.raises(GatewayUpstreamError) as e:
+        async with client.stream("box", "GET", "/dl"):
+            pass
+    assert e.value.status == 0
+    rows = conn.execute("SELECT status FROM gateway_log").fetchall()
+    assert [r["status"] for r in rows] == [0]
+
+
+@respx.mock
+async def test_stream_midbody_read_error_is_upstream(
+    client: GatewayClient, conn: sqlite3.Connection
+) -> None:
+    respx.get(f"{BOX}/dl").respond(200, content=b"abc")
+    with pytest.raises(GatewayUpstreamError):
+        async with client.stream("box", "GET", "/dl"):
+            raise httpx.ReadError("cut")
+    rows = conn.execute("SELECT status FROM gateway_log").fetchall()
+    assert [r["status"] for r in rows] == [200]
+
+
+@pytest.mark.parametrize("exc", [httpx.StreamConsumed(), ValueError("bug")])
+@respx.mock
+async def test_stream_caller_error_propagates_unchanged(
+    client: GatewayClient, conn: sqlite3.Connection, exc: Exception
+) -> None:
+    respx.get(f"{BOX}/dl").respond(200, content=b"abc")
+    with pytest.raises(type(exc)):
+        async with client.stream("box", "GET", "/dl"):
+            raise exc
+    rows = conn.execute("SELECT status FROM gateway_log").fetchall()
+    assert [r["status"] for r in rows] == [200]

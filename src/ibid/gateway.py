@@ -222,6 +222,7 @@ class GatewayClient:
         url = self._url(provider, path)
         started = time.monotonic()
         status = 0
+        opened = False
         try:
             async with self._http.stream(
                 method,
@@ -231,12 +232,15 @@ class GatewayClient:
                 headers=_without_auth(headers),
                 timeout=timeout,
             ) as resp:
+                opened = True
                 status = resp.status_code
                 if status >= 400:
                     await resp.aread()
                     raise _error_for(provider, status, _message(resp))
                 yield resp
         except httpx.HTTPError as exc:
+            if opened and not isinstance(exc, httpx.TransportError):
+                raise
             raise GatewayUpstreamError(provider, status, f"{type(exc).__name__}: {exc}") from exc
         finally:
             self._log(provider, method, path, status, started)
