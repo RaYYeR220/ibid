@@ -1,11 +1,9 @@
 # Ibid eval datasets
 
-These are the two labelled sets behind the numbers in the README. They live next to the runners: `eval/retell/dataset.jsonl` (retold-story pairs, the narrator "Wendell" is fictional) and `eval/footnotes/dataset.jsonl` (claims with known ground truth). The narrators and their tellings are fictional; the background events, weather values and prices are real and each row carries its source. Below, `retell.jsonl` and `claims.jsonl` mean those two dataset files.
+These are the two labelled sets behind the numbers in the README. They live next to the runners: `eval/retell/dataset.jsonl` (retold-story pairs, the narrator "Wendell" is fictional) and `eval/footnotes/dataset.jsonl` (claims with known ground truth). The narrators and their tellings are fictional; the background events, weather values and prices are real and each row carries its source.
 
 
-Two labelled JSONL datasets, all people fictional, background events real.
-
-## retell.jsonl (78 rows)
+## eval/retell/dataset.jsonl (78 rows)
 - same_event=true: 36 (30 `same_narrator`, 6 `cross_narrator` with a conflicting fact told by a different narrator: sibling, spouse, daughter-in-law style)
 - same_event=false: 42 = 36 `hard_neg:<theme>` + 6 `easy_neg`
 - Structure: 18 "families", each two distinct events sharing narrator, place, people, vocabulary (two floods, two fishing trips with the same uncle, first/second car, two Thanksgivings, two dances, two blizzards, two weddings, two hurricanes, two Polish Christmas Eves/political events, two Irish storms...). Each event has an earlier telling `a` (108-124 words, spoken style) and a later telling `b`. Positives pair a/b of the same event; hard negatives pair `a` of one event with `b` of the sibling event (both directions); easy negatives pair unrelated families.
@@ -13,7 +11,7 @@ Two labelled JSONL datasets, all people fictional, background events real.
 - Number/wording drift is deliberate (e.g. forty pounds -> near fifty; blister half dollar -> silver dollar; power out 9 vs 11 days). `new_details_in_b` lists details absent from `a`. Cross-narrator rows list the conflicts in `notes`.
 - Texts are synthetic (written for this eval, not real oral histories). Real background events: Hurricane Diane 1955, Agnes 1972, Camille 1969, Frederic 1979, Armistice Day blizzard 1940, Mississippi flood Apr 1965, Columbus Day storm 1962, Dec 1964 Oregon flood, Chicago blizzards 1967/1979, Gdansk Aug 1980, martial law 13 Dec 1981, Dec 1970 shipyard shootings, Debbie 1961, Charley 1986. Narrator-level details (e.g. death counts, who was where) are fiction and not verified.
 
-## claims.jsonl (52 rows)
+## eval/footnotes/dataset.jsonl (52 rows)
 | kind | rows | supports | contradicts | unverifiable |
 |---|---|---|---|---|
 | weather | 16 | 8 | 6 | 2 |
@@ -32,9 +30,11 @@ Two labelled JSONL datasets, all people fictional, background events real.
 - Day-of-week claims (20 Jul 1969, 18 May 1980, 5 Feb 1978 = Sunday) computed locally with Python `datetime`, not fetched.
 
 ## Not verified / caveats
+- The `newspaper` kind includes events after 1964 (the router only offers the newspaper source before 1964), and Wikipedia stands in for a newspaper archive.
+- The footnotes eval scores extracted claims, not full tellings; the `telling` field is context only and is never given to a method.
 - No movie ticket price row (no source opened). No Polish or Irish weather beyond Dublin 16 Sep 1961.
 - The Lions 1962 game weather: ERA5 is a daily 0.0 mm for Detroit on 1962-11-22; the contradiction is against that value only.
-- Rows in `claims.jsonl` with kind `newspaper` have Wikipedia as source, not a newspaper.
+- Rows in `eval/footnotes/dataset.jsonl` with kind `newspaper` have Wikipedia as source, not a newspaper.
 - Seamus's "eleven died" is narrator fiction; actual Irish toll of the Sept 1961 storm was not checked.
 
 ## URLs fetched (about 43 HTTP requests, one 429 from Wikipedia on the first burst, then slowed down)

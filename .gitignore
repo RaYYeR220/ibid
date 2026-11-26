@@ -19,3 +19,5 @@ mockups/
 variants/
 node_modules/
 dist/
+results/.eval-budget.json
+results/scratch-*.json

@@ -10,7 +10,6 @@ characters. Exit code 1 when a required check fails."""
 
 import argparse
 import asyncio
-import re
 import sys
 import time
 from collections.abc import Awaitable, Callable, Mapping, Sequence
@@ -23,9 +22,8 @@ from ibid.config import get_settings
 from ibid.context import Ctx, build_ctx
 from ibid.gateway import GatewayClient, GatewayError
 from ibid.config import load_secrets
+from ibid.redact import mask, mask_text
 
-MASK_KEEP = 4
-_LONG_HEX = re.compile(r"\b[0-9a-fA-F]{32,}\b")
 OPEN_METEO_ARCHIVE = "https://archive-api.open-meteo.com/v1/archive"
 STROUDSBURG = (40.9865, -75.1946)
 EXPECTED_MM = 80.1
@@ -36,16 +34,6 @@ SMOKE_FOLDER = "Ibid smoke"
 SMOKE_FILE = "ibid-smoke.md"
 PINECONE_TRIES = 6
 PINECONE_WAIT_S = 3.0
-
-
-def mask(value: str) -> str:
-    return "****" + value[-MASK_KEEP:] if len(value) > MASK_KEEP else "****"
-
-
-def mask_text(text: str, secrets: Sequence[str] = ()) -> str:
-    for secret in sorted({s for s in secrets if s}, key=len, reverse=True):
-        text = text.replace(secret, mask(secret))
-    return _LONG_HEX.sub(lambda m: mask(m.group(0)), text)
 
 
 @dataclass

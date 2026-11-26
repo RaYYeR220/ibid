@@ -24,7 +24,6 @@ from ibid.sources import LOOKUPS, SourceDeps
 
 DATASET = Path(__file__).with_name("dataset.jsonl")
 DEFAULT_OUT = Path("results/footnotes.json")
-CLAIM_KINDS = ("weather", "newspaper", "web", "place", "price")
 IBID_VERDICT = {"supports": "supports", "contradicts": "contradicts", "context": "unverifiable"}
 
 
@@ -54,12 +53,12 @@ def memory_messages(row: dict[str, Any]) -> list[dict[str, Any]]:
 
 
 def to_claim(row: dict[str, Any], idx: int) -> Claim:
-    kind = row["kind"] if row["kind"] in CLAIM_KINDS else None
+    # kind stays None: the dataset's label is ground truth about the claim, not an input of the pipeline
     return Claim(
         id=idx,
         story_id=0,
         text=row["claim"],
-        kind=kind,
+        kind=None,
         when_text=row.get("when"),
         where_text=row.get("where"),
     )
@@ -71,7 +70,7 @@ async def ibid_verdict(
     claim = to_claim(row, idx)
     subject = ("eval", idx)
     meter.charge("jev", common.RATES["jev_call"])
-    routed = await common.retry_on_timeout(lambda: route.choose(deps.jev, thresholds, claim, subject))
+    routed = await route.choose(deps.jev, thresholds, claim, subject)
     out: dict[str, Any] = {
         "route": routed.label,
         "route_confidence": routed.confidence,
@@ -86,8 +85,8 @@ async def ibid_verdict(
     if routed.label in common.PAID_LOOKUPS:
         meter.charge("apify", common.RATES["apify_run"])
     meter.charge("jev", common.RATES["jev_call"] * 2)
-    found, draft = await common.retry_on_timeout(
-        lambda: verify.check_claim(deps.jev, thresholds, claim, routed.label, deps.source_deps, subject)
+    found, draft = await verify.check_claim(
+        deps.jev, thresholds, claim, routed.label, deps.source_deps, subject
     )
     out["found"] = len(found)
     if draft is not None:
@@ -108,20 +107,20 @@ async def score_item(
         "ibid_detail": None,
         "errors": {},
     }
-    errors: dict[str, str] = item["errors"]
+    errors: dict[str, Any] = item["errors"]
     try:
         messages = memory_messages(row)
         meter.llm(" ".join(m["content"] for m in messages), reply_tokens=20)
-        out = await common.retry_on_timeout(lambda: deps.ollama.chat_json(messages, deps.model, MemoryOut))
+        out = await deps.ollama.chat_json(messages, deps.model, MemoryOut)
         item["llm_memory"] = out.verdict
     except common.ERRORS as exc:
-        errors["llm_memory"] = f"{type(exc).__name__}: {exc}"
+        errors["llm_memory"] = common.describe_error(exc)
     try:
         detail = await ibid_verdict(row, deps, meter, thresholds, idx)
         item["ibid"] = detail["verdict"]
         item["ibid_detail"] = detail
     except common.ERRORS as exc:
-        errors["ibid"] = f"{type(exc).__name__}: {exc}"
+        errors["ibid"] = common.describe_error(exc)
     return item
 
 
@@ -136,6 +135,14 @@ def summarize(items: list[dict[str, Any]]) -> dict[str, Any]:
         ]
         res["n_errors"] = len(res["errors"])
         methods[method] = res
+    both = [i for i in items if i["llm_memory"] is not None and i["ibid"] is not None]
+    methods["common"] = {
+        "n": len(both),
+        "ibid_false_contradicts_n": metrics.footnote_metrics([(i["truth"], i["ibid"]) for i in both])["false_contradicts_n"],
+        "llm_memory_false_contradicts_n": metrics.footnote_metrics(
+            [(i["truth"], i["llm_memory"]) for i in both]
+        )["false_contradicts_n"],
+    }
     routed = [i["ibid_detail"] for i in items if i["ibid_detail"]]
     methods["ibid"]["unrouted"] = sum(1 for d in routed if not d["acted"])
     methods["ibid"]["context_footnotes"] = sum(1 for d in routed if d["draft"] == "context")
@@ -143,21 +150,40 @@ def summarize(items: list[dict[str, Any]]) -> dict[str, Any]:
 
 
 async def run_footnotes(
-    rows: list[dict[str, Any]], deps: FootnoteDeps, meter: CostMeter, thresholds: Thresholds
+    rows: list[dict[str, Any]],
+    deps: FootnoteDeps,
+    meter: CostMeter,
+    thresholds: Thresholds,
+    *,
+    n_dataset: int | None = None,
+    limit: int | None = None,
+    pilot: bool = False,
+    out: Path | None = None,
 ) -> dict[str, Any]:
     items: list[dict[str, Any]] = []
     partial = False
-    for idx, row in enumerate(rows):
-        if meter.over():
-            partial = True
-            break
-        items.append(await score_item(row, deps, meter, thresholds, idx))
-        meter.end_item(row["kind"])
-    return {
+    aborted: str | None = None
+    fatal: BaseException | None = None
+    try:
+        for idx, row in enumerate(rows):
+            if meter.over():
+                partial = True
+                break
+            items.append(await score_item(row, deps, meter, thresholds, idx))
+            meter.end_item(row["kind"])
+    except BaseException as exc:  # paid work done so far is written out whatever happened
+        aborted = common.reason(exc)
+        partial = True
+        if not isinstance(exc, Exception):
+            fatal = exc
+    result = {
         "n": len(items),
-        "n_dataset": len(rows),
-        "generated_at": common.now_iso(),
+        "n_dataset": n_dataset if n_dataset is not None else len(rows),
+        "limit": limit,
+        "pilot": pilot,
         "partial": partial,
+        "aborted": aborted,
+        "generated_at": common.now_iso(),
         "models": {"llm_memory": deps.model, "jev": getattr(deps.jev, "model", "jev-latest")},
         "thresholds": {
             "route_confidence": thresholds.route_confidence,
@@ -168,6 +194,11 @@ async def run_footnotes(
         "methods": summarize(items),
         "per_item": items,
     }
+    if out is not None:
+        common.write_json(out, result)
+    if fatal is not None:
+        raise fatal
+    return result
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
@@ -179,23 +210,35 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 
 
 async def amain(args: argparse.Namespace) -> int:
-    rows = common.load_rows(DATASET)
-    counts = dict(Counter(r["kind"] for r in rows))
+    all_rows = common.load_rows(DATASET)
+    total = len(all_rows)
+    counts = dict(Counter(r["kind"] for r in all_rows))
+    rows = all_rows
     if args.pilot:
         rows = common.pilot_rows(rows, common.PILOT_ITEMS, lambda r: r["kind"])
     elif args.limit is not None:
         rows = rows[: args.limit]
-    out = args.out or (Path("results/pilot-footnotes.json") if args.pilot else DEFAULT_OUT)
-    meter = CostMeter(cap_usd=common.cap_from_env())
-    async with common.live_ctx() as ctx:
-        deps = FootnoteDeps(ctx.ollama, ctx.jev, ctx.source_deps, ctx.settings.models.extract)
-        result = await run_footnotes(rows, deps, meter, ctx.thresholds)
+    out = args.out or common.default_out("footnotes", args)
+    ledger = common.Ledger.load(common.BUDGET_FILE, common.cap_from_env(), common.run_id_from_env())
+    try:
+        common.preflight(ledger, Path("results/scratch-pilot-footnotes.json"), full_run=not args.pilot and args.limit is None)
+    except common.BudgetError as exc:
+        print(f"refusing to start: {exc}", file=sys.stderr)
+        return 2
+    meter = CostMeter(cap_usd=ledger.remaining())
+    try:
+        async with common.live_ctx() as ctx:
+            deps = FootnoteDeps(ctx.ollama, ctx.jev, ctx.source_deps, ctx.settings.models.extract)
+            result = await run_footnotes(
+                rows, deps, meter, ctx.thresholds, n_dataset=total, limit=args.limit, pilot=args.pilot, out=out
+            )
+    finally:
+        ledger.add("footnotes", meter.spent)
     if args.pilot:
-        result["pilot"] = True
         est = meter.estimate_full(counts)
         result["estimated_full_run_usd"] = round(est, 4)
-        print(f"pilot: {result['n']} claims, spent ~${meter.spent:.4f}, estimated full run ({sum(counts.values())} claims) ~${est:.2f}")
-    common.write_json(out, result)
+        common.write_json(out, result)
+        print(f"pilot: {result['n']} claims, spent ~${meter.spent:.4f}, estimated full run ({total} claims) ~${est:.2f}")
     errs = sum(len(i["errors"]) for i in result["per_item"])
     print(f"wrote {out} (n={result['n']}, partial={result['partial']}, method errors={errs}, cost ~${meter.spent:.4f})")
     return 0

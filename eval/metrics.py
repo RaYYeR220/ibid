@@ -93,6 +93,23 @@ def cosine_report(scored: Sequence[Scored]) -> dict[str, Any]:
     return {**forward, "reverse": reverse, "pooled": binary_metrics(preds, labels)}
 
 
+def matched_recall_false_merge(
+    scores: Sequence[float], labels: Sequence[bool], target_recall: float | None
+) -> float | None:
+    """False-merge rate of a score threshold set as high as possible while still reaching target_recall."""
+    if target_recall is None:
+        return None
+    pos = sorted((s for s, y in zip(scores, labels, strict=True) if y), reverse=True)
+    neg = [s for s, y in zip(scores, labels, strict=True) if not y]
+    if not pos or not neg:
+        return None
+    need = math.ceil(target_recall * len(pos) - 1e-9)
+    if need <= 0:
+        return 0.0
+    t = pos[need - 1]
+    return sum(s >= t for s in neg) / len(neg)
+
+
 def footnote_metrics(rows: Sequence[tuple[str, str]]) -> dict[str, Any]:
     """rows = (truth, predicted) over scored claims, both in VERDICTS."""
     n = len(rows)
@@ -105,6 +122,7 @@ def footnote_metrics(rows: Sequence[tuple[str, str]]) -> dict[str, Any]:
         confusion[t][p] += 1
     return {
         "n_scored": n,
+        "false_contradicts_n": false_con,
         "false_contradicts": rate(false_con, n),
         "false_contradicts_of_predicted": rate(false_con, len(pred_con)),
         "supported_recall": rate(sum(p == "supports" for p in truth_sup), len(truth_sup)),

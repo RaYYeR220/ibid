@@ -5,7 +5,6 @@ import sqlite3
 from pathlib import Path
 from typing import Any
 
-import httpx
 import pytest
 
 from eval import common
@@ -122,30 +121,6 @@ async def test_retell_method_error_is_recorded_not_scored(conn: sqlite3.Connecti
     assert res["methods"]["ibid"]["n_scored"] == 4
 
 
-async def test_paid_call_retried_once_only_on_timeout() -> None:
-    calls = 0
-
-    async def flaky() -> str:
-        nonlocal calls
-        calls += 1
-        raise httpx.ReadTimeout("slow")
-
-    with pytest.raises(httpx.ReadTimeout):
-        await common.retry_on_timeout(flaky)
-    assert calls == 2
-
-    other = 0
-
-    async def broken() -> str:
-        nonlocal other
-        other += 1
-        raise SourceError("loc", 500, "boom")
-
-    with pytest.raises(SourceError):
-        await common.retry_on_timeout(broken)
-    assert other == 1
-
-
 def claim_row(i: int, truth: str, kind: str = "weather") -> dict[str, Any]:
     return {"id": f"c{i:03d}", "claim": f"claim {i}", "kind": kind, "where": "Here", "when": "1955-08-18", "truth": truth}
 
@@ -169,7 +144,7 @@ async def test_footnotes_source_error_is_error_not_verdict(
     res = await foot.run_footnotes([claim_row(1, "supports")], deps, CostMeter(cap_usd=5), TH)
     ibid = res["methods"]["ibid"]
     assert ibid["n_errors"] == 1 and ibid["n_scored"] == 0
-    assert ibid["errors"][0]["id"] == "c001" and "era5" in ibid["errors"][0]["error"]
+    assert ibid["errors"][0]["id"] == "c001" and ibid["errors"][0]["error"]["provider"] == "era5"
     assert res["per_item"][0]["ibid"] is None
     assert res["methods"]["llm_memory"]["n_scored"] == 1
 
