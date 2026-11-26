@@ -95,3 +95,17 @@ async def test_stream_chat_yields_chunks(ollama: Ollama) -> None:
     chunks = [c async for c in ollama.stream_chat([{"role": "user", "content": "x"}], "m1")]
     assert [c["choices"][0]["delta"]["content"] for c in chunks] == ["a", "b", "c"]
     assert json.loads(route.calls[0].request.content)["stream"] is True
+
+
+@respx.mock
+async def test_chat_json_skips_invalid_leading_fragment(ollama: Ollama) -> None:
+    route = respx.post(URL).respond(200, json=completion('see [1]: {"a":1}'))
+    assert (await ollama.chat_json([], "m1", Out)).a == 1
+    assert route.call_count == 1
+
+
+@respx.mock
+async def test_chat_json_skips_empty_object_prefix(ollama: Ollama) -> None:
+    route = respx.post(URL).respond(200, json=completion('{} then {"a":2}'))
+    assert (await ollama.chat_json([], "m1", Out)).a == 2
+    assert route.call_count == 1

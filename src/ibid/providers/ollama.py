@@ -1,5 +1,5 @@
 import json
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Iterator
 from typing import Any
 
 from pydantic import TypeAdapter, ValidationError
@@ -16,17 +16,21 @@ class LLMFormatError(Exception):
         self.raw = raw
 
 
-def _first_json(text: str) -> Any:
-    """Return the first complete JSON object or array found in text."""
+def _json_candidates(text: str) -> Iterator[Any]:
+    """Yield each complete top-level JSON object or array in text, in order."""
     decoder = json.JSONDecoder()
-    for i, ch in enumerate(text):
-        if ch in "{[":
+    i = 0
+    while i < len(text):
+        if text[i] in "{[":
             try:
-                value, _ = decoder.raw_decode(text, i)
+                value, end = decoder.raw_decode(text, i)
             except ValueError:
+                i += 1
                 continue
-            return value
-    raise ValueError("no JSON object or array found in reply")
+            yield value
+            i = end
+        else:
+            i += 1
 
 
 class Ollama:
@@ -73,10 +77,12 @@ class Ollama:
         raw = ""
         for attempt in range(2):
             raw = await self.chat(convo, model)
-            try:
-                return adapter.validate_python(_first_json(raw))
-            except (ValueError, ValidationError) as exc:
-                error = str(exc)
+            error = "no JSON object or array found in reply"
+            for candidate in _json_candidates(raw):
+                try:
+                    return adapter.validate_python(candidate)
+                except ValidationError as exc:
+                    error = str(exc)
             if attempt == 0:
                 convo = [
                     *convo,
