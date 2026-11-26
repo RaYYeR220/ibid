@@ -195,7 +195,8 @@ async def reply(ctx: Ctx, req: ChatRequest) -> AsyncIterator[str]:
     try:
         _mark_activity(ctx)
         caller = context.resolve(ctx, parse_markers(req.messages).token)
-        current_family.set(caller.family.id if caller.family is not None else None)
+        # Only a verified narrator token or a valid guest token (both carry a ref) names a family.
+        current_family.set(caller.family.id if caller.ref is not None and caller.family is not None else None)
         heard = context.spoken_turns(req.messages)
         if heard and heard[-1][0] == "user":
             _publish_turn(caller, "user", heard[-1][1])

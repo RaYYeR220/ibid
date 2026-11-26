@@ -94,15 +94,16 @@ FAMILY_OF = {
     "story_id": "SELECT family_id FROM stories WHERE id=?",
     "claim_id": "SELECT s.family_id FROM claims c JOIN stories s ON s.id=c.story_id WHERE c.id=?",
     "conv_id": (
-        "SELECT COALESCE(n.family_id, CASE WHEN c.narrator_id IS NULL AND c.status != 'parked' THEN "
-        "(SELECT id FROM families WHERE public=1 ORDER BY id LIMIT 1) END) "
+        "SELECT CASE WHEN c.narrator_id IS NOT NULL THEN n.family_id "
+        "WHEN c.status = 'ingested' THEN (SELECT id FROM families WHERE public=1 ORDER BY id LIMIT 1) END "
         "FROM calls c LEFT JOIN narrators n ON n.id=c.narrator_id WHERE c.el_conversation_id=?"
     ),
 }
 
 
 def job_family(conn: sqlite3.Connection, payload: dict[str, Any]) -> int | None:
-    """The family a job works for, for the connector log; None when the payload does not say."""
+    """The family a job works for, for the connector log; None when the payload does not say or the call's
+    owner is not settled yet (no call row, parked, or a call not yet filed under a narrator or as a guest)."""
     for key, sql in FAMILY_OF.items():
         value = payload.get(key)
         if value is None:

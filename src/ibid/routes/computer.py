@@ -72,7 +72,7 @@ async def computer(request: Request) -> Response:
         )
     body = {
         **base,
-        "checkpoints": {"count": len(checkpoints), "times": [c.created_at for c in checkpoints[:CHECKPOINTS_SHOWN]]},
+        "checkpoints": {"count": len(checkpoints)},
         "jobs": {"queued_or_running": by_status.get("queued", 0) + by_status.get("running", 0)},
     }
     cache.update(at=time.monotonic(), body=body)

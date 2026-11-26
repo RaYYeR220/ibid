@@ -43,7 +43,7 @@ async def test_gateway_rows_stamped_with_family_from_job_and_brain(ctx: Ctx, hal
                 yield c
 
     try:
-        for token, expected in ((call_token(ctx, 1), 1), (calltoken.issue_guest(calltoken.derive_key(ctx.secrets.init), int(ctx.clock().timestamp())), 2), ("junk", 2)):
+        for token, expected in ((call_token(ctx, 1), 1), (calltoken.issue_guest(calltoken.derive_key(ctx.secrets.init), int(ctx.clock().timestamp())), 2), ("junk", None)):
             spy = Spy()
             spy.queue(content_chunk("Hi"))
             ctx.ollama = spy  # type: ignore[assignment]
@@ -51,6 +51,57 @@ async def test_gateway_rows_stamped_with_family_from_job_and_brain(ctx: Ctx, hal
             _ = [c async for c in brain.reply(ctx, req)]
             await brain.drain(ctx)
             assert observed[-1] == expected, token
+    finally:
+        if ctx.writer is not None:
+            ctx.writer.close()
+
+
+async def test_unsettled_call_job_unattributed(ctx: Ctx, halloran: dict[str, int]) -> None:
+    conn = ctx.conn
+    conn.execute("INSERT INTO families(id, slug, name, pinecone_ns, public) VALUES(2, 'guestbook', 'G', 'guestbook', 1)")
+    conn.execute(
+        "INSERT INTO calls(id, narrator_id, el_conversation_id, direction, status) VALUES"
+        "(11, NULL, 'c_new', 'inbound', 'inbound'),"
+        "(12, NULL, 'c_parked', 'inbound', 'parked'),"
+        "(13, NULL, 'c_guest', 'inbound', 'ingested'),"
+        "(14, 2, 'c_june', 'outbound', 'inbound')"
+    )
+    expected = {"c_missing": None, "c_new": None, "c_parked": None, "c_guest": 2, "c_june": 1}
+    for conv, family in expected.items():
+        assert worker.job_family(conn, {"conv_id": conv}) == family, conv
+
+
+async def test_brain_attributes_only_verified_or_guest_tokens(ctx: Ctx, halloran: dict[str, int]) -> None:
+    ctx.conn.execute("INSERT INTO families(id, slug, name, pinecone_ns, public) VALUES(2, 'guestbook', 'G', 'guestbook', 1)")
+    server.prepare(ctx)
+    now = int(ctx.clock().timestamp())
+    key = calltoken.derive_key(ctx.secrets.init)
+    tokens = {
+        "narrator": (call_token(ctx, 1), 1),
+        "guest": (calltoken.issue_guest(key, now), 2),
+        "expired": (call_token(ctx, 1, now=now - 10 * 24 * 3600), None),
+        "forged": (call_token(ctx, 1)[:-4] + "0000", None),
+        "none": ("", None),
+    }
+    observed: list[int | None] = []
+
+    class Spy(FakeOllama):
+        async def stream_chat(self, messages, model, tools=None):  # type: ignore[no-untyped-def]
+            observed.append(current_family.get())
+            async for c in super().stream_chat(messages, model, tools):
+                yield c
+
+    try:
+        for name, (token, expected) in tokens.items():
+            current_family.set(99)
+            spy = Spy()
+            spy.queue(content_chunk("Hi"))
+            ctx.ollama = spy  # type: ignore[assignment]
+            marker = f" [[ibid_call={token}]]" if token else ""
+            req = brain.ChatRequest(messages=[{"role": "system", "content": "p" + marker}, {"role": "user", "content": "hello"}])
+            _ = [c async for c in brain.reply(ctx, req)]
+            await brain.drain(ctx)
+            assert observed[-1] == expected, name
     finally:
         if ctx.writer is not None:
             ctx.writer.close()

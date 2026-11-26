@@ -21,7 +21,7 @@ recreate() {
   sprite-env services create "$svc" --cmd "$python_bin" --dir "$app" --env "$envs" "$@"
 }
 
-recreate web --args "-m,uvicorn,ibid.server:app,--host,0.0.0.0,--port,8080" --http-port 8080
-recreate worker --args "-m,ibid.worker"
+recreate web --args=-m,uvicorn,ibid.server:app,--host,0.0.0.0,--port,8080 --http-port 8080
+recreate worker --args=-m,ibid.worker
 sprite-env services list
 SH

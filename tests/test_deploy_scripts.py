@@ -35,7 +35,8 @@ def test_services_script_is_idempotent_and_runs_from_the_venv() -> None:
     assert 'sprite-env services delete "$svc" >/dev/null 2>&1 || true' in text
     assert "grep -q" not in text and "uv run" not in text
     assert '.venv/bin/python' in text
-    assert "-m,uvicorn,ibid.server:app,--host,0.0.0.0,--port,8080" in text and "-m,ibid.worker" in text
+    assert "--args=-m,uvicorn,ibid.server:app,--host,0.0.0.0,--port,8080" in text and "--args=-m,ibid.worker" in text
+    assert '--args "-m' not in text
 
 
 def test_setup_script_has_no_early_exit_pipe_and_writes_version() -> None:

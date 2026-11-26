@@ -252,8 +252,8 @@ async def test_computer_anonymous_minimal(client: httpx.AsyncClient, ctx: Ctx, m
 
     monkeypatch.setattr(sprite, "list_checkpoints", fake)
     body = (await get(client, "/api/computer")).json()
-    times = ["2026-11-03T00:00:00Z", "2026-11-02T00:00:00Z", "2026-11-01T00:00:00Z"]
-    assert body["checkpoints"] == {"count": 3, "times": times}
+    assert body["checkpoints"] == {"count": 3}
+    assert "2026-11" not in json.dumps(body)
     assert body["jobs"] == {"queued_or_running": 1}
     assert "last_brain_activity_unix" not in body and "before:merge" not in json.dumps(body)
     assert body["providers"] == ["box", "ollama"] and "version" in body
@@ -359,3 +359,51 @@ async def test_anonymous_gateway_ledger_hides_private_and_unattributed(client: h
     rows = (await get(client, "/api/ledger/gateway")).json()
     assert {r["path"] for r in rows} == {"/v1/chat/completions", "/indexes/i/records/namespaces/guestbook/search"}
     assert len((await get(client, "/api/ledger/gateway", admin=True)).json()) == 5
+
+
+async def test_anonymous_gateway_allowlist_and_family_filter_both_apply(
+    client: httpx.AsyncClient, ctx: Ctx
+) -> None:
+    ctx.conn.execute(
+        "INSERT INTO gateway_log(provider, method, path, status, ms, family_id) VALUES"
+        "('box', 'GET', '/2.0/folders/0/items', 200, 1, 2),"
+        "('flymachines', 'GET', '/v1/apps', 200, 1, 2),"
+        "('elevenlabs', 'GET', '/v1/convai/conversations/conv_x', 200, 1, 2),"
+        "('elevenlabs', 'POST', '/v1/convai/twilio/outbound-call', 200, 1, 2),"
+        "('elevenlabs', 'GET', '/v1/convai/phone-numbers', 200, 1, 2),"
+        "('pinecone', 'POST', '/indexes/i/records/namespaces/halloran/search', 200, 1, 2),"
+        "('typesafe', 'POST', '/v1/systemone', 200, 1, 1),"
+        "('typesafe', 'POST', '/v1/systemone', 200, 1, NULL),"
+        "('typesafe', 'POST', '/v1/systemone', 200, 7, 2)"
+    )
+    rows = (await get(client, "/api/ledger/gateway?limit=200")).json()
+    assert sorted((r["provider"], r["path"]) for r in rows) == sorted(
+        [
+            ("ollama", "/v1/chat/completions"),
+            ("pinecone", "/indexes/i/records/namespaces/guestbook/search"),
+            ("typesafe", "/v1/systemone"),
+        ]
+    )
+    assert len((await get(client, "/api/ledger/gateway?limit=200", admin=True)).json()) == 14
+
+
+def test_gateway_paths_redact_ids() -> None:
+    from ibid.routes.ledger import redact_path
+
+    assert redact_path("/v2/actor-runs/8KJH29sdfhk3j2h4k5/log") == "/v2/actor-runs/:id/log"
+    assert redact_path("/v2/datasets/12345/items") == "/v2/datasets/:id/items"
+    assert redact_path("/x/123e4567-e89b-12d3-a456-426614174000") == "/x/:id"
+    assert redact_path("/v1/chat/completions") == "/v1/chat/completions"
+    assert redact_path("/indexes/ibid-stories/records/namespaces/guestbook/search") == (
+        "/indexes/ibid-stories/records/namespaces/guestbook/search"
+    )
+
+
+async def test_anonymous_gateway_paths_are_redacted(client: httpx.AsyncClient, ctx: Ctx) -> None:
+    ctx.conn.execute(
+        "INSERT INTO gateway_log(provider, method, path, status, ms, family_id) VALUES"
+        "('apify', 'GET', '/v2/actor-runs/AbCdEfGhIjKlMnOpQr', 200, 1, 2)"
+    )
+    anon = (await get(client, "/api/ledger/gateway")).json()
+    assert "/v2/actor-runs/:id" in {r["path"] for r in anon}
+    assert "AbCdEfGh" not in json.dumps(anon)
