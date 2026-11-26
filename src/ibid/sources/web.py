@@ -10,7 +10,8 @@ async def lookup(claim: Claim, deps: SourceDeps) -> list[Found]:
     for item in items:
         meta = item.get("metadata") or {}
         url = meta.get("url")
-        if not url:
+        markdown = str(item.get("markdown") or "").strip()
+        if not url or not markdown:
             continue
         out.append(
             Found(
@@ -18,7 +19,7 @@ async def lookup(claim: Claim, deps: SourceDeps) -> list[Found]:
                 url=str(url),
                 title=str(meta.get("title") or url),
                 published=None,
-                excerpt=str(item.get("markdown") or "")[:EXCERPT_CHARS],
+                excerpt=markdown[:EXCERPT_CHARS],
                 image_url=None,
                 raw=item,
             )

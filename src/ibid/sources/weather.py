@@ -13,33 +13,44 @@ ARCHIVE_URL = "https://archive-api.open-meteo.com/v1/archive"
 DAILY = "precipitation_sum,snowfall_sum,temperature_2m_max,temperature_2m_min"
 SUMMARY_OVER_DAYS = 7
 
-US_STATES = frozenset(
-    [
-        "alabama", "alaska", "arizona", "arkansas", "california", "colorado", "connecticut",
-        "delaware", "florida", "georgia", "hawaii", "idaho", "illinois", "indiana", "iowa",
-        "kansas", "kentucky", "louisiana", "maine", "maryland", "massachusetts", "michigan",
-        "minnesota", "mississippi", "missouri", "montana", "nebraska", "nevada", "new hampshire",
-        "new jersey", "new mexico", "new york", "north carolina", "north dakota", "ohio",
-        "oklahoma", "oregon", "pennsylvania", "rhode island", "south carolina", "south dakota",
-        "tennessee", "texas", "utah", "vermont", "virginia", "washington", "west virginia",
-        "wisconsin", "wyoming", "district of columbia",
-        "al", "ak", "az", "ar", "ca", "co", "ct", "de", "fl", "ga", "hi", "id", "il", "in", "ia",
-        "ks", "ky", "la", "me", "md", "ma", "mi", "mn", "ms", "mo", "mt", "ne", "nv", "nh", "nj",
-        "nm", "ny", "nc", "nd", "oh", "ok", "or", "pa", "ri", "sc", "sd", "tn", "tx", "ut", "vt",
-        "va", "wa", "wv", "wi", "wy", "dc",
-    ]
-)
+STATE_ABBR = {
+    "al": "alabama", "ak": "alaska", "az": "arizona", "ar": "arkansas", "ca": "california",
+    "co": "colorado", "ct": "connecticut", "de": "delaware", "fl": "florida", "ga": "georgia",
+    "hi": "hawaii", "id": "idaho", "il": "illinois", "in": "indiana", "ia": "iowa", "ks": "kansas",
+    "ky": "kentucky", "la": "louisiana", "me": "maine", "md": "maryland", "ma": "massachusetts",
+    "mi": "michigan", "mn": "minnesota", "ms": "mississippi", "mo": "missouri", "mt": "montana",
+    "ne": "nebraska", "nv": "nevada", "nh": "new hampshire", "nj": "new jersey", "nm": "new mexico",
+    "ny": "new york", "nc": "north carolina", "nd": "north dakota", "oh": "ohio", "ok": "oklahoma",
+    "or": "oregon", "pa": "pennsylvania", "ri": "rhode island", "sc": "south carolina",
+    "sd": "south dakota", "tn": "tennessee", "tx": "texas", "ut": "utah", "vt": "vermont",
+    "va": "virginia", "wa": "washington", "wv": "west virginia", "wi": "wisconsin", "wy": "wyoming",
+    "dc": "district of columbia",
+}
+US_STATES = frozenset(STATE_ABBR.values())
 
 
-def search_name(where_text: str) -> str:
+def parse_place(where_text: str) -> tuple[str, str | None]:
     parts = [p.strip() for p in where_text.split(",") if p.strip()]
-    if len(parts) >= 2 and parts[-1].replace(".", "").strip().lower() in US_STATES:
-        return parts[0]
-    return where_text.strip()
+    if len(parts) >= 2:
+        tail = parts[-1].replace(".", "").strip().lower()
+        state = STATE_ABBR.get(tail, tail if tail in US_STATES else None)
+        if state:
+            return parts[0], state
+    return where_text.strip(), None
 
 
 def _num(v: Any) -> str:
     return "n/a" if v is None else f"{v:.1f}"
+
+
+def _has_data(daily: Any) -> bool:
+    if not isinstance(daily, dict) or not daily.get("time"):
+        return False
+    return any(
+        v is not None
+        for key in ("precipitation_sum", "snowfall_sum", "temperature_2m_max", "temperature_2m_min")
+        for v in daily.get(key) or []
+    )
 
 
 def _excerpt(place: str, lat: float, lon: float, start: date, end: date, daily: dict[str, list[Any]]) -> str:
@@ -81,8 +92,9 @@ async def lookup(claim: Claim, deps: SourceDeps) -> list[Found]:
     if window is None or not claim.where_text or not claim.where_text.strip():
         return []
     start, end = window
+    city, state = parse_place(claim.where_text)
     params: dict[str, str | int] = {
-        "name": search_name(claim.where_text),
+        "name": city,
         "count": 1,
         "language": "en",
         "format": "json",
@@ -95,6 +107,10 @@ async def lookup(claim: Claim, deps: SourceDeps) -> list[Found]:
     if not results:
         return []
     hit = results[0]
+    if str(hit.get("name", "")).strip().lower() != city.lower():
+        return []
+    if state and str(hit.get("admin1", "")).strip().lower() != state:
+        return []
     lat, lon = float(hit["latitude"]), float(hit["longitude"])
     req = deps.http.build_request(
         "GET",
@@ -111,6 +127,8 @@ async def lookup(claim: Claim, deps: SourceDeps) -> list[Found]:
     resp = await deps.http.send(req)
     _check(resp)
     body = resp.json()
+    if not _has_data(body.get("daily")):
+        return []
     place = ", ".join(str(hit[k]) for k in ("name", "admin1", "country") if hit.get(k))
     excerpt = _excerpt(place, lat, lon, start, end, body.get("daily") or {})
     return [

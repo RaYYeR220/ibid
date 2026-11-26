@@ -10,10 +10,16 @@ BASE_YEAR = 2025
 FIRST_YEAR = 1913
 SERIES_URL = "https://fred.stlouisfed.org/series/CPIAUCNS"
 
-_DOLLARS = re.compile(r"\$\s?(\d[\d,]*(?:\.\d+)?)")
-_CENTS = re.compile(r"(\d+(?:\.\d+)?)\s*(?:cents?\b|¢)", re.I)
+_SCALE = r"(?:\s*(?:million|billion|trillion|thousand|grand|k)\b)"
+_DOLLARS = re.compile(r"\$\s?(\d[\d,]*(?:\.\d+)?)(" + _SCALE + r")?", re.I)
+_CENTS = re.compile(r"(\d+(?:\.\d+)?)(" + _SCALE + r")?\s*(?:cents?\b|¢)", re.I)
 _COINS = re.compile(r"\ba (quarter|dime|nickel|penny|dollar)\b", re.I)
 _COIN_VALUE = {"quarter": 0.25, "dime": 0.10, "nickel": 0.05, "penny": 0.01, "dollar": 1.0}
+_CONTEXT_AFTER = frozenset(
+    "for each apiece cost costs was were paid bought buy buys got gallon ticket hour".split()
+)
+_CONTEXT_BEFORE = frozenset("cost costs paid was were".split())
+_WORD = re.compile(r"[a-z']+")
 _YEAR = re.compile(r"(?<![\d$.,])(19\d\d|20[0-2]\d)(?!\d)")
 
 
@@ -23,14 +29,30 @@ def load_cpi() -> dict[int, float]:
     return {int(r["year"]): float(r["cpi"]) for r in csv.DictReader(text.splitlines())}
 
 
+def _coin_is_price(text: str, start: int, end: int) -> bool:
+    after = _WORD.findall(text[end:].lower())[:3]
+    if after[:2] == ["a", "dozen"]:
+        return False
+    before = _WORD.findall(text[:start].lower())[-2:]
+    return bool(set(after) & _CONTEXT_AFTER or set(before) & _CONTEXT_BEFORE)
+
+
 def parse_amount(text: str) -> float | None:
-    if m := _DOLLARS.search(text):
-        return float(m[1].replace(",", ""))
-    if m := _CENTS.search(text):
-        return float(m[1]) / 100
-    if m := _COINS.search(text):
-        return _COIN_VALUE[m[1].lower()]
-    return None
+    found: set[float] = set()
+    for m in _DOLLARS.finditer(text):
+        if m[2]:
+            return None
+        found.add(round(float(m[1].replace(",", "")), 4))
+    for m in _CENTS.finditer(text):
+        if m[2]:
+            return None
+        found.add(round(float(m[1]) / 100, 4))
+    for m in _COINS.finditer(text):
+        if _coin_is_price(text, m.start(), m.end()):
+            found.add(_COIN_VALUE[m[1].lower()])
+    if len(found) != 1:
+        return None
+    return found.pop()
 
 
 def parse_year(*texts: str | None) -> int | None:

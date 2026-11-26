@@ -209,7 +209,7 @@ async def test_newspapers_cloudflare_falls_back_to_apify(http: httpx.AsyncClient
     out = await newspapers.lookup(claim("The flood hit Stroudsburg", when_text="1955-08-18"), deps(http, ap))
     assert len(out) == 1
     f = out[0]
-    assert f.source == "loc" and f.image_url is None and f.published is None
+    assert f.source == "loc_search" and f.image_url is None and f.published is None
     assert f.title == "Chronicling America search: flood hit Stroudsburg"
     assert len(f.excerpt) == 1200
     actor, inp = ap.calls[0]
@@ -224,9 +224,9 @@ async def test_newspapers_html_200_falls_back(http: httpx.AsyncClient) -> None:
     respx.get(LOC).mock(
         return_value=httpx.Response(200, html="<html>challenge</html>", headers={"content-type": "text/html"})
     )
-    ap = FakeApify([{"markdown": "page"}])
+    ap = FakeApify([{"markdown": "page " * 60}])
     out = await newspapers.lookup(claim("flood", when_text="1955-08-18"), deps(http, ap))
-    assert out[0].excerpt == "page"
+    assert out[0].excerpt == ("page " * 60).strip()
 
 
 @respx.mock
@@ -329,10 +329,10 @@ async def test_prices_inflation(http: httpx.AsyncClient) -> None:
         ("a loaf was 25 cents in 1965", None, 0.25),
         ("candy was 5¢ in 1965", None, 0.05),
         ("a quarter bought a movie in 1955", None, 0.25),
-        ("a dime in 1955", None, 0.10),
-        ("a nickel in 1955", None, 0.05),
-        ("a penny in 1955", None, 0.01),
-        ("a dollar in 1955", None, 1.0),
+        ("a soda was a dime in 1955", None, 0.10),
+        ("candy cost a nickel in 1955", None, 0.05),
+        ("a penny for a gumball in 1955", None, 0.01),
+        ("a ticket was a dollar in 1955", None, 1.0),
     ],
 )
 async def test_prices_parses_amounts(http: httpx.AsyncClient, text: str, when: str | None, amount: float) -> None:
@@ -350,3 +350,133 @@ def test_cpi_table_complete() -> None:
     t = prices.load_cpi()
     assert sorted(t) == list(range(1913, 2026))
     assert abs(t[1960] - 29.58) < 0.01
+
+
+# fix round 1
+
+SPRINGFIELD_MO = {
+    "results": [
+        {"name": "Springfield", "latitude": 37.2, "longitude": -93.3, "admin1": "Missouri", "country": "United States"}
+    ]
+}
+PARIS_TX = {
+    "results": [{"name": "Paris", "latitude": 33.6, "longitude": -95.5, "admin1": "Texas", "country": "United States"}]
+}
+
+
+@respx.mock
+async def test_weather_state_mismatch_returns_empty(http: httpx.AsyncClient) -> None:
+    respx.get(GEOCODE).mock(return_value=httpx.Response(200, json=SPRINGFIELD_MO))
+    arch = respx.get(ARCHIVE).mock(return_value=httpx.Response(200, json=STROUDSBURG_1955))
+    assert await weather.lookup(claim(when_text="1955-08-18", where_text="Springfield, IL"), deps(http)) == []
+    assert not arch.called
+
+
+@respx.mock
+async def test_weather_state_match_ok(http: httpx.AsyncClient) -> None:
+    respx.get(GEOCODE).mock(return_value=httpx.Response(200, json=SPRINGFIELD_MO))
+    respx.get(ARCHIVE).mock(return_value=httpx.Response(200, json=STROUDSBURG_1955))
+    out = await weather.lookup(claim(when_text="1955-08-18", where_text="Springfield, Missouri"), deps(http))
+    assert len(out) == 1
+    out = await weather.lookup(claim(when_text="1955-08-18", where_text="Springfield, MO"), deps(http))
+    assert len(out) == 1
+
+
+@respx.mock
+async def test_weather_name_mismatch_without_state_returns_empty(http: httpx.AsyncClient) -> None:
+    respx.get(GEOCODE).mock(return_value=httpx.Response(200, json=PARIS_TX))
+    respx.get(ARCHIVE).mock(return_value=httpx.Response(200, json=STROUDSBURG_1955))
+    assert await weather.lookup(claim(when_text="1955-08-18", where_text="Paris Plage"), deps(http, cc=None)) == []
+
+
+@respx.mock
+@pytest.mark.parametrize("daily", [None, {}, {"time": []}, "all-null"])
+async def test_weather_all_null_daily_returns_empty(http: httpx.AsyncClient, daily: Any) -> None:
+    if daily == "all-null":
+        daily = {
+            "time": ["1955-08-17", "1955-08-18"],
+            "precipitation_sum": [None, None],
+            "snowfall_sum": [None, None],
+            "temperature_2m_max": [None, None],
+            "temperature_2m_min": [None, None],
+        }
+    body = {"latitude": 41.0, "longitude": -75.2, "daily": daily}
+    respx.get(GEOCODE).mock(return_value=httpx.Response(200, json=STROUDSBURG_GEO))
+    respx.get(ARCHIVE).mock(return_value=httpx.Response(200, json=body))
+    assert await weather.lookup(claim(when_text="1955-08-18", where_text="Stroudsburg, PA"), deps(http)) == []
+
+
+@respx.mock
+@pytest.mark.parametrize(
+    "markdown",
+    [
+        "",
+        "short",
+        "Just a moment... " + "x" * 400,
+        "y" * 400 + " cf-chl-bypass",
+        "Enable JavaScript and cookies to continue " + "z" * 400,
+    ],
+)
+async def test_newspapers_fallback_challenge_page_returns_empty(http: httpx.AsyncClient, markdown: str) -> None:
+    respx.get(LOC).mock(return_value=httpx.Response(403, html="<html>Just a moment</html>"))
+    out = await newspapers.lookup(claim("flood", when_text="1955-08-18"), deps(http, FakeApify([{"markdown": markdown}])))
+    assert out == []
+
+
+@respx.mock
+async def test_newspapers_skips_empty_hits(http: httpx.AsyncClient) -> None:
+    body = {
+        "results": [
+            {"url": "https://www.loc.gov/item/e/", "title": "", "date": "1955-08-19"},
+            {"url": "https://www.loc.gov/item/ok/", "title": "T", "date": "1955-08-19"},
+        ]
+    }
+    respx.get(LOC).mock(return_value=httpx.Response(200, json=body))
+    out = await newspapers.lookup(claim("flood", when_text="1955-08-18"), deps(http))
+    assert [f.url for f in out] == ["https://www.loc.gov/item/ok/"]
+
+
+@respx.mock
+async def test_newspapers_fallback_source_is_loc_search(http: httpx.AsyncClient) -> None:
+    respx.get(LOC).mock(return_value=httpx.Response(403, html="<html>x</html>"))
+    out = await newspapers.lookup(
+        claim("flood", when_text="1955-08-18"), deps(http, FakeApify([{"markdown": "real page " * 40}]))
+    )
+    assert out[0].source == "loc_search" and out[0].raw == {"kind": "search_page"}
+
+
+async def test_web_skips_empty_markdown(http: httpx.AsyncClient) -> None:
+    ap = FakeApify(
+        [
+            {"metadata": {"url": "https://a.example", "title": "A"}, "markdown": "   "},
+            {"metadata": {"url": "https://b.example", "title": "B"}},
+            {"metadata": {"url": "https://c.example", "title": "C"}, "markdown": "content"},
+        ]
+    )
+    out = await web.lookup(claim("x"), deps(http, ap))
+    assert [f.url for f in out] == ["https://c.example"]
+
+
+@pytest.mark.parametrize(
+    "text",
+    ["the house cost $4 million", "it sold for $4k in 1975", "a $4 billion deal in 1990", "$4 thousand in 1970"],
+)
+async def test_prices_scale_word_returns_empty(http: httpx.AsyncClient, text: str) -> None:
+    assert await prices.lookup(claim(text, when_text="1980"), deps(http)) == []
+
+
+@pytest.mark.parametrize(
+    "text",
+    ["it was $4 and 25 cents", "a dollar and a quarter in 1960", "25 cents or maybe 30 cents"],
+)
+async def test_prices_multiple_amounts_returns_empty(http: httpx.AsyncClient, text: str) -> None:
+    assert await prices.lookup(claim(text, when_text="1960"), deps(http)) == []
+
+
+async def test_prices_quarter_idiom_returns_empty(http: httpx.AsyncClient) -> None:
+    assert await prices.lookup(claim("a quarter of the town came out", when_text="1960"), deps(http)) == []
+
+
+async def test_prices_dime_a_dozen_returns_empty(http: httpx.AsyncClient) -> None:
+    assert await prices.lookup(claim("those were a dime a dozen", when_text="1960"), deps(http)) == []
+    assert await prices.lookup(claim("they cost a dime a dozen", when_text="1960"), deps(http)) == []

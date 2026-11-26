@@ -13,6 +13,8 @@ LAST_YEAR = 1963
 MAX_WORDS = 6
 EXCERPT_CHARS = 1200
 BLOCKED_STATUSES = {403, 503}
+MIN_PAGE_CHARS = 200
+CHALLENGE_MARKERS = ("just a moment", "cf-chl", "enable javascript and cookies")
 
 STOPWORDS = frozenset(
     """a about after all also an and any are as at back be been before but by came can could did do
@@ -71,13 +73,17 @@ async def lookup(claim: Claim, deps: SourceDeps) -> list[Found]:
         url = item.get("url") or item.get("id")
         if not url:
             continue
+        title = str(item.get("title") or "").strip()
+        excerpt = str(_first(item.get("description")) or item.get("snippet") or "").strip()
+        if not title and not excerpt:
+            continue
         out.append(
             Found(
                 source="loc",
                 url=str(url),
-                title=str(item.get("title") or ""),
+                title=title,
                 published=item.get("date"),
-                excerpt=str(_first(item.get("description")) or item.get("snippet") or ""),
+                excerpt=excerpt,
                 image_url=_first(item.get("image_url")),
                 raw=item,
             )
@@ -91,15 +97,17 @@ async def _via_browser(q: str, search_url: str, deps: SourceDeps, status: int) -
     items = await run_actor("loc", deps, "apify/rag-web-browser", {"query": search_url, "maxResults": 1})
     if not items:
         return []
-    markdown = str(items[0].get("markdown") or "")
+    markdown = str(items[0].get("markdown") or "").strip()
+    if len(markdown) < MIN_PAGE_CHARS or any(m in markdown.lower() for m in CHALLENGE_MARKERS):
+        return []
     return [
         Found(
-            source="loc",
+            source="loc_search",
             url=search_url,
             title=f"Chronicling America search: {q}",
             published=None,
             excerpt=markdown[:EXCERPT_CHARS],
             image_url=None,
-            raw=items[0],
+            raw={"kind": "search_page"},
         )
     ]
