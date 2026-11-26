@@ -1,0 +1,79 @@
+import json
+import sqlite3
+from pathlib import Path
+
+import pytest
+
+from ibid import config, db
+
+SPEC_TABLES = {
+    "families", "narrators", "calls", "stories", "tellings", "details",
+    "disagreements", "claims", "evidence", "footnotes", "decisions", "reviews",
+    "questions", "box_files", "gateway_log", "jobs", "kv",
+}
+
+
+def test_migrate_creates_all_tables(conn: sqlite3.Connection) -> None:
+    rows = conn.execute(
+        "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'"
+    ).fetchall()
+    assert {r["name"] for r in rows} == SPEC_TABLES
+
+
+def test_migrate_is_idempotent(conn: sqlite3.Connection) -> None:
+    db.migrate(conn)
+
+
+def test_conversation_id_unique(conn: sqlite3.Connection) -> None:
+    sql = "INSERT INTO calls(el_conversation_id, direction, status) VALUES (?, 'inbound', 'done')"
+    conn.execute(sql, ("conv_1",))
+    with pytest.raises(sqlite3.IntegrityError):
+        conn.execute(sql, ("conv_1",))
+
+
+def test_connect_pragmas(conn: sqlite3.Connection) -> None:
+    assert conn.execute("PRAGMA foreign_keys").fetchone()[0] == 1
+    assert conn.execute("PRAGMA journal_mode").fetchone()[0] == "wal"
+
+
+def test_thresholds_defaults() -> None:
+    t = config.Thresholds()
+    assert t.retell_auto == 0.85
+    assert t.retell_ask == 0.50
+    assert t.two_versions == 0.80
+    assert t.route_confidence == 0.60
+    assert t.verdict_supports == 0.70
+    assert t.verdict_contradicts == 0.85
+    assert t.privacy_hold == 0.50
+    assert t.wrap_up == 0.75
+
+
+def test_settings_env_override(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("IBID_THRESHOLDS__RETELL_AUTO", "0.9")
+    monkeypatch.setenv("IBID_MODELS__BRAIN", "other-model")
+    s = config.Settings()
+    assert s.thresholds.retell_auto == 0.9
+    assert s.models.brain == "other-model"
+    assert s.models.extract == "gpt-oss:120b"
+    assert s.models.write == "kimi-k3"
+    assert s.pinecone_index == "ibid-stories"
+
+
+def test_load_secrets_generates_and_persists(tmp_path: Path) -> None:
+    first = config.load_secrets(tmp_path)
+    for v in (first.llm, first.wake, first.admin, first.init):
+        assert isinstance(v, str) and len(v) >= 32
+    assert len({first.llm, first.wake, first.admin, first.init}) == 4
+    assert config.load_secrets(tmp_path) == first
+
+
+def test_load_secrets_fills_missing_key(tmp_path: Path) -> None:
+    first = config.load_secrets(tmp_path)
+    path = tmp_path / "secrets.json"
+    data = json.loads(path.read_text())
+    del data["wake"]
+    path.write_text(json.dumps(data))
+    second = config.load_secrets(tmp_path)
+    assert second.llm == first.llm and second.admin == first.admin and second.init == first.init
+    assert second.wake and second.wake != first.wake
+    assert json.loads(path.read_text())["wake"] == second.wake
