@@ -83,19 +83,30 @@ def _household(conn: sqlite3.Connection, family_id: int) -> int:
     return int(cur.lastrowid or 0)
 
 
-def _resolve_narrator(conn: sqlite3.Connection, conv: Conversation, secret: str, now: int) -> int:
+def _call_time(ctx: Ctx, conv: Conversation) -> int:
+    """When the call started (tokens are checked against this), else now."""
+    return conv.start_unix or int(ctx.clock().timestamp())
+
+
+def _resolve_narrator(conn: sqlite3.Connection, conv: Conversation, key: str, started: int) -> int:
     """Signed call token, else caller ID on a phone call, else a guest of the public family.
 
     Plain dynamic variables are client-controlled on browser calls, so only a token Ibid signed counts.
-    A number shared inside one family maps to that family's household narrator; a number held in
-    several families raises CallParked.
+    A token Ibid signed that had expired when the call started, or names a narrator that is gone,
+    parks the call: it belongs to some family, never to the public guestbook. A number shared inside
+    one family maps to that family's household narrator; a number held in several families raises
+    CallParked.
     """
     token = conv.dynamic_vars.get(CALL_TOKEN_VAR)
+    signed = calltoken.read(key, token) if isinstance(token, str) else None
+    if signed is not None:
+        if started >= signed.expires:
+            raise CallParked("expired token")
+        if conn.execute("SELECT 1 FROM narrators WHERE id=?", (signed.narrator_id,)).fetchone() is None:
+            raise CallParked("token names an unknown narrator")
+        return signed.narrator_id
     if token is not None:
-        nid = calltoken.verify(secret, token, now) if isinstance(token, str) else None
-        if nid is not None and conn.execute("SELECT 1 FROM narrators WHERE id=?", (nid,)).fetchone():
-            return nid
-        log.warning("ignoring a call token that did not verify")
+        log.info("ignoring a call token Ibid did not sign")
     phone = phone_key(conv.caller)
     if phone:
         rows = conn.execute(
@@ -146,13 +157,14 @@ def _open_call(
 ) -> tuple[int, bool]:
     """The call row, and whether the call was parked instead of being given to a narrator."""
     conn = ctx.conn
+    key = calltoken.derive_key(ctx.secrets.init)
+    started = _call_time(ctx, conv)
     with transaction(conn):
         if existing is not None and existing["narrator_id"] is not None:
             narrator_id = int(existing["narrator_id"])
         else:
-            now = int(ctx.clock().timestamp())
             try:
-                narrator_id = _resolve_narrator(conn, conv, ctx.secrets.init, now)
+                narrator_id = _resolve_narrator(conn, conv, key, started)
             except CallParked as exc:
                 db.kv_set(conn, parked_key(conv_id), str(exc))
                 return _park(conn, conv_id, conv, existing, transcript_path, audio_path), True
@@ -162,12 +174,14 @@ def _open_call(
                 "VALUES(?,?,?,?,?,?)",
                 (narrator_id, conv_id, _direction(conv), INGESTING, transcript_path, audio_path),
             )
-            return int(cur.lastrowid or 0), False
-        conn.execute(
-            "UPDATE calls SET narrator_id=?, status=?, transcript_path=?, audio_path=? WHERE id=?",
-            (narrator_id, INGESTING, transcript_path, audio_path, existing["id"]),
-        )
-        return int(existing["id"]), False
+            call_id = int(cur.lastrowid or 0)
+        else:
+            conn.execute(
+                "UPDATE calls SET narrator_id=?, status=?, transcript_path=?, audio_path=? WHERE id=?",
+                (narrator_id, INGESTING, transcript_path, audio_path, existing["id"]),
+            )
+            call_id = int(existing["id"])
+        return call_id, False
 
 
 def _park(

@@ -1,7 +1,9 @@
+import asyncio
 import hashlib
 import json
 import sqlite3
 from collections.abc import AsyncIterator
+from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -20,6 +22,32 @@ from ibid.providers.pinecone import Hit
 from ibid.sources import SourceDeps
 
 Answer = float | tuple[str, float] | dict[str, float]
+
+
+def content_chunk(text: str, finish_reason: str | None = None) -> dict[str, Any]:
+    return {
+        "id": "chatcmpl-fake",
+        "object": "chat.completion.chunk",
+        "choices": [{"index": 0, "delta": {"content": text}, "finish_reason": finish_reason}],
+    }
+
+
+def tool_call_chunk(name: str, arguments: dict[str, Any], call_id: str = "call_1") -> dict[str, Any]:
+    function = {"name": name, "arguments": json.dumps(arguments)}
+    call = {"index": 0, "id": call_id, "type": "function", "function": function}
+    return {
+        "id": "chatcmpl-fake",
+        "object": "chat.completion.chunk",
+        "choices": [{"index": 0, "delta": {"tool_calls": [call]}, "finish_reason": None}],
+    }
+
+
+@dataclass
+class Stream:
+    """A scripted streaming reply: chunk dicts in order; an exception in the list is raised at that point."""
+
+    parts: list[dict[str, Any] | BaseException]
+    delay_s: float = 0.0
 
 
 class FakeOllama:
@@ -49,8 +77,18 @@ class FakeOllama:
     async def stream_chat(
         self, messages: list[dict[str, Any]], model: str, tools: list[dict[str, Any]] | None = None
     ) -> AsyncIterator[dict[str, Any]]:
-        text = await self.chat(messages, model)
-        yield {"choices": [{"delta": {"content": text}}]}
+        """A queued str streams as one content chunk; a queued Stream yields its chunks and raises its exceptions."""
+        self.calls.append({"messages": messages, "model": model, "schema": None, "tools": tools, "stream": True})
+        item = self._pop()
+        if not isinstance(item, Stream):
+            yield content_chunk(item if isinstance(item, str) else json.dumps(item))
+            return
+        for part in item.parts:
+            if item.delay_s:
+                await asyncio.sleep(item.delay_s)
+            if isinstance(part, BaseException):
+                raise part
+            yield part
 
     async def chat_json[T](self, messages: list[dict[str, Any]], model: str, schema: type[T]) -> T:
         self.calls.append({"messages": messages, "model": model, "schema": schema})
@@ -170,6 +208,7 @@ class FakePinecone:
         self.by_ns = dict(by_ns or {})
         self.upserts: list[tuple[str, list[dict[str, Any]]]] = []
         self.searches: list[dict[str, Any]] = []
+        self.delay_s = 0.0
 
     async def ensure_index(self) -> None:
         return None
@@ -187,6 +226,8 @@ class FakePinecone:
         rerank: bool = True,
     ) -> list[Hit]:
         self.searches.append({"ns": ns, "text": text, "top_k": top_k, "filter": filter, "rerank": rerank})
+        if self.delay_s:
+            await asyncio.sleep(self.delay_s)
         pool = self.by_query.get(text, self.by_ns.get(ns, self.hits))
         return list(pool)[:top_k]
 
@@ -361,5 +402,9 @@ def make_ctx(conn: sqlite3.Connection, data_dir: Path, clock: FakeClock | None =
 
 def signed_call(ctx: Ctx, narrator_id: int) -> dict[str, Any]:
     """Dynamic variables Ibid itself would attach to a call it placed or a signed URL it issued."""
-    token = calltoken.issue(ctx.secrets.init, narrator_id, int(ctx.clock().timestamp()))
-    return {"ibid_call": token}
+    return {"ibid_call": call_token(ctx, narrator_id)}
+
+
+def call_token(ctx: Ctx, narrator_id: int, now: int | None = None, ttl_s: int = calltoken.DEFAULT_TTL_S) -> str:
+    issued = int(ctx.clock().timestamp()) if now is None else now
+    return calltoken.issue(calltoken.derive_key(ctx.secrets.init), narrator_id, issued, ttl_s)

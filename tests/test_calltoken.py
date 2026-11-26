@@ -32,3 +32,28 @@ def test_calltoken_rejects_tampered_and_expired() -> None:
     assert calltoken.verify(SECRET, token, NOW + WEEK + 1) is None
     for bad in ("", "42", "42.1", "a.b.c", f"42.{expires}.{sig}.x", f"４２.{expires}.{sig}", f"42.{expires}.ü" * 2, None, 42):
         assert calltoken.verify(SECRET, bad, NOW) is None  # type: ignore[arg-type]
+
+
+def test_derive_key_is_hmac_of_init_secret() -> None:
+    want = hmac.new(b"init-secret", b"ibid_call", hashlib.sha256).hexdigest()
+    assert calltoken.derive_key("init-secret") == want
+    assert calltoken.derive_key("init-secret") != calltoken.derive_key("other")
+    token = calltoken.issue(calltoken.derive_key("init-secret"), 5, NOW)
+    assert calltoken.verify("init-secret", token, NOW) is None
+    assert calltoken.verify(calltoken.derive_key("init-secret"), token, NOW) == 5
+
+
+def test_calltoken_read_keeps_signed_but_expired_tokens() -> None:
+    token = calltoken.issue(SECRET, 42, NOW, ttl_s=60)
+    assert calltoken.read(SECRET, token) == calltoken.Token(narrator_id=42, expires=NOW + 60)
+    assert calltoken.verify(SECRET, token, NOW + 60) is None
+    assert calltoken.read("other", token) is None
+    assert calltoken.read(SECRET, token + "0") is None
+    assert calltoken.read(SECRET, None) is None  # type: ignore[arg-type]
+
+
+def test_calltoken_ref_is_a_digest_not_the_token() -> None:
+    token = calltoken.issue(SECRET, 42, NOW)
+    ref = calltoken.ref(token)
+    assert ref == hashlib.sha256(token.encode()).hexdigest()
+    assert token not in ref

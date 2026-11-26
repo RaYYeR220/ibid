@@ -1,4 +1,5 @@
 import sqlite3
+from dataclasses import replace
 from typing import Any
 
 import pytest
@@ -13,7 +14,7 @@ from ibid.providers.ollama import LLMFormatError
 from ibid.providers.pinecone import Hit
 from ibid.sources import LOOKUPS, Found, SourceDeps, SourceError
 from tests.conftest import JUNE_FLOOD
-from tests.fakes import FakeClock, signed_call
+from tests.fakes import FakeClock, call_token, signed_call
 
 BARN = (
     "My father built the barn on Mill Road in the spring of 1951 and every Saturday night that "
@@ -425,7 +426,7 @@ async def test_signed_token_wins_over_caller_phone(ctx: Ctx, halloran: dict[str,
     assert narrator["id"] == 2
 
 
-@pytest.mark.parametrize("variant", ["none", "forged", "expired", "unknown_narrator"])
+@pytest.mark.parametrize("variant", ["none", "forged", "raw_init_secret", "garbage"])
 async def test_browser_call_without_token_is_guest(
     ctx: Ctx, halloran: dict[str, int], clock: FakeClock, variant: str
 ) -> None:
@@ -434,11 +435,59 @@ async def test_browser_call_without_token_is_guest(
     tokens = {
         "none": {},
         "forged": {"ibid_call": calltoken.issue("not-the-secret", 1, now)},
-        "expired": {"ibid_call": calltoken.issue(ctx.secrets.init, 1, now - 8 * 24 * 3600)},
-        "unknown_narrator": {"ibid_call": calltoken.issue(ctx.secrets.init, 99, now)},
+        "raw_init_secret": {"ibid_call": calltoken.issue(ctx.secrets.init, 1, now)},
+        "garbage": {"ibid_call": "none"},
     }
     narrator = await ingest_barn(ctx, f"conv_{variant}", tokens[variant])
     assert (narrator["relation"], narrator["family_id"]) == ("guest", 2)
+
+
+def barn_call(ctx: Ctx, conv_id: str, token: str, start_unix: int | None) -> None:
+    conv = conversation(conv_id, [BARN], {"ibid_call": token})
+    ctx.elevenlabs.add(replace(conv, start_unix=start_unix))
+
+
+async def test_ingest_parks_expired_token_at_call_time(
+    ctx: Ctx, halloran: dict[str, int], clock: FakeClock
+) -> None:
+    add_public_family(ctx)
+    now = int(clock.now.timestamp())
+    issued = now - 3600
+    barn_call(ctx, "conv_late", call_token(ctx, 1, issued, ttl_s=600), start_unix=issued + 300)
+    ctx.jev.answers["privacy"] = 0.1
+    ctx.ollama.queue(units(("The barn dance", 5)), [])
+    late = await ingest.ingest_conversation(ctx, "conv_late")
+    row = ctx.conn.execute("SELECT narrator_id, status FROM calls WHERE id=?", (late,)).fetchone()
+    assert (row["narrator_id"], row["status"]) == (1, "ingested")
+
+    before = snapshot(ctx.conn)
+    barn_call(ctx, "conv_exp", call_token(ctx, 1, issued, ttl_s=600), start_unix=issued + 900)
+    parked = await ingest.ingest_conversation(ctx, "conv_exp")
+    row = ctx.conn.execute("SELECT narrator_id, status FROM calls WHERE id=?", (parked,)).fetchone()
+    assert (row["narrator_id"], row["status"]) == (None, "parked")
+    assert db.kv_get(ctx.conn, "call.parked:conv_exp") == "expired token"
+    after = snapshot(ctx.conn)
+    assert after["calls"] == before["calls"] + 1
+    assert {k: v for k, v in after.items() if k != "calls"} == {k: v for k, v in before.items() if k != "calls"}
+    assert count(ctx.conn, "narrators", "relation='guest'") == 0
+
+
+@pytest.mark.parametrize("variant", ["no_start_time", "unknown_narrator"])
+async def test_ingest_parks_signed_token_it_cannot_use(
+    ctx: Ctx, halloran: dict[str, int], clock: FakeClock, variant: str
+) -> None:
+    add_public_family(ctx)
+    now = int(clock.now.timestamp())
+    if variant == "no_start_time":
+        barn_call(ctx, "conv_v", call_token(ctx, 1, now - 3600, ttl_s=600), start_unix=None)
+    else:
+        barn_call(ctx, "conv_v", call_token(ctx, 99, now), start_unix=now)
+    call_id = await ingest.ingest_conversation(ctx, "conv_v")
+    row = ctx.conn.execute("SELECT narrator_id, status FROM calls WHERE id=?", (call_id,)).fetchone()
+    assert (row["narrator_id"], row["status"]) == (None, "parked")
+    assert db.kv_get(ctx.conn, "call.parked:conv_v")
+    assert count(ctx.conn, "narrators", "relation='guest'") == 0
+    assert ctx.ollama.calls == []
 
 
 async def test_ask_with_private_candidate_creates_private_story(ctx: Ctx, halloran: dict[str, int]) -> None:

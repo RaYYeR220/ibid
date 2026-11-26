@@ -13,6 +13,7 @@ CONVERSATION_PATH = "/v1/convai/conversations/{id}"
 AUDIO_PATH = "/v1/convai/conversations/{id}/audio"
 PHONE_NUMBERS_PATH = "/v1/convai/phone-numbers"
 PHONE_NUMBER_PATH = "/v1/convai/phone-numbers/{id}"
+SECRETS_PATH = "/v1/convai/secrets"
 PAGE_SIZE = 100
 
 
@@ -41,6 +42,13 @@ class Conversation:
     dynamic_vars: dict[str, Any] = field(default_factory=dict)
     caller: str | None = None
     status: str = ""
+    start_unix: int | None = None
+
+
+def _unix(value: Any) -> int | None:
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or value <= 0:
+        return None
+    return int(value)
 
 
 class ElevenLabs:
@@ -122,13 +130,15 @@ class ElevenLabs:
             if t.get("message") is not None
         ]
         init = body.get("conversation_initiation_client_data") or {}
-        phone = (body.get("metadata") or {}).get("phone_call") or {}
+        metadata = body.get("metadata") or {}
+        phone = metadata.get("phone_call") or {}
         return Conversation(
             id=str(body.get("conversation_id", conv_id)),
             transcript=turns,
             dynamic_vars=dict(init.get("dynamic_variables") or {}),
             caller=phone.get("external_number") or None,
             status=str(body.get("status", "")),
+            start_unix=_unix(metadata.get("start_time_unix_secs")),
         )
 
     async def get_audio(self, conv_id: str) -> bytes:
@@ -147,3 +157,8 @@ class ElevenLabs:
             PHONE_NUMBER_PATH.format(id=phone_number_id),
             json={"agent_id": agent_id},
         )
+
+    async def create_secret(self, name: str, value: str) -> str:
+        """A workspace secret agents can reference by id; the value never goes into an agent config."""
+        resp = await self.gw.request(PROVIDER, "POST", SECRETS_PATH, json={"type": "new", "name": name, "value": value})
+        return str(resp.json()["secret_id"])

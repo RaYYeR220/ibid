@@ -112,7 +112,10 @@ async def test_get_conversation_maps_transcript(el: ElevenLabs) -> None:
                 {"role": "user", "message": None, "time_in_call_secs": 2},
                 {"role": "user", "message": "Hi there", "time_in_call_secs": 4},
             ],
-            "metadata": {"phone_call": {"type": "twilio", "external_number": "+15550001"}},
+            "metadata": {
+                "start_time_unix_secs": 1790000000,
+                "phone_call": {"type": "twilio", "external_number": "+15550001"},
+            },
             "conversation_initiation_client_data": {"dynamic_variables": {"name": "Nana"}},
         },
     )
@@ -120,6 +123,7 @@ async def test_get_conversation_maps_transcript(el: ElevenLabs) -> None:
     assert conv.transcript == [Turn("agent", "Hello", 0), Turn("user", "Hi there", 4)]
     assert conv.dynamic_vars == {"name": "Nana"}
     assert conv.caller == "+15550001" and conv.status == "done" and conv.id == "c1"
+    assert conv.start_unix == 1790000000
 
 
 @respx.mock
@@ -129,6 +133,7 @@ async def test_get_conversation_without_phone(el: ElevenLabs) -> None:
     )
     conv = await el.get_conversation("c2")
     assert conv.caller is None and conv.transcript == [] and conv.dynamic_vars == {}
+    assert conv.start_unix is None
 
 
 @respx.mock
@@ -146,3 +151,12 @@ async def test_assign_number_body(el: ElevenLabs) -> None:
     route = respx.patch(f"{E}/v1/convai/phone-numbers/pn1").respond(200, json={})
     await el.assign_number("pn1", "a1")
     assert json.loads(route.calls[0].request.content) == {"agent_id": "a1"}
+
+
+@respx.mock
+async def test_create_secret_returns_id(el: ElevenLabs) -> None:
+    route = respx.post(f"{E}/v1/convai/secrets").respond(
+        200, json={"type": "stored", "secret_id": "sec_1", "name": "IBID_LLM_SECRET"}
+    )
+    assert await el.create_secret("IBID_LLM_SECRET", "v4lue") == "sec_1"
+    assert json.loads(route.calls[0].request.content) == {"type": "new", "name": "IBID_LLM_SECRET", "value": "v4lue"}

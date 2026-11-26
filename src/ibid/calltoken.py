@@ -1,10 +1,23 @@
 import hashlib
 import hmac
 import re
+from dataclasses import dataclass
 
 DEFAULT_TTL_S = 7 * 24 * 3600
 SIG_HEX = 32
+KEY_LABEL = b"ibid_call"
 _TOKEN = re.compile(r"([0-9]{1,18})\.([0-9]{1,18})\.([0-9a-f]{32})")
+
+
+@dataclass(frozen=True)
+class Token:
+    narrator_id: int
+    expires: int
+
+
+def derive_key(init_secret: str) -> str:
+    """The call-token key, kept apart from the init secret that authenticates Ibid's init webhook."""
+    return hmac.new(init_secret.encode("utf-8"), KEY_LABEL, hashlib.sha256).hexdigest()
 
 
 def _sig(secret: str, payload: str) -> str:
@@ -17,7 +30,8 @@ def issue(secret: str, narrator_id: int, now: int, ttl_s: int = DEFAULT_TTL_S) -
     return f"{payload}.{_sig(secret, payload)}"
 
 
-def verify(secret: str, token: str, now: int) -> int | None:
+def read(secret: str, token: str) -> Token | None:
+    """The token's contents when Ibid signed it, expired or not; None for anything else."""
     if not isinstance(token, str):
         return None
     m = _TOKEN.fullmatch(token)
@@ -26,6 +40,16 @@ def verify(secret: str, token: str, now: int) -> int | None:
     narrator, expires, sig = m.groups()
     if not hmac.compare_digest(_sig(secret, f"{narrator}.{expires}").encode("ascii"), sig.encode("ascii")):
         return None
-    if int(now) >= int(expires):
+    return Token(narrator_id=int(narrator), expires=int(expires))
+
+
+def verify(secret: str, token: str, now: int) -> int | None:
+    signed = read(secret, token)
+    if signed is None or int(now) >= signed.expires:
         return None
-    return int(narrator)
+    return signed.narrator_id
+
+
+def ref(token: str) -> str:
+    """A stable name for the call that does not reveal the token (the token is a bearer credential)."""
+    return hashlib.sha256(token.encode("utf-8")).hexdigest()
