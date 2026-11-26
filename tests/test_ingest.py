@@ -7,6 +7,7 @@ from ibid import calltoken, db, jobs, worker
 from ibid.context import Ctx
 from ibid.models import Claim
 from ibid.pipeline import ingest, publishing
+from ibid.pipeline.rows import survivor
 from ibid.providers.elevenlabs import Conversation, ConvSummary, Turn
 from ibid.providers.ollama import LLMFormatError
 from ibid.providers.pinecone import Hit
@@ -509,3 +510,62 @@ async def test_research_skips_private_story(
     ctx.jev.answers["route"] = ("skip", 0.9)
     await ingest.research(ctx, 1)
     assert ctx.conn.execute("SELECT status FROM claims WHERE id=1").fetchone()[0] == "skipped"
+
+
+def merge_story_10_into_11(conn: sqlite3.Connection, status: str = "active") -> None:
+    conn.execute("INSERT INTO stories(id, family_id, title, status) VALUES(11, 1, 'The big flood', ?)", (status,))
+    conn.execute("UPDATE tellings SET story_id=11 WHERE id=5")
+    conn.execute("UPDATE stories SET status='merged', merged_into=11 WHERE id=10")
+
+
+async def test_ingest_follows_merged_into_for_candidates(ctx: Ctx, halloran: dict[str, int]) -> None:
+    merge_story_10_into_11(ctx.conn)
+    ctx.elevenlabs.add(conversation("conv_mi", [FLOOD], signed_call(ctx, 1)))
+    ctx.pinecone.by_query = {FLOOD: [Hit("telling-5", 0.8, {"story_id": 10}), Hit("telling-9", 0.7, {"story_id": 11})]}
+    ctx.jev.answers.update({"privacy": 0.1, "retell_": 0.95, "two_versions_": 0.1})
+    ctx.ollama.queue(units(("The flood again", 5)), {"details": []}, [], [])
+    call_id = await ingest.ingest_conversation(ctx, "conv_mi")
+    retell_call = next(c for c in ctx.jev.calls if any(q.startswith("retell_") for q in c["questions"]))
+    assert list(retell_call["questions"]) == ["retell_s11"]
+    telling = ctx.conn.execute("SELECT story_id FROM tellings WHERE call_id=?", (call_id,)).fetchone()
+    assert telling["story_id"] == 11
+    assert count(ctx.conn, "stories") == 2 and count(ctx.conn, "tellings", "story_id=10") == 0
+    assert ("chapter", '{"story_id": 11}') in [
+        (r["kind"], r["payload_json"]) for r in ctx.conn.execute("SELECT * FROM jobs")
+    ]
+
+
+async def test_ingest_merged_candidate_uses_survivor_privacy(ctx: Ctx, halloran: dict[str, int]) -> None:
+    merge_story_10_into_11(ctx.conn, status="private")
+    ctx.elevenlabs.add(conversation("conv_mp", [FLOOD], signed_call(ctx, 1)))
+    ctx.pinecone.by_query = {FLOOD: [Hit("telling-5", 0.8, {"story_id": 10})]}
+    ctx.jev.answers.update({"privacy": 0.1, "retell_": 0.6})
+    ctx.ollama.queue(units(("The flood again", 5)), [])
+    call_id = await ingest.ingest_conversation(ctx, "conv_mp")
+    story = ctx.conn.execute("SELECT * FROM stories WHERE created_call_id=?", (call_id,)).fetchone()
+    assert story["status"] == "private"
+    ask = ctx.conn.execute("SELECT * FROM reviews WHERE box_line_key LIKE 'review-%'").fetchone()
+    assert ask["candidate_story_id"] == 11
+    assert count(ctx.conn, "decisions", "kind='privacy'") == 0
+
+
+async def test_ingest_with_open_review_enqueues_boxsync(ctx: Ctx, halloran: dict[str, int]) -> None:
+    ctx.elevenlabs.add(conversation("conv_bs", [FLOOD], signed_call(ctx, 1)))
+    ctx.pinecone.by_query = {FLOOD: [Hit("telling-5", 0.8, {"story_id": 10})]}
+    ctx.jev.answers.update({"privacy": 0.1, "retell_": 0.6})
+    ctx.ollama.queue(units(("The flood again", 5)), [])
+    await ingest.ingest_conversation(ctx, "conv_bs")
+    kinds = [r["kind"] for r in ctx.conn.execute("SELECT kind FROM jobs WHERE status='queued'")]
+    assert kinds.count("boxsync") == 1
+
+
+def test_survivor_follows_chain_and_guards_cycles(conn: sqlite3.Connection, halloran: dict[str, int]) -> None:
+    conn.executemany(
+        "INSERT INTO stories(id, family_id, title, status) VALUES(?, 1, ?, 'active')",
+        [(11, "b"), (12, "c"), (20, "x"), (21, "y")],
+    )
+    conn.execute("UPDATE stories SET status='merged', merged_into=11 WHERE id=10")
+    conn.execute("UPDATE stories SET status='merged', merged_into=12 WHERE id=11")
+    conn.execute("UPDATE stories SET status='merged', merged_into=21 WHERE id=20")
+    conn.execute("UPDATE stories SET status='merged', merged_into=20 WHERE id=21")
+    assert (survivor(conn, 10), survivor(conn, 12), survivor(conn, 20), survivor(conn, 99)) == (12, 12, None, None)

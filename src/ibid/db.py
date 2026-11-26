@@ -57,7 +57,8 @@ CREATE TABLE IF NOT EXISTS details (
     story_id INTEGER NOT NULL REFERENCES stories(id),
     telling_id INTEGER REFERENCES tellings(id),
     text TEXT NOT NULL,
-    first_seen_call_id INTEGER REFERENCES calls(id)
+    first_seen_call_id INTEGER REFERENCES calls(id),
+    source TEXT NOT NULL DEFAULT 'agent' CHECK (source IN ('agent','family'))
 );
 CREATE TABLE IF NOT EXISTS disagreements (
     id INTEGER PRIMARY KEY,
@@ -187,6 +188,7 @@ ADDED_COLUMNS: dict[str, dict[str, str]] = {
         "telling_b": "INTEGER REFERENCES tellings(id)",
     },
     "claims": {"error": "TEXT"},
+    "details": {"source": "TEXT NOT NULL DEFAULT 'agent' CHECK (source IN ('agent','family'))"},
     "jobs": {"dedupe_key": "TEXT"},
 }
 INDEXES = """

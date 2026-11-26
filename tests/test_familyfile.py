@@ -1,0 +1,124 @@
+import pytest
+
+from ibid import familyfile
+from ibid.familyfile import NarratorLine
+
+
+@pytest.mark.parametrize(
+    ("raw", "want"),
+    [
+        ("+1 (570) 555-0101", "+15705550101"),
+        ("570.555.0101", "+15705550101"),
+        ("1-570-555-0101", "+15705550101"),
+        ("+44 20 7946 0958", "+442079460958"),
+        ("0044 20 7946 0958", "+442079460958"),
+        ("12345", None),
+        ("555-0101", None),
+        ("+1 570 CALL NOW", None),
+        ("+0 570 555 0101", None),
+    ],
+)
+def test_normalise_phone(raw: str, want: str | None) -> None:
+    assert familyfile.normalise_phone(raw) == want
+
+
+def test_parse_family_line_forms() -> None:
+    text = (
+        "# The Halloran family\n\n"
+        "- Walt (grandfather) +1 570 555 0101 — calls Sunday 16:00 America/New_York\n"
+        "* Aunt May (great-aunt) - calls sat 10am America/Chicago\n"
+        "- Ruth\n"
+        "- Ed (cousin) 570 555 0177\n"
+        "- Lou — calls Sundays at 4:30 pm UTC\n"
+        "- Bo (brother) — calls Sunday 25:00 America/New_York\n"
+        "- [ ] not a narrator\n"
+        "plain prose with Walt (grandfather) in it\n"
+    )
+    parsed = familyfile.parse_family(text)
+    assert parsed.narrators == [
+        NarratorLine("Walt", "grandfather", "+15705550101", "America/New_York", 6, 16),
+        NarratorLine("Aunt May", "great-aunt", None, "America/Chicago", 5, 10),
+        NarratorLine("Ruth", None, None, None, None, None),
+        NarratorLine("Ed", "cousin", "+15705550177", None, None, None),
+        NarratorLine("Lou", None, None, "UTC", 6, 16),
+    ]
+    assert parsed.unparsed == [
+        "- Bo (brother) — calls Sunday 25:00 America/New_York",
+        "- [ ] not a narrator",
+    ]
+
+
+def test_parse_family_ignores_comments_and_template() -> None:
+    template = familyfile.family_template("Halloran")
+    assert "<!--" in template and "calls" in template
+    assert familyfile.parse_family(template) == familyfile.FamilyFile([], [])
+    multi = "<!--\n- Walt (grandfather)\n-->\n- June (grandmother)\n"
+    assert [n.name for n in familyfile.parse_family(multi).narrators] == ["June"]
+
+
+def test_parse_family_rejects_unknown_zone_and_bad_phone() -> None:
+    text = "- Bo — calls Sunday 16:00 Mars/Olympus\n- Al 12345\n- Cy (uncle) 570 555 0101 calls Friday 9 America/Denver\n"
+    parsed = familyfile.parse_family(text)
+    assert [n.name for n in parsed.narrators] == ["Cy"]
+    assert parsed.narrators[0].call_day == 4 and parsed.narrators[0].call_hour == 9
+    assert len(parsed.unparsed) == 2
+
+
+def test_parse_questions_targets_and_asked() -> None:
+    text = (
+        familyfile.QUESTIONS_TEMPLATE
+        + "- [ ] @Walt What did the bridge look like?\n"
+        "- [ ] @aunt may, Who taught you to dance?\n"
+        "- [ ] What was your first car?\n"
+        "- [x] Where were you born? (asked 2026-11-01)\n"
+        "- [ ] @Nobody Who is this?\n"
+        "- [ ]\n"
+    )
+    lines, unparsed = familyfile.parse_questions(text, ["Walt", "June", "Aunt May"])
+    got = [(q.asked, q.narrator, q.text) for q in lines]
+    assert got == [
+        (False, "Walt", "What did the bridge look like?"),
+        (False, "Aunt May", "Who taught you to dance?"),
+        (False, None, "What was your first car?"),
+        (True, None, "Where were you born?"),
+    ]
+    assert unparsed == ["- [ ] @Nobody Who is this?"]
+
+
+def test_normalise_question() -> None:
+    assert familyfile.normalise_question("  What  was your FIRST car? ") == "what was your first car"
+
+
+def test_mark_asked_rewrites_only_given_lines() -> None:
+    text = "# Q\r\n- [ ] One?\r\n- [ ] Two?\r\n"
+    lines, _ = familyfile.parse_questions(text, [])
+    two = next(q for q in lines if q.text == "Two?")
+    out = familyfile.mark_asked(text, {two.index: "2026-11-29"})
+    assert out == "# Q\r\n- [ ] One?\r\n- [x] Two? (asked 2026-11-29)\r\n"
+
+
+def test_review_roundtrip_and_ticks() -> None:
+    empty = familyfile.render_review([])
+    assert familyfile.parse_review(empty) == {}
+    md = familyfile.render_review([(3, 'Is this the same story as "The flood"?\n(p=0.60)'), (4, "Keep it?")])
+    assert '<!-- ibid:review=3 -->\nIs this the same story as "The flood"? (p=0.60)\n- [ ] yes\n- [ ] no\n' in md
+    assert familyfile.parse_review(md) == {3: None, 4: None}
+    header, blocks = md.split("<!-- ibid:review=3 -->", 1)
+    ticked = blocks.replace("- [ ] yes", "- [x] yes", 1).replace("- [ ] no", "* [X] No", 2)
+    assert familyfile.parse_review(header + "<!-- ibid:review=3 -->" + ticked) == {3: None, 4: "no"}
+    yes_only = blocks.replace("- [ ] yes", "- [✓] yes", 1)
+    assert familyfile.parse_review(header + "<!-- ibid:review=3 -->" + yes_only) == {3: "yes", 4: None}
+    in_comment = header.replace("[ ] no", "[x] no") + "<!-- ibid:review=3 -->" + blocks
+    assert familyfile.parse_review(in_comment) == {3: None, 4: None}
+
+
+def test_review_prompt_cannot_hide_tick_boxes() -> None:
+    md = familyfile.render_review([(5, 'Is this the same story as "The <!-- flood"? (p=0.60)')])
+    assert familyfile.parse_review(md.replace("- [ ] yes", "- [x] yes")) == {5: "yes"}
+
+
+def test_mark_asked_line_with_trailing_comment() -> None:
+    text = "- [ ] One? <!-- from June -->\n"
+    lines, _ = familyfile.parse_questions(text, [])
+    assert [q.text for q in lines] == ["One?"]
+    assert familyfile.mark_asked(text, {0: "2026-11-29"}) == "- [x] One? <!-- from June --> (asked 2026-11-29)\n"

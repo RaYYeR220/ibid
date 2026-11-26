@@ -200,6 +200,9 @@ class FakeBox:
         self._next = 1
         self.folders: dict[str, tuple[str, str]] = {self.ROOT: ("", "")}
         self.files: dict[str, dict[str, Any]] = {}
+        self.downloads: list[str] = []
+        self.uploads: list[tuple[str, str]] = []
+        self.version_writes: list[tuple[str, str | None]] = []
 
     def _new_id(self) -> str:
         i = str(self._next)
@@ -232,9 +235,11 @@ class FakeBox:
         return fid
 
     async def download(self, file_id: str) -> bytes:
+        self.downloads.append(file_id)
         return self.files[file_id]["data"]
 
     async def upload(self, folder_id: str, name: str, data: bytes) -> BoxItem:
+        self.uploads.append((folder_id, name))
         if any(f["folder"] == folder_id and f["name"] == name for f in self.files.values()):
             raise GatewayError("box", 409, f"item with name '{name}' already exists")
         fid = self._new_id()
@@ -244,6 +249,7 @@ class FakeBox:
     async def upload_version(
         self, file_id: str, data: bytes, if_match_etag: str | None = None, name: str | None = None
     ) -> BoxItem:
+        self.version_writes.append((file_id, if_match_etag))
         f = self.files[file_id]
         if if_match_etag and if_match_etag != str(f["version"]):
             raise BoxConflict(f"file {file_id} changed since etag {if_match_etag}")

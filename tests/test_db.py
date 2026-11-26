@@ -153,3 +153,25 @@ def test_transaction_rolls_back_and_kv_roundtrip(conn: sqlite3.Connection) -> No
     assert db.kv_get(conn, "b") is None and not conn.in_transaction
     db.kv_delete(conn, "a")
     assert db.kv_get(conn, "a") is None
+
+
+def test_details_source_column_on_fresh_and_old_db(conn: sqlite3.Connection, tmp_path: Path) -> None:
+    conn.execute("INSERT INTO families(id, slug, name) VALUES(1, 'f', 'F')")
+    conn.execute("INSERT INTO stories(id, family_id, title) VALUES(1, 1, 'S')")
+    conn.execute("INSERT INTO details(story_id, text) VALUES(1, 'a')")
+    conn.execute("INSERT INTO details(story_id, text, source) VALUES(1, 'b', 'family')")
+    assert [r[0] for r in conn.execute("SELECT source FROM details ORDER BY id")] == ["agent", "family"]
+    with pytest.raises(sqlite3.IntegrityError):
+        conn.execute("INSERT INTO details(story_id, text, source) VALUES(1, 'c', 'someone')")
+    old = db.connect(tmp_path / "old.db")
+    old.execute(
+        "CREATE TABLE details (id INTEGER PRIMARY KEY, story_id INTEGER NOT NULL, telling_id INTEGER, "
+        "text TEXT NOT NULL, first_seen_call_id INTEGER)"
+    )
+    old.execute("INSERT INTO details(story_id, text) VALUES(1, 'old')")
+    db.migrate(old)
+    db.migrate(old)
+    assert old.execute("SELECT source FROM details").fetchone()[0] == "agent"
+    with pytest.raises(sqlite3.IntegrityError):
+        old.execute("INSERT INTO details(story_id, text, source) VALUES(1, 'c', 'someone')")
+    old.close()

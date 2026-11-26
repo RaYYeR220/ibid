@@ -1,10 +1,13 @@
 import difflib
 import hashlib
+import os
 import re
 import sqlite3
 from dataclasses import dataclass
 from datetime import UTC, datetime
+from pathlib import Path
 
+from ibid import db
 from ibid.gateway import GatewayError
 from ibid.models import Family, Story, Telling
 from ibid.pipeline.retell import Disagreement
@@ -17,6 +20,8 @@ HELD_FOLDER = "Held for review"
 _FILLER = re.compile(r"\b(?:um+|uh+|erm|er)\b[,.]?\s*", re.IGNORECASE)
 _SENTENCE_END = re.compile(r"[.!?]+[\"'”)]*(?=\s|$)")
 _CAP = re.compile(r"(^|[.!?]\s+)([a-z])")
+_FOOTNOTE_REF = re.compile(r"\[\^(\d+)\]")
+_TRAILER_LINE = re.compile(r"^<!--\s*ibid:.*-->$")
 
 EDIT_INSTRUCTIONS = (
     "Lightly edit this spoken story for reading. Remove filler words (um, uh, you know), false "
@@ -208,13 +213,13 @@ def _sentence_spans(body: str) -> list[tuple[int, int]]:
     return spans
 
 
-def _place_markers(body: str, claims: list[str]) -> str:
+def _place_markers(body: str, claims: list[str], start: int = 1) -> str:
     if not claims:
         return body
     spans = _sentence_spans(body)
     end_of_body = len(body.rstrip())
     inserts: dict[int, str] = {}
-    for n, claim in enumerate(claims, start=1):
+    for n, claim in enumerate(claims, start=start):
         want = _content_tokens(claim)
         best_end, best_score = end_of_body, 0
         for start, end in spans:
@@ -256,17 +261,91 @@ def render(
             f"> **Two versions.** {_flat(name_a)} remembers {_flat(d.field)} as {_flat(d.version_a)}. "
             f"{_flat(name_b)} remembers it as {_flat(d.version_b)}. Both kept."
         )
+    defs = _definitions(footnotes, 1)
+    if defs:
+        parts.append(defs)
+    above = "\n\n".join(p for p in parts if p) + "\n\n"
+    sha = hashlib.sha256(above.encode("utf-8")).hexdigest()
+    return f"{above}<!-- ibid:story={story.id} sha={sha} -->\n"
+
+
+def _definitions(footnotes: list[tuple[str, FootnoteDraft, str | None, str | None]], start: int) -> str:
     defs: list[str] = []
-    for i, (_, draft, source, url) in enumerate(footnotes, start=1):
+    for i, (_, draft, source, url) in enumerate(footnotes, start=start):
         line = f"[^{i}]: {_flat(draft.text)}"
         if url:
             line += f" [{_flat(source or url)}]({url})"
         defs.append(line)
+    return "\n".join(defs)
+
+
+def last_footnote_number(text: str) -> int:
+    return max((int(n) for n in _FOOTNOTE_REF.findall(text)), default=0)
+
+
+def added_section(
+    since: str,
+    tellings: list[tuple[str | None, str, list[tuple[str, FootnoteDraft, str | None, str | None]]]],
+    earlier: list[tuple[str, FootnoteDraft, str | None, str | None]],
+    first_number: int,
+) -> str:
+    """New material for a chapter the family has taken over, to go below their text.
+
+    tellings: (teller, edited words, footnotes on that telling) for each new telling;
+    earlier: new footnotes on tellings the family's text already covers.
+    """
+    parts = [f"### Added after {since}"]
+    number = first_number
+    ordered: list[tuple[str, FootnoteDraft, str | None, str | None]] = []
+    for teller, body, notes in tellings:
+        if teller:
+            parts.append(f"*Told again by {_flat(teller)}.*")
+        parts.append(_place_markers(body.strip(), [n[0] for n in notes], number))
+        number += len(notes)
+        ordered.extend(notes)
+    if earlier:
+        parts.append(
+            "\n".join(f"- As told: {_flat(claim)}[^{number + i}]" for i, (claim, _, _, _) in enumerate(earlier))
+        )
+        ordered.extend(earlier)
+    defs = _definitions(ordered, first_number)
     if defs:
-        parts.append("\n".join(defs))
-    above = "\n\n".join(p for p in parts if p) + "\n\n"
-    sha = hashlib.sha256(above.encode("utf-8")).hexdigest()
-    return f"{above}<!-- ibid:story={story.id} sha={sha} -->\n"
+        parts.append(defs)
+    return "\n\n".join(p for p in parts if p)
+
+
+def append_section(text: str, section: str) -> str:
+    """text with section added at the end, above a closing Ibid trailer if there is one."""
+    lines = text.rstrip().split("\n")
+    if len(lines) > 1 and _TRAILER_LINE.match(lines[-1].strip()):
+        head = "\n".join(lines[:-1]).rstrip()
+        return f"{head}\n\n{section}\n\n{lines[-1].strip()}\n"
+    return f"{text.rstrip()}\n\n{section}\n"
+
+
+def family_owned_key(story_id: int) -> str:
+    return f"chapter.family_owned:{story_id}"
+
+
+def is_family_owned(conn: sqlite3.Connection, story_id: int) -> bool:
+    return db.kv_get(conn, family_owned_key(story_id)) == "1"
+
+
+def baseline_path(folder: Path, story_id: int) -> Path:
+    return folder / f"{story_id}.md"
+
+
+def save_baseline(folder: Path, story_id: int, md: str) -> None:
+    """Keep the chapters/ text Ibid last published (or accepted from the family) for later diffs."""
+    folder.mkdir(parents=True, exist_ok=True)
+    tmp = folder / f".{story_id}.{os.getpid()}.tmp"
+    tmp.write_text(md, encoding="utf-8", newline="")
+    os.replace(tmp, baseline_path(folder, story_id))
+
+
+def load_baseline(folder: Path, story_id: int) -> str | None:
+    target = baseline_path(folder, story_id)
+    return target.read_text(encoding="utf-8", newline="") if target.exists() else None
 
 
 def slug(title: str) -> str:
@@ -274,7 +353,10 @@ def slug(title: str) -> str:
     return s or "story"
 
 
-def _upsert_row(conn: sqlite3.Connection, path: str, item: BoxItem, md: str, data: bytes) -> None:
+def track_file(
+    conn: sqlite3.Connection, path: str, item: BoxItem, md: str, data: bytes, when: datetime | None = None
+) -> None:
+    """Record the version Ibid just wrote (or accepted) as the one it last saw."""
     conn.execute(
         "INSERT INTO box_files(path, box_id, etag, sha1, last_seen_text_hash, synced_at) "
         "VALUES(?,?,?,?,?,?) ON CONFLICT(path) DO UPDATE SET box_id=excluded.box_id, "
@@ -286,7 +368,7 @@ def _upsert_row(conn: sqlite3.Connection, path: str, item: BoxItem, md: str, dat
             item.etag,
             hashlib.sha1(data).hexdigest(),
             hashlib.sha256(md.encode("utf-8")).hexdigest(),
-            datetime.now(UTC).isoformat(),
+            (when or datetime.now(UTC)).isoformat(),
         ),
     )
 
@@ -308,12 +390,17 @@ def file_name(story: Story) -> str:
 
 
 async def replace_public_copy(
-    box: Box, conn: sqlite3.Connection, family_folder: str, story: Story, md: str
+    box: Box,
+    conn: sqlite3.Connection,
+    family_folder: str,
+    story: Story,
+    md: str,
+    baseline_dir: Path | None = None,
 ) -> bool:
     """Swap Ibid's own unedited chapters/ copy of a story for md.
 
     False when Ibid has no copy there (never published, or a person removed it);
-    HumanEditPending when a person changed the copy.
+    HumanEditPending when a person changed the copy or the family has taken the chapter over.
     """
     path = f"{CHAPTERS_FOLDER}/{file_name(story)}"
     row = conn.execute("SELECT box_id, etag, sha1 FROM box_files WHERE path=?", (path,)).fetchone()
@@ -323,25 +410,33 @@ async def replace_public_copy(
     remote = next((i for i in await box.list_folder(folder_id) if i.id == row["box_id"]), None)
     if remote is None:
         return False
-    if remote.sha1 != row["sha1"] or not row["etag"]:
+    if is_family_owned(conn, story.id) or remote.sha1 != row["sha1"] or not row["etag"]:
         raise HumanEditPending(path)
     data = md.encode("utf-8")
     try:
         item = await box.upload_version(remote.id, data, if_match_etag=row["etag"])
     except BoxConflict as exc:
         raise HumanEditPending(path) from exc
-    _upsert_row(conn, path, item, md, data)
+    track_file(conn, path, item, md, data)
+    if baseline_dir is not None:
+        save_baseline(baseline_dir, story.id, md)
     return True
 
 
 async def publish(
-    box: Box, conn: sqlite3.Connection, family: Family, story: Story, md: str, held: bool
+    box: Box,
+    conn: sqlite3.Connection,
+    family: Family,
+    story: Story,
+    md: str,
+    held: bool,
+    baseline_dir: Path | None = None,
 ) -> BoxItem:
     if not family.box_folder_id:
         raise ValueError("family has no Box folder")
     name = file_name(story)
     if held:
-        await replace_public_copy(box, conn, family.box_folder_id, story, placeholder(story))
+        await replace_public_copy(box, conn, family.box_folder_id, story, placeholder(story), baseline_dir)
     folder_name = HELD_FOLDER if held else CHAPTERS_FOLDER
     folder_id = await box.ensure_folder(family.box_folder_id, folder_name)
     path = f"{folder_name}/{name}"
@@ -352,7 +447,8 @@ async def publish(
         remote = next((i for i in existing if i.id == row["box_id"]), None)
         if remote is None:
             raise HumanRemoved(path)
-        if remote.sha1 != row["sha1"] or not row["etag"]:
+        owned = not held and is_family_owned(conn, story.id)
+        if owned or remote.sha1 != row["sha1"] or not row["etag"]:
             raise HumanEditPending(path)
         try:
             item = await box.upload_version(remote.id, data, if_match_etag=row["etag"])
@@ -367,5 +463,7 @@ async def publish(
             if exc.status == 409:
                 raise HumanEditPending(path) from exc
             raise
-    _upsert_row(conn, path, item, md, data)
+    track_file(conn, path, item, md, data)
+    if baseline_dir is not None and not held:
+        save_baseline(baseline_dir, story.id, md)
     return item

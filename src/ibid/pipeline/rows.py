@@ -34,6 +34,23 @@ def load_claim(conn: sqlite3.Connection, claim_id: int) -> Claim:
     return Claim(**_known(Claim, _row(conn, "claims", claim_id)))
 
 
+def survivor(conn: sqlite3.Connection, story_id: int) -> int | None:
+    """The story a merged story now lives on (following merged_into); None if missing or cyclic."""
+    seen: set[int] = set()
+    current = story_id
+    while current not in seen:
+        seen.add(current)
+        row = conn.execute("SELECT status, merged_into FROM stories WHERE id=?", (current,)).fetchone()
+        if row is None:
+            return None
+        if row["status"] != "merged":
+            return current
+        if row["merged_into"] is None:
+            return None
+        current = int(row["merged_into"])
+    return None
+
+
 def teller_name(conn: sqlite3.Connection, telling_id: int | None) -> str | None:
     if telling_id is None:
         return None

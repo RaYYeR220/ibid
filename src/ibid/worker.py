@@ -9,11 +9,12 @@ from typing import Any
 
 import httpx
 
-from ibid import db, jobs
+from ibid import boxsync, db, jobs
 from ibid.config import get_settings, load_secrets
 from ibid.context import Ctx, build_ctx
 from ibid.gateway import GatewayClient, GatewayError
 from ibid.pipeline import ingest, publishing
+from ibid.pipeline.rows import load_family
 from ibid.sprite import KeepAwake
 
 log = logging.getLogger(__name__)
@@ -47,7 +48,7 @@ async def _book(ctx: Ctx, payload: dict[str, Any]) -> None:
 
 
 async def _boxsync(ctx: Ctx, payload: dict[str, Any]) -> None:
-    await publishing.boxsync(ctx, int(payload["family_id"]))
+    await boxsync.sync(ctx, load_family(ctx.conn, int(payload["family_id"])))
 
 
 async def _poll(ctx: Ctx, payload: dict[str, Any]) -> None:

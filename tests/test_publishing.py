@@ -324,12 +324,6 @@ async def test_book_without_chapters_does_nothing(ctx: Ctx, halloran: dict[str, 
     assert fake_pdf == [] and root_files(ctx.box) == {}
 
 
-async def test_boxsync_stub_is_noop(ctx: Ctx, halloran: dict[str, int]) -> None:
-    jid = jobs.enqueue(ctx.conn, "boxsync", {"family_id": 1})
-    await worker.step(ctx)
-    assert ctx.conn.execute("SELECT status FROM jobs WHERE id=?", (jid,)).fetchone()[0] == "done"
-
-
 async def test_chapter_body_is_cached_but_fallback_is_retried(ctx: Ctx, halloran: dict[str, int]) -> None:
     ctx.conn.execute("UPDATE tellings SET text=? WHERE id=5", ("um the creek uh took the bridge in 1955 " * 3,))
     await publishing.chapter(ctx, 10)
@@ -339,3 +333,14 @@ async def test_chapter_body_is_cached_but_fallback_is_retried(ctx: Ctx, halloran
     assert db.kv_get(ctx.conn, "chapter.body:5") == ("the creek took the bridge in 1955 " * 3).strip()
     await publishing.chapter(ctx, 10)
     assert len(ctx.ollama.calls) == 2
+
+
+async def test_family_corrections_not_rendered_as_told_again(ctx: Ctx, halloran: dict[str, int]) -> None:
+    ctx.conn.execute("INSERT INTO details(story_id, telling_id, text) VALUES(10, 5, 'The Henry house floated.')")
+    ctx.conn.execute(
+        "INSERT INTO details(story_id, text, source) VALUES(10, 'month: July 1955 (the chapter said August 1955)', 'family')"
+    )
+    ctx.ollama.queue(JUNE_FLOOD)
+    await publishing.chapter(ctx, 10)
+    md = files_in(ctx.box, CHAPTERS_FOLDER)["010-the-55-flood.md"]["data"].decode()
+    assert "### Told again\n\n- The Henry house floated." in md and "July" not in md

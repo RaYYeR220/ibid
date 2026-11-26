@@ -10,7 +10,8 @@ from ibid.db import transaction
 from ibid.gateway import GatewayError
 from ibid.models import Family, Narrator
 from ibid.pipeline import claims, memory, privacy, retell, route, segment, verify
-from ibid.pipeline.rows import load_claim, load_family, load_narrator, load_story, teller_name
+from ibid.pipeline.memory import Candidate
+from ibid.pipeline.rows import load_claim, load_family, load_narrator, load_story, survivor, teller_name
 from ibid.pipeline.segment import StoryUnit
 from ibid.providers.elevenlabs import Conversation
 
@@ -137,18 +138,23 @@ def _saved_units(conn: sqlite3.Connection, call_id: int) -> list[StoryUnit] | No
     return None if raw is None else [StoryUnit(**u) for u in json.loads(raw)]
 
 
-def _privacy_prompt(title: str, p: float) -> str:
-    return f'Keep "{title}" out of the family book? (p={p:.2f})'
+def _survivors(conn: sqlite3.Connection, found: list[Candidate]) -> list[Candidate]:
+    """Candidates whose story was merged stand for the story they were merged into."""
+    best: dict[int, float] = {}
+    for c in found:
+        sid = survivor(conn, c.story_id)
+        if sid is not None:
+            best[sid] = max(best.get(sid, c.score), c.score)
+    return [Candidate(s, score) for s, score in sorted(best.items(), key=lambda kv: -kv[1])]
 
 
-def _held_p(conn: sqlite3.Connection, story_id: int) -> float:
-    """p of the privacy decision that held a story; 1.0 when it was held without one."""
+def _has_open_reviews(conn: sqlite3.Connection, family_id: int) -> bool:
     row = conn.execute(
-        "SELECT d.p FROM reviews r JOIN decisions d ON d.id = r.decision_id WHERE r.candidate_story_id=? "
-        "AND r.box_line_key LIKE 'privacy-%' AND d.p IS NOT NULL ORDER BY r.id DESC LIMIT 1",
-        (story_id,),
+        "SELECT 1 FROM reviews r JOIN stories s ON s.id = r.candidate_story_id "
+        "WHERE s.family_id=? AND r.status='open' LIMIT 1",
+        (family_id,),
     ).fetchone()
-    return 1.0 if row is None else float(row[0])
+    return row is not None
 
 
 def _telling_texts(conn: sqlite3.Connection, story_id: int) -> list[str]:
@@ -200,6 +206,8 @@ async def ingest_conversation(ctx: Ctx, conv_id: str) -> int:
             touched.append(story_id)
     for story_id in touched:
         jobs.enqueue(conn, jobs.CHAPTER, {"story_id": story_id}, dedupe_key=f"chapter:{story_id}")
+    if family.box_folder_id and _has_open_reviews(conn, family.id):
+        jobs.enqueue(conn, jobs.BOXSYNC, {"family_id": family.id}, dedupe_key=f"boxsync:{family.id}")
     await ctx.checkpoint(f"after-call:{call_id}")
     with transaction(conn):
         conn.execute("UPDATE calls SET status=? WHERE id=?", (INGESTED, call_id))
@@ -219,7 +227,7 @@ async def _ingest_unit(
         return int(mark["story_id"])
 
     model = ctx.settings.models.extract
-    found = await memory.candidates(ctx.pinecone, family, unit.text, ctx.thresholds)
+    found = _survivors(conn, await memory.candidates(ctx.pinecone, family, unit.text, ctx.thresholds))
     decision = await retell.decide(conn, ctx.jev, ctx.thresholds, unit, found, narrator, call_id)
     existing_id: int | None = None
     details: list[str] = []
@@ -231,7 +239,7 @@ async def _ingest_unit(
         assert decision.candidate_story_id is not None
         candidate = load_story(conn, decision.candidate_story_id)
         if candidate.status == "private":
-            status, inherited_p = "private", _held_p(conn, candidate.id)
+            status, inherited_p = "private", privacy.held_p(conn, candidate.id)
         else:
             combined = "\n\n".join([*_telling_texts(conn, candidate.id), unit.text])
     elif decision.kind == "merge":
@@ -296,13 +304,13 @@ async def _ingest_unit(
                 conn.execute(
                     "INSERT INTO reviews(decision_id, prompt, box_line_key, status, candidate_story_id) "
                     "VALUES(?,?,?,'open',?)",
-                    (gate.decision_id, _privacy_prompt(title, gate.p), f"privacy-{gate.decision_id}", story_id),
+                    (gate.decision_id, privacy.prompt(title, gate.p), f"privacy-{gate.decision_id}", story_id),
                 )
         if inherited_p is not None:
             conn.execute(
                 "INSERT INTO reviews(decision_id, prompt, box_line_key, status, candidate_story_id) "
                 "VALUES(NULL,?,?,'open',?)",
-                (_privacy_prompt(title, inherited_p), f"privacy-story-{story_id}", story_id),
+                (privacy.prompt(title, inherited_p), f"privacy-story-{story_id}", story_id),
             )
         for d in drafts:
             cur = conn.execute(
