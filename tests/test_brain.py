@@ -764,3 +764,100 @@ async def test_prepare_moves_gateway_log_and_jev_writes_to_the_writer(ctx: Ctx) 
             assert [tuple(r) for r in rows] == [("pinecone", "GET", "/x", 200)]
         finally:
             ctx.writer.close()
+
+
+def test_said_single_word_question_needs_phrase() -> None:
+    question = "What was your first car?"
+    assert not context.said(question, "When did you first move to Ohio?")
+    assert not context.said(question, "Was that the first time you saw snow?")
+    assert context.said(question, "Tell me about your first car")
+    assert context.said(question, "That sounds lovely. What was your first car, Walt?")
+
+
+def test_said_dad_work_not_marked_by_mom_work() -> None:
+    question = "What did your dad do for work?"
+    assert not context.said(question, "And what did your mom do for work?")
+    assert not context.said(question, "Was the work hard on your hands?")
+    assert context.said(question, "What did your dad do for work back then?")
+
+
+def test_said_born_not_marked_by_any_birth() -> None:
+    question = "Where were you born?"
+    for reply in (
+        "Your sister was born that spring, wasn't she?",
+        "What year was your son born?",
+        "Tell me about the day June was born.",
+        "Born and raised in Stroudsburg, then?",
+    ):
+        assert not context.said(question, reply), reply
+    assert context.said(question, "So, where were you born, Walt?")
+
+
+async def test_shutdown_drains_after_turn_writes(
+    ctx: Ctx, client: BrainClient, halloran: dict[str, int], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(server, "SHUTDOWN_DRAIN_S", 0.3)
+
+    async def hanging(*args: Any) -> Any:
+        await asyncio.sleep(30)
+
+    monkeypatch.setattr(ctx.jev, "ask_many", hanging)
+    car = add_question(ctx.conn, 1, "What was your first car?")
+    token = call_token(ctx, 1)
+    ctx.ollama.queue("What was your first car, Walt?")
+    await post(client, request_body(token, "Hello."), settle=False)
+    started = time.perf_counter()
+    await server.shutdown(ctx)
+    assert time.perf_counter() - started < 1.5
+    assert json.loads(db.kv_get(ctx.conn, context.asked_key(calltoken.ref(token))) or "[]") == [car]
+    assert db.kv_get(ctx.conn, brain.ACTIVITY_KEY) is not None
+    assert ctx.writer is not None
+    with pytest.raises(RuntimeError):
+        await ctx.writer.run(lambda conn: None)
+
+
+async def test_after_turn_scheduled_when_closed_at_done(
+    ctx: Ctx, client: BrainClient, halloran: dict[str, int], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    seen: list[str] = []
+    real = context.mark_asked
+
+    def spy(*args: Any) -> Any:
+        seen.append("after-turn")
+        return real(*args)
+
+    monkeypatch.setattr(context, "mark_asked", spy)
+    ctx.ollama.queue("Go on.")
+    stream = brain.reply(ctx, brain.ChatRequest.model_validate(request_body(call_token(ctx, 1), "Hello.")))
+    async for line in stream:
+        if line == brain.DONE:
+            break
+    await stream.aclose()
+    await brain.drain(ctx)
+    assert seen == ["after-turn"]
+
+
+async def test_buffer_phrase_when_first_token_slow(
+    ctx: Ctx, client: BrainClient, halloran: dict[str, int], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(brain, "DEAD_AIR_S", 0.2)
+    token = call_token(ctx, 1)
+    ctx.ollama.queue(Stream([0.5, content_chunk("There you are.")]))
+    evts = await post(client, request_body(token, "Hello?"))
+    assert spoken(evts[:1]) == brain.BUFFER_PHRASE and brain.BUFFER_PHRASE.endswith("... ")
+    assert spoken(evts) == brain.BUFFER_PHRASE + "There you are." and evts[-1] == "[DONE]"
+
+    role_only = {"id": "c", "choices": [{"index": 0, "delta": {"role": "assistant"}}]}
+    ctx.ollama.queue(Stream([role_only, 0.5, content_chunk("Still here.")]))
+    evts = await post(client, request_body(token, "Hello?"))
+    assert spoken(evts) == brain.BUFFER_PHRASE + "Still here."
+
+    ctx.pinecone.delay_s = 0.7
+    ctx.ollama.queue(Stream([0.5, content_chunk("Take your time.")]))
+    evts = await post(client, request_body(token, "Hello?"))
+    assert spoken(evts) == brain.BUFFER_PHRASE + "Take your time."
+
+    ctx.pinecone.delay_s = 0.0
+    ctx.ollama.queue("Quick.")
+    evts = await post(client, request_body(token, "Hello?"))
+    assert spoken(evts) == "Quick."

@@ -22,6 +22,7 @@ class Writer:
         self.path = path
         self._pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="ibid-writer")
         self._conn: sqlite3.Connection | None = None
+        self.closed = False
 
     @classmethod
     def for_conn(cls, conn: sqlite3.Connection) -> "Writer":
@@ -53,10 +54,14 @@ class Writer:
             log.warning("background writer is closed; write dropped")
 
     async def flush(self) -> None:
-        """Wait until every write submitted so far has finished."""
-        await self.run(lambda conn: None)
+        """Wait until every write submitted so far has finished (nothing to wait for once closed)."""
+        if not self.closed:
+            await self.run(lambda conn: None)
 
     def close(self) -> None:
+        """Finish the queued writes, then close the connection. Blocks: call it off the loop."""
+        self.closed = True
+
         def shut() -> None:
             if self._conn is not None:
                 self._conn.close()

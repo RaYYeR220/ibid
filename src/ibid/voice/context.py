@@ -26,6 +26,7 @@ MAX_QUEUED = 5
 SUMMARY_CHARS = 200
 MAX_STEER_AGE_TURNS = 2
 ASKED_OVERLAP = 0.6
+MIN_SHARED_WORDS = 2
 MIN_WORD_LETTERS = 4
 STOP_WORDS = frozenset(
     """
@@ -36,6 +37,15 @@ STOP_WORDS = frozenset(
     """.split()
 )
 _LETTERS = re.compile(r"[^\W\d_]+")
+_TOKENS = re.compile(r"[^\W_]+")
+INTERROGATIVES = frozenset("what when where which who whom whose why how".split())
+PHRASE_STOP_WORDS = INTERROGATIVES | frozenset(
+    """
+    a an the and or but so to of in on at for from with about into by was were is are am be been being do does
+    did done have has had will would could should can you your yours yourself me my we us our it its that this
+    there then ever any some tell please ll re ve
+    """.split()
+)
 
 Mode = Literal["narrator", "household", "guest"]
 
@@ -354,10 +364,34 @@ def content_words(text: str) -> set[str]:
     return {w for w in _LETTERS.findall(text.casefold()) if len(w) >= MIN_WORD_LETTERS and w not in STOP_WORDS}
 
 
+def _tokens(text: str) -> list[str]:
+    """Casefolded words of two or more characters (drops the s/t/d left by apostrophes)."""
+    return [w for w in _TOKENS.findall(text.casefold()) if len(w) > 1]
+
+
+def _has_phrase(tokens: list[str], phrase: list[str]) -> bool:
+    n = len(phrase)
+    return n > 0 and any(tokens[i : i + n] == phrase for i in range(len(tokens) - n + 1))
+
+
 def said(question: str, reply: str) -> bool:
-    """Whether the reply asked the question, in its own words or not: most of its content words are there."""
+    """Whether the reply asked the question, in its own words or not.
+
+    With two or more content words: at least MIN_SHARED_WORDS of them, and ASKED_OVERLAP of all of them, are
+    in the reply. With fewer, a generic word alone proves nothing, so the question's key phrase (stop-words
+    removed, e.g. "first car", "dad work") must appear in the reply as a phrase; when only one word is left,
+    the whole question minus its interrogative must ("were you born")."""
     words = content_words(question)
-    return bool(words) and len(words & content_words(reply)) / len(words) >= ASKED_OVERLAP
+    if len(words) >= MIN_SHARED_WORDS:
+        shared = words & content_words(reply)
+        return len(shared) >= MIN_SHARED_WORDS and len(shared) / len(words) >= ASKED_OVERLAP
+    asked = _tokens(question)
+    key = [t for t in asked if t not in PHRASE_STOP_WORDS]
+    if not key:
+        return False
+    if len(key) >= 2:
+        return _has_phrase([t for t in _tokens(reply) if t not in PHRASE_STOP_WORDS], key)
+    return _has_phrase(_tokens(reply), [t for t in asked if t not in INTERROGATIVES])
 
 
 async def mark_asked(ctx: Ctx, ref: str, queued: list[Queued], reply: str) -> set[int]:

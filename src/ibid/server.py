@@ -1,3 +1,4 @@
+import asyncio
 import hmac
 import logging
 from collections.abc import AsyncIterator
@@ -19,6 +20,7 @@ log = logging.getLogger(__name__)
 
 HTTP_TIMEOUT_S = 30.0
 READ_BUSY_MS = 200
+SHUTDOWN_DRAIN_S = 3.0
 SSE_HEADERS = {"Cache-Control": "no-cache", "X-Accel-Buffering": "no"}
 
 
@@ -48,6 +50,20 @@ def prepare(ctx: Ctx, writer: Writer | None = None) -> Ctx:
     return ctx
 
 
+async def shutdown(ctx: Ctx) -> None:
+    """Let the last turn's after-turn work and steers land (at most SHUTDOWN_DRAIN_S), cancel what is left,
+    then close the writer on a thread so the loop never blocks on it."""
+    try:
+        await asyncio.wait_for(brain.drain(ctx), SHUTDOWN_DRAIN_S)
+    except TimeoutError:
+        log.warning("shutdown: background work still running after %.1f s, cancelling it", SHUTDOWN_DRAIN_S)
+    except Exception:
+        log.exception("shutdown: draining background work failed")
+    brain.cancel_background()
+    if ctx.writer is not None:
+        await asyncio.to_thread(ctx.writer.close)
+
+
 @asynccontextmanager
 async def live_ctx(app: FastAPI) -> AsyncIterator[None]:
     settings = get_settings()
@@ -66,13 +82,14 @@ async def live_ctx(app: FastAPI) -> AsyncIterator[None]:
                 await gw.discover()
             except GatewayError as exc:
                 log.warning("gateway discovery failed, using cached connections: %s", exc)
-            app.state.ctx = prepare(build_ctx(settings, conn, gw, http, load_secrets(settings.data_dir)), writer)
+            live = prepare(build_ctx(settings, conn, gw, http, load_secrets(settings.data_dir)), writer)
+            app.state.ctx = live
             try:
                 yield
             finally:
-                brain.cancel_background()
+                await shutdown(live)
     finally:
-        writer.close()
+        await asyncio.to_thread(writer.close)
         conn.close()
 
 

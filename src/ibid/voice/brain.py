@@ -24,6 +24,7 @@ BUDGET_S = 0.6
 CONTEXT_TIMEOUT_S = 3.0
 FIRST_TOKEN_S = 8.0
 CHUNK_GAP_S = 10.0
+DEAD_AIR_S = 1.5
 DONE = "data: [DONE]\n\n"
 
 _steers: dict[str, asyncio.Task[Any]] = {}
@@ -117,24 +118,50 @@ async def _settle(building: "asyncio.Future[TurnContext]", caller: Caller, start
 
 
 async def _upstream(
-    ctx: Ctx, messages: list[dict[str, Any]], model: str, tools: list[dict[str, Any]] | None
-) -> AsyncGenerator[dict[str, Any], None]:
+    ctx: Ctx,
+    messages: list[dict[str, Any]],
+    model: str,
+    tools: list[dict[str, Any]] | None,
+    dead_air_at: float | None,
+) -> AsyncGenerator[dict[str, Any] | str, None]:
     """Model chunks with bounded silence: FIRST_TOKEN_S for the first, CHUNK_GAP_S between the rest.
 
-    A stall or an error chunk raises UpstreamFailed; the upstream stream is always closed."""
+    If no content has arrived by dead_air_at (a perf_counter time), BUFFER_PHRASE is yielded once (as a str)
+    and the wait goes on. A stall or an error chunk raises UpstreamFailed; the upstream stream is always
+    closed. The pending read runs as a task so the buffer phrase does not cancel it."""
     stream = ctx.ollama.stream_chat(messages, model, tools)
-    wait = FIRST_TOKEN_S
+    deadline = time.perf_counter() + FIRST_TOKEN_S
+    first, heard = True, False
     try:
         while True:
+            pending = asyncio.ensure_future(anext(stream))
             try:
-                chunk = await asyncio.wait_for(anext(stream), wait)
+                while True:
+                    now = time.perf_counter()
+                    limit = deadline - now if first else CHUNK_GAP_S
+                    wait = limit
+                    if dead_air_at is not None and not heard:
+                        wait = min(limit, dead_air_at - now)
+                    done, _ = await asyncio.wait({pending}, timeout=max(wait, 0.0))
+                    if done:
+                        break
+                    if dead_air_at is not None and not heard and time.perf_counter() >= dead_air_at:
+                        dead_air_at = None
+                        yield BUFFER_PHRASE
+                        continue
+                    raise UpstreamFailed(f"no model output for {(FIRST_TOKEN_S if first else CHUNK_GAP_S):.1f} s")
+            except BaseException:
+                pending.cancel()
+                await asyncio.gather(pending, return_exceptions=True)
+                raise
+            try:
+                chunk = pending.result()
             except StopAsyncIteration:
                 return
-            except TimeoutError as exc:
-                raise UpstreamFailed(f"no model output for {wait:.1f} s") from exc
             if isinstance(chunk, dict) and "error" in chunk and not chunk.get("choices"):
                 raise UpstreamFailed(f"model error: {str(chunk['error'])[:200]}")
-            wait = CHUNK_GAP_S
+            first = False
+            heard = heard or bool(_content(chunk))
             yield chunk
     finally:
         close = getattr(stream, "aclose", None)
@@ -145,7 +172,10 @@ async def _upstream(
 async def reply(ctx: Ctx, req: ChatRequest) -> AsyncIterator[str]:
     """SSE lines for one turn. Always ends with [DONE]; a failure becomes a short apology, never an error.
 
-    Nothing here writes to SQLite on the event loop, and the after-turn work starts only once [DONE] is out."""
+    A buffer phrase ("... ") fills silence once: when the context takes longer than BUDGET_S, or when no
+    words have gone out DEAD_AIR_S after the request arrived. Nothing here writes to SQLite on the event
+    loop, and the after-turn work is scheduled once [DONE] is out, even if the stream is closed there."""
+    opened = time.perf_counter()
     model = ctx.settings.models.brain
     created = int(ctx.clock().timestamp())
     turn: TurnContext | None = None
@@ -155,16 +185,25 @@ async def reply(ctx: Ctx, req: ChatRequest) -> AsyncIterator[str]:
         caller = context.resolve(ctx, parse_markers(req.messages).token)
         started = time.perf_counter()
         building = asyncio.ensure_future(context.build(ctx, caller, req.messages))
+        buffered = False
         try:
             done, _ = await asyncio.wait({building}, timeout=BUDGET_S)
             if not done:
+                buffered = True
                 yield sse(text_chunk(BUFFER_PHRASE, model, created))
             turn = await _settle(building, caller, started)
         finally:
             if not building.done():
                 building.cancel()
-        async with aclosing(_upstream(ctx, forwarded(req.messages, turn.message), model, req.tools or None)) as chunks:
+        upstream = _upstream(
+            ctx, forwarded(req.messages, turn.message), model, req.tools or None,
+            None if buffered else opened + DEAD_AIR_S,
+        )
+        async with aclosing(upstream) as chunks:
             async for chunk in chunks:
+                if isinstance(chunk, str):
+                    yield sse(text_chunk(chunk, model, created))
+                    continue
                 reply_text.append(_content(chunk))
                 yield sse(chunk)
     except UpstreamFailed as exc:
@@ -173,13 +212,20 @@ async def reply(ctx: Ctx, req: ChatRequest) -> AsyncIterator[str]:
     except Exception:
         log.exception("brain reply failed")
         yield sse(text_chunk(APOLOGY, model, created, "stop"))
-    yield DONE
-    if turn is not None:
-        _spawn(_after_turn(ctx, turn, req.messages, "".join(reply_text)))
+    try:
+        yield DONE
+    finally:
+        if turn is not None:
+            _spawn(_after_turn(ctx, turn, req.messages, "".join(reply_text)))
 
 
-def _spawn(work: Coroutine[Any, Any, Any]) -> asyncio.Task[Any]:
-    task = asyncio.get_running_loop().create_task(work)
+def _spawn(work: Coroutine[Any, Any, Any]) -> asyncio.Task[Any] | None:
+    try:
+        task = asyncio.get_running_loop().create_task(work)
+    except RuntimeError:
+        work.close()
+        log.warning("no running loop; after-turn work dropped")
+        return None
     _background.add(task)
     task.add_done_callback(_background.discard)
     return task
