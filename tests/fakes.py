@@ -1,0 +1,243 @@
+import hashlib
+import json
+import sqlite3
+from collections.abc import AsyncIterator
+from typing import Any
+
+from pydantic import BaseModel, TypeAdapter
+
+from ibid.providers.box import BoxConflict, BoxItem
+from ibid.providers.jev import ACTIONS, ChoiceResult, NoulResult
+from ibid.providers.pinecone import Hit
+
+Answer = float | tuple[str, float]
+
+
+class FakeOllama:
+    """Queued replies; chat_json validates each against the requested schema."""
+
+    def __init__(self, responses: list[Any] | None = None) -> None:
+        self.responses: list[Any] = list(responses or [])
+        self.calls: list[dict[str, Any]] = []
+
+    def queue(self, *responses: Any) -> None:
+        self.responses.extend(responses)
+
+    def _pop(self) -> Any:
+        if not self.responses:
+            raise AssertionError("FakeOllama: no queued response")
+        return self.responses.pop(0)
+
+    async def chat(self, messages: list[dict[str, Any]], model: str) -> str:
+        self.calls.append({"messages": messages, "model": model, "schema": None})
+        item = self._pop()
+        if isinstance(item, str):
+            return item
+        if isinstance(item, BaseModel):
+            return item.model_dump_json()
+        return json.dumps(item)
+
+    async def stream_chat(
+        self, messages: list[dict[str, Any]], model: str, tools: list[dict[str, Any]] | None = None
+    ) -> AsyncIterator[dict[str, Any]]:
+        text = await self.chat(messages, model)
+        yield {"choices": [{"delta": {"content": text}}]}
+
+    async def chat_json[T](self, messages: list[dict[str, Any]], model: str, schema: type[T]) -> T:
+        self.calls.append({"messages": messages, "model": model, "schema": schema})
+        item = self._pop()
+        adapter: TypeAdapter[T] = TypeAdapter(schema)
+        if isinstance(item, str):
+            return adapter.validate_json(item)
+        if isinstance(item, BaseModel):
+            item = item.model_dump()
+        elif isinstance(item, list):
+            item = [i.model_dump() if isinstance(i, BaseModel) else i for i in item]
+        return adapter.validate_python(item)
+
+
+class FakeJev:
+    """Writes real decisions rows; answers maps a question name or name prefix to p or (label, p)."""
+
+    def __init__(self, conn: sqlite3.Connection, answers: dict[str, Answer] | None = None) -> None:
+        self.conn = conn
+        self.answers: dict[str, Answer] = dict(answers or {})
+        self.calls: list[dict[str, Any]] = []
+
+    def _lookup(self, name: str) -> Answer:
+        if name in self.answers:
+            return self.answers[name]
+        prefixes = [k for k in self.answers if name.startswith(k)]
+        if not prefixes:
+            raise AssertionError(f"FakeJev: no answer configured for '{name}'")
+        return self.answers[max(prefixes, key=len)]
+
+    async def noul(
+        self, name: str, instructions: str, state: Any, subject: tuple[str, int]
+    ) -> NoulResult:
+        out = (await self.ask_many({name: {"type": "noul", "instructions": instructions}}, state, subject))[name]
+        assert isinstance(out, NoulResult)
+        return out
+
+    async def choice(
+        self,
+        name: str,
+        instructions: str,
+        criteria: dict[str, str],
+        state: Any,
+        subject: tuple[str, int],
+    ) -> ChoiceResult:
+        question = {"type": "choice", "instructions": instructions, "criteria": criteria}
+        out = (await self.ask_many({name: question}, state, subject))[name]
+        assert isinstance(out, ChoiceResult)
+        return out
+
+    async def ask_many(
+        self, questions: dict[str, dict[str, Any]], state: Any, subject: tuple[str, int]
+    ) -> dict[str, NoulResult | ChoiceResult]:
+        self.calls.append({"questions": questions, "state": state, "subject": subject})
+        results: dict[str, NoulResult | ChoiceResult] = {}
+        for name, question in questions.items():
+            answer = self._lookup(name)
+            if question["type"] == "noul":
+                p = float(answer if not isinstance(answer, tuple) else answer[1])
+                response: dict[str, Any] = {"type": "noul", "noul": p}
+                confidence = None
+            else:
+                if not isinstance(answer, tuple):
+                    raise AssertionError(f"FakeJev: choice '{name}' needs a (label, p) answer")
+                label, p = answer
+                others = [c for c in question.get("criteria", {}) if c != label]
+                rest = (1.0 - p) / len(others) if others else 0.0
+                probs = {label: p, **{c: rest for c in others}}
+                confidence = p
+                response = {"type": "choice", "choice": label, "probabilities": probs, "confidence": p}
+            cur = self.conn.execute(
+                "INSERT INTO decisions(kind, subject_type, subject_id, request_json, response_json, p, confidence) "
+                "VALUES(?,?,?,?,?,?,?)",
+                (name, subject[0], subject[1], json.dumps(questions), json.dumps(response), p, confidence),
+            )
+            decision_id = int(cur.lastrowid or 0)
+            if question["type"] == "noul":
+                results[name] = NoulResult(p=p, decision_id=decision_id)
+            else:
+                results[name] = ChoiceResult(
+                    label=response["choice"],
+                    probabilities=response["probabilities"],
+                    confidence=p,
+                    decision_id=decision_id,
+                )
+        return results
+
+    def record_action(self, decision_id: int, action: str) -> None:
+        if action not in ACTIONS:
+            raise ValueError(f"action must be one of {ACTIONS}, got {action!r}")
+        self.conn.execute("UPDATE decisions SET action=? WHERE id=?", (action, decision_id))
+
+
+class FakePinecone:
+    """Records upserts; returns configured hits (all queries, or per query text via by_query)."""
+
+    def __init__(self, hits: list[Hit] | None = None, by_query: dict[str, list[Hit]] | None = None) -> None:
+        self.hits = list(hits or [])
+        self.by_query = dict(by_query or {})
+        self.upserts: list[tuple[str, list[dict[str, Any]]]] = []
+        self.searches: list[dict[str, Any]] = []
+
+    async def ensure_index(self) -> None:
+        return None
+
+    async def upsert(self, ns: str, records: list[dict[str, Any]]) -> None:
+        if records:
+            self.upserts.append((ns, list(records)))
+
+    async def search(
+        self,
+        ns: str,
+        text: str,
+        top_k: int = 5,
+        filter: dict[str, Any] | None = None,
+        rerank: bool = True,
+    ) -> list[Hit]:
+        self.searches.append({"ns": ns, "text": text, "top_k": top_k, "filter": filter, "rerank": rerank})
+        return list(self.by_query.get(text, self.hits))[:top_k]
+
+
+class FakeBox:
+    """In-memory Box: folders and files with sha1 and a per-version etag."""
+
+    ROOT = "0"
+
+    def __init__(self) -> None:
+        self._next = 1
+        self.folders: dict[str, tuple[str, str]] = {self.ROOT: ("", "")}
+        self.files: dict[str, dict[str, Any]] = {}
+
+    def _new_id(self) -> str:
+        i = str(self._next)
+        self._next += 1
+        return i
+
+    @staticmethod
+    def _sha1(data: bytes) -> str:
+        return hashlib.sha1(data).hexdigest()
+
+    def _item(self, file_id: str) -> BoxItem:
+        f = self.files[file_id]
+        return BoxItem(id=file_id, name=f["name"], type="file", sha1=self._sha1(f["data"]), etag=str(f["version"]))
+
+    async def list_folder(self, folder_id: str) -> list[BoxItem]:
+        items = [
+            BoxItem(id=i, name=name, type="folder")
+            for i, (parent, name) in self.folders.items()
+            if parent == folder_id and i != self.ROOT
+        ]
+        items += [self._item(i) for i, f in self.files.items() if f["folder"] == folder_id]
+        return items
+
+    async def ensure_folder(self, parent_id: str, name: str) -> str:
+        for i, (parent, n) in self.folders.items():
+            if parent == parent_id and n == name and i != self.ROOT:
+                return i
+        fid = self._new_id()
+        self.folders[fid] = (parent_id, name)
+        return fid
+
+    async def download(self, file_id: str) -> bytes:
+        return self.files[file_id]["data"]
+
+    async def upload(self, folder_id: str, name: str, data: bytes) -> BoxItem:
+        fid = self._new_id()
+        self.files[fid] = {"folder": folder_id, "name": name, "data": data, "version": 1}
+        return self._item(fid)
+
+    async def upload_version(
+        self, file_id: str, data: bytes, if_match_etag: str | None = None, name: str | None = None
+    ) -> BoxItem:
+        f = self.files[file_id]
+        if if_match_etag is not None and if_match_etag != str(f["version"]):
+            raise BoxConflict(f"file {file_id} changed since etag {if_match_etag}")
+        f["data"] = data
+        f["version"] += 1
+        if name:
+            f["name"] = name
+        return self._item(file_id)
+
+
+class FakeApify:
+    """run() returns the configured items for an actor, recording each call."""
+
+    def __init__(self, items_by_actor: dict[str, list[dict[str, Any]]] | None = None) -> None:
+        self.items_by_actor = dict(items_by_actor or {})
+        self.runs: list[tuple[str, dict[str, Any]]] = []
+
+    async def run(
+        self,
+        actor: str,
+        input: dict[str, Any],
+        *,
+        poll_s: float = 3.0,
+        max_wait_s: float = 240.0,
+    ) -> list[dict[str, Any]]:
+        self.runs.append((actor, input))
+        return list(self.items_by_actor.get(actor, []))
