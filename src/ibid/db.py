@@ -1,4 +1,6 @@
 import sqlite3
+from collections.abc import Iterator
+from contextlib import contextmanager
 from pathlib import Path
 
 SCHEMA = """
@@ -63,7 +65,9 @@ CREATE TABLE IF NOT EXISTS disagreements (
     field TEXT NOT NULL,
     version_a TEXT,
     version_b TEXT,
-    p REAL
+    p REAL,
+    telling_a INTEGER REFERENCES tellings(id),
+    telling_b INTEGER REFERENCES tellings(id)
 );
 CREATE TABLE IF NOT EXISTS claims (
     id INTEGER PRIMARY KEY,
@@ -75,7 +79,8 @@ CREATE TABLE IF NOT EXISTS claims (
     where_text TEXT,
     route TEXT,
     route_p REAL,
-    status TEXT
+    status TEXT,
+    error TEXT
 );
 CREATE TABLE IF NOT EXISTS evidence (
     id INTEGER PRIMARY KEY,
@@ -149,7 +154,8 @@ CREATE TABLE IF NOT EXISTS jobs (
     status TEXT NOT NULL DEFAULT 'queued' CHECK (status IN ('queued','running','done','failed')),
     attempts INTEGER NOT NULL DEFAULT 0,
     run_after TEXT,
-    error TEXT
+    error TEXT,
+    dedupe_key TEXT
 );
 CREATE TABLE IF NOT EXISTS kv (
     key TEXT PRIMARY KEY,
@@ -172,11 +178,58 @@ REVIEW_LINK_COLUMNS = {
     "telling_id": "INTEGER REFERENCES tellings(id)",
     "candidate_story_id": "INTEGER REFERENCES stories(id)",
 }
+ADDED_COLUMNS: dict[str, dict[str, str]] = {
+    "reviews": REVIEW_LINK_COLUMNS,
+    "disagreements": {
+        "telling_a": "INTEGER REFERENCES tellings(id)",
+        "telling_b": "INTEGER REFERENCES tellings(id)",
+    },
+    "claims": {"error": "TEXT"},
+    "jobs": {"dedupe_key": "TEXT"},
+}
+INDEXES = """
+CREATE INDEX IF NOT EXISTS jobs_ready ON jobs(status, run_after);
+CREATE INDEX IF NOT EXISTS jobs_dedupe ON jobs(kind, dedupe_key, status);
+"""
 
 
 def migrate(conn: sqlite3.Connection) -> None:
     conn.executescript(SCHEMA)
-    have = {r[1] for r in conn.execute("PRAGMA table_info(reviews)")}
-    for name, decl in REVIEW_LINK_COLUMNS.items():
-        if name not in have:
-            conn.execute(f"ALTER TABLE reviews ADD COLUMN {name} {decl}")
+    for table, columns in ADDED_COLUMNS.items():
+        have = {r[1] for r in conn.execute(f"PRAGMA table_info({table})")}
+        for name, decl in columns.items():
+            if name not in have:
+                conn.execute(f"ALTER TABLE {table} ADD COLUMN {name} {decl}")
+    conn.executescript(INDEXES)
+
+
+@contextmanager
+def transaction(conn: sqlite3.Connection) -> Iterator[sqlite3.Connection]:
+    """BEGIN IMMEDIATE .. COMMIT on an autocommit connection; joins an already open transaction."""
+    if conn.in_transaction:
+        yield conn
+        return
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        yield conn
+    except BaseException:
+        conn.execute("ROLLBACK")
+        raise
+    conn.execute("COMMIT")
+
+
+def kv_get(conn: sqlite3.Connection, key: str) -> str | None:
+    row = conn.execute("SELECT value FROM kv WHERE key=?", (key,)).fetchone()
+    return None if row is None else row[0]
+
+
+def kv_set(conn: sqlite3.Connection, key: str, value: str) -> None:
+    conn.execute(
+        "INSERT INTO kv(key, value, updated_at) VALUES(?, ?, strftime('%Y-%m-%dT%H:%M:%fZ','now')) "
+        "ON CONFLICT(key) DO UPDATE SET value=excluded.value, updated_at=excluded.updated_at",
+        (key, value),
+    )
+
+
+def kv_delete(conn: sqlite3.Connection, key: str) -> None:
+    conn.execute("DELETE FROM kv WHERE key=?", (key,))

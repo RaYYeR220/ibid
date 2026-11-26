@@ -110,3 +110,41 @@ def test_candidate_threshold_defaults() -> None:
     t = config.Thresholds()
     assert t.retell_candidate_min_score == 0.35
     assert t.retell_candidate_stories == 5
+
+
+def test_pipeline_columns_on_old_db(tmp_path: Path) -> None:
+    old = db.connect(tmp_path / "old.db")
+    old.execute(
+        "CREATE TABLE jobs (id INTEGER PRIMARY KEY, kind TEXT NOT NULL, payload_json TEXT, "
+        "status TEXT NOT NULL DEFAULT 'queued', attempts INTEGER NOT NULL DEFAULT 0, run_after TEXT, error TEXT)"
+    )
+    old.execute("CREATE TABLE claims (id INTEGER PRIMARY KEY, story_id INTEGER NOT NULL, text TEXT NOT NULL, status TEXT)")
+    old.execute(
+        "CREATE TABLE disagreements (id INTEGER PRIMARY KEY, story_a INTEGER NOT NULL, story_b INTEGER, "
+        "field TEXT NOT NULL, version_a TEXT, version_b TEXT, p REAL)"
+    )
+    db.migrate(old)
+    db.migrate(old)
+
+    def cols(table: str) -> set[str]:
+        return {r["name"] for r in old.execute(f"PRAGMA table_info({table})")}
+
+    assert "dedupe_key" in cols("jobs")
+    assert "error" in cols("claims")
+    assert {"telling_a", "telling_b"} <= cols("disagreements")
+    indexes = {r["name"] for r in old.execute("SELECT name FROM sqlite_master WHERE type='index'")}
+    assert {"jobs_ready", "jobs_dedupe"} <= indexes
+    old.close()
+
+
+def test_transaction_rolls_back_and_kv_roundtrip(conn: sqlite3.Connection) -> None:
+    db.kv_set(conn, "a", "1")
+    db.kv_set(conn, "a", "2")
+    assert db.kv_get(conn, "a") == "2"
+    with pytest.raises(RuntimeError):
+        with db.transaction(conn):
+            db.kv_set(conn, "b", "x")
+            raise RuntimeError("boom")
+    assert db.kv_get(conn, "b") is None and not conn.in_transaction
+    db.kv_delete(conn, "a")
+    assert db.kv_get(conn, "a") is None
