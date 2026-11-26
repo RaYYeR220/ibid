@@ -52,3 +52,17 @@ def test_book_skips_held_placeholder() -> None:
     without = book.build("Fox", [CH])
     assert with_ph.startswith(b"%PDF")
     assert book.is_held(placeholder) and not book.is_held(CH)
+
+
+def test_held_chapter_absent_from_compiled_source(monkeypatch: pytest.MonkeyPatch) -> None:
+    seen: list[str] = []
+
+    def fake_compile(path: str) -> bytes:
+        seen.append(open(path, encoding="utf-8").read())
+        return b"%PDF-fake"
+
+    monkeypatch.setattr(book.typst, "compile", fake_compile)
+    placeholder = "# Secret Title\n\n*This chapter is held for family review.*\n\n<!-- ibid:story=3 held -->\n"
+    book.build("Fox", [CH, placeholder])
+    assert "The Flood" in seen[0]
+    assert "Secret Title" not in seen[0] and "held for family review" not in seen[0]

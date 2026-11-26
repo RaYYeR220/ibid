@@ -316,3 +316,60 @@ def test_multiline_footnote_stays_in_footnote() -> None:
     assert "# Two lines\n" in md
     assert "- first second\n" in md
     assert "[^1]: note one note two [Star paper](https://x.org)\n" in md
+
+
+def test_guard_rejects_coordination_drop() -> None:
+    assert not chapter.words_preserved("My cousin fell in.", "My brother and my cousin fell in.")
+
+
+def test_guard_rejects_list_item_drop() -> None:
+    assert not chapter.words_preserved("Ed and May came.", "Ed and Sue and May came.")
+
+
+def test_guard_rejects_sentence_drop() -> None:
+    assert not chapter.words_preserved("We had two brothers.", "We had a dog. We had two brothers.")
+
+
+def test_guard_counts_fillers_in_false_start() -> None:
+    assert not chapter.words_preserved("Dad left.", "Dad hit him um uh hard. Dad left.")
+
+
+def test_guard_like_as_content() -> None:
+    assert not chapter.words_preserved("He was a father to me.", "He was like a father to me.")
+    assert chapter.words_preserved("It was cold.", "It was, like, cold.")
+
+
+def test_guard_well_as_content() -> None:
+    assert not chapter.words_preserved("He fell in the.", "He fell in the well.")
+    assert chapter.words_preserved("It was fine.", "Well, it was fine.")
+
+
+def test_guard_false_start_cap() -> None:
+    src = "We went we went to the lake and I saw I saw a boat and we sat we sat there."
+    assert not chapter.words_preserved("We went to the lake and I saw a boat and we sat there.", src)
+    assert chapter.words_preserved("We went to the lake and I saw I saw a boat and we sat there.", src)
+
+
+def test_marker_ignores_stopwords_river() -> None:
+    body = "We went to the store in the morning and it was the best. The Missouri flooded that year."
+    md = render(
+        body_by_telling=[(T2, body)],
+        footnotes=[("The river flooded in 1952", draft(), None, None)],
+    )
+    assert "flooded that year.[^1]" in md and "best.[^1]" not in md
+
+
+def test_marker_ignores_stopwords_barn() -> None:
+    body = "Dad was in the army in the war. He came home and built the barn."
+    md = render(
+        body_by_telling=[(T2, body)],
+        footnotes=[("Built barns were common after the war", draft(), None, None)],
+    )
+    assert "built the barn.[^1]" in md and "war.[^1]" not in md
+
+
+def test_render_flattens_disagreement_and_narrator_fields() -> None:
+    d = Disagreement("the\nyear", "19\n52", "1953", 0.9, 1)
+    md = render(narrator_name="Ro\nsa", disagreements=[(d, "Ro\nsa", "M\nax")])
+    assert "*Ro sa · told 2 times*" in md
+    assert "> **Two versions.** Ro sa remembers the year as 19 52. M ax remembers it as 1953. Both kept." in md

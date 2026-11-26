@@ -2,6 +2,7 @@ import difflib
 import hashlib
 import re
 import sqlite3
+from dataclasses import dataclass
 from datetime import UTC, datetime
 
 from ibid.gateway import GatewayError
@@ -31,7 +32,12 @@ class HumanEditPending(Exception):
         self.path = path
 
 
-FILLERS = {"um", "uh", "er", "erm", "hmm", "ah", "oh", "like", "well"}
+class HumanRemoved(HumanEditPending):
+    pass
+
+
+FILLERS = {"um", "uh", "er", "erm", "hmm", "ah", "oh"}
+COMMA_FILLERS = {"like", "well"}
 FILLER_BIGRAMS = {("you", "know"), ("i", "mean")}
 NUMBER_WORDS = {
     "zero", "one", "two", "three", "four", "five", "six", "seven", "eight", "nine", "ten",
@@ -40,17 +46,49 @@ NUMBER_WORDS = {
     "hundred", "thousand",
 }
 NEGATIONS = {"not", "no", "never", "nothing", "nobody", "none", "nor"}
+JOINERS = {"and", "or", "but", "nor", "then", "with", "so", "plus"}
 MAX_FALSE_START = 4
-COVERAGE_FLOOR = 0.90
+MIN_FALSE_START_CAP = 4
+FALSE_START_SHARE = 0.10
 _WORD = re.compile(r"[\w']+", re.UNICODE)
 
 
-class HumanRemoved(HumanEditPending):
-    pass
+@dataclass
+class _Scan:
+    tokens: list[str]
+    filler: list[bool]
+    sentence: list[int]
+
+
+def _word_spans(text: str) -> list[tuple[str, int, int]]:
+    out: list[tuple[str, int, int]] = []
+    for m in _WORD.finditer(text.lower().replace("\u2019", "'")):
+        word = m.group().strip("'")
+        if word:
+            out.append((word, m.start(), m.end()))
+    return out
 
 
 def _tokens(text: str) -> list[str]:
-    return [t.strip("'") for t in _WORD.findall(text.lower().replace("’", "'")) if t.strip("'")]
+    return [w for w, _, _ in _word_spans(text)]
+
+
+def _scan(text: str) -> _Scan:
+    spans = _word_spans(text)
+    tokens = [w for w, _, _ in spans]
+    ends = [m.end() for m in _SENTENCE_END.finditer(text)]
+    filler = [t in FILLERS for t in tokens]
+    sentence: list[int] = []
+    for k, (w, start, end) in enumerate(spans):
+        sentence.append(sum(1 for e in ends if e <= start))
+        if w in COMMA_FILLERS:
+            before = text[:start].rstrip()[-1:] == ","
+            after = text[end:].lstrip()[:1] == ","
+            filler[k] = before or after
+    for k in range(len(tokens) - 1):
+        if (tokens[k], tokens[k + 1]) in FILLER_BIGRAMS:
+            filler[k] = filler[k + 1] = True
+    return _Scan(tokens, filler, sentence)
 
 
 def _protected(token: str) -> bool:
@@ -62,55 +100,73 @@ def _protected(token: str) -> bool:
     )
 
 
-def _filler_mask(tokens: list[str]) -> list[bool]:
-    mask = [t in FILLERS for t in tokens]
-    for i in range(len(tokens) - 1):
-        if (tokens[i], tokens[i + 1]) in FILLER_BIGRAMS:
-            mask[i] = mask[i + 1] = True
-    return mask
+def _next_kept(scan: _Scan, k: int) -> int | None:
+    k += 1
+    while k < len(scan.tokens) and scan.filler[k]:
+        k += 1
+    return k if k < len(scan.tokens) else None
 
 
-def _deletion_ok(src: list[str], mask: list[bool], i1: int, i2: int) -> tuple[bool, int]:
-    """Whether src[i1:i2] may be dropped; second value counts non-filler tokens dropped."""
-    rest = [src[k] for k in range(i1, i2) if not mask[k]]
-    if not rest:
-        return True, 0
+def _deletion(scan: _Scan, i1: int, i2: int) -> int | None:
+    """Tokens dropped as false starts if the run src[i1:i2] may be removed, else None."""
+    src = scan.tokens
+    rest = [src[k] for k in range(i1, i2) if not scan.filler[k]]
     if any(_protected(t) for t in rest):
-        return False, 0
+        return None
+    if not rest:
+        return 0
     neighbours = {src[i1 - 1]} if i1 > 0 else set()
     if i2 < len(src):
         neighbours.add(src[i2])
-    if all(t in neighbours for t in rest):
-        return True, len(rest)
-    if len(rest) <= MAX_FALSE_START and i2 < len(src) and src[i2] == rest[0]:
-        return True, len(rest)
-    return False, 0
+    if len(set(rest)) == 1 and rest[0] in neighbours:
+        return 0
+    segments: list[list[int]] = [[]]
+    for k in range(i1, i2):
+        if scan.filler[k]:
+            if segments[-1]:
+                segments.append([])
+        else:
+            segments[-1].append(k)
+    total = 0
+    for seg in (s for s in segments if s):
+        words = [src[k] for k in seg]
+        first = seg[0]
+        if len(seg) <= MAX_FALSE_START and src[max(0, first - len(seg)) : first] == words:
+            total += len(seg)
+            continue
+        nxt = _next_kept(scan, seg[-1])
+        if (
+            len(seg) > MAX_FALSE_START
+            or any(w in JOINERS for w in words)
+            or nxt is None
+            or src[nxt] != words[0]
+            or len({scan.sentence[k] for k in seg}) != 1
+            or scan.sentence[nxt] != scan.sentence[seg[-1]]
+        ):
+            return None
+        total += len(seg)
+    return total
 
 
 def words_preserved(edited: str, source: str) -> bool:
-    src, ed = _tokens(source), _tokens(edited)
-    if not src:
-        return not ed
-    mask = _filler_mask(src)
-    substantive = [i for i, f in enumerate(mask) if not f]
+    scan = _scan(source)
+    ed = _tokens(edited)
+    substantive = sum(1 for f in scan.filler if not f)
     if not substantive:
         return not ed
     if not ed:
         return False
-    matcher = difflib.SequenceMatcher(None, src, ed, autojunk=False)
-    kept = 0
-    explained = 0
+    removed = 0
+    matcher = difflib.SequenceMatcher(None, scan.tokens, ed, autojunk=False)
     for tag, i1, i2, _, _ in matcher.get_opcodes():
         if tag in ("insert", "replace"):
             return False
         if tag == "delete":
-            ok, dropped = _deletion_ok(src, mask, i1, i2)
-            if not ok:
+            dropped = _deletion(scan, i1, i2)
+            if dropped is None:
                 return False
-            explained += dropped
-        elif tag == "equal":
-            kept += sum(1 for i in range(i1, i2) if not mask[i])
-    return kept >= COVERAGE_FLOOR * (len(substantive) - explained)
+            removed += dropped
+    return removed <= max(MIN_FALSE_START_CAP, FALSE_START_SHARE * substantive)
 
 
 def clean_words(source: str) -> str:
@@ -133,6 +189,12 @@ async def edit_words(ollama: Ollama, model: str, source_text: str) -> str:
     return clean_words(source_text)
 
 
+def _content_tokens(text: str) -> set[str]:
+    return {
+        t for t in _tokens(text) if len(t) >= 4 or any(c.isdigit() for c in t)
+    }
+
+
 def _sentence_spans(body: str) -> list[tuple[int, int]]:
     ends = [m.end() for m in _SENTENCE_END.finditer(body)]
     last = len(body.rstrip())
@@ -153,10 +215,10 @@ def _place_markers(body: str, claims: list[str]) -> str:
     end_of_body = len(body.rstrip())
     inserts: dict[int, str] = {}
     for n, claim in enumerate(claims, start=1):
-        want = set(_tokens(claim))
+        want = _content_tokens(claim)
         best_end, best_score = end_of_body, 0
         for start, end in spans:
-            score = len(want & set(_tokens(body[start:end])))
+            score = len(want & _content_tokens(body[start:end]))
             if score > best_score:
                 best_end, best_score = end, score
         inserts[best_end] = inserts.get(best_end, "") + f"[^{n}]"
@@ -180,6 +242,7 @@ def render(
 ) -> str:
     n = len(body_by_telling)
     title = _flat(story.title)
+    narrator_name = _flat(narrator_name)
     details = [_flat(d) for d in details]
     body = ""
     if body_by_telling:
@@ -190,8 +253,8 @@ def render(
         parts.append("### Told again\n\n" + "\n".join(f"- {d}" for d in details))
     for d, name_a, name_b in disagreements:
         parts.append(
-            f"> **Two versions.** {name_a} remembers {d.field} as {d.version_a}. "
-            f"{name_b} remembers it as {d.version_b}. Both kept."
+            f"> **Two versions.** {_flat(name_a)} remembers {_flat(d.field)} as {_flat(d.version_a)}. "
+            f"{_flat(name_b)} remembers it as {_flat(d.version_b)}. Both kept."
         )
     defs: list[str] = []
     for i, (_, draft, source, url) in enumerate(footnotes, start=1):
