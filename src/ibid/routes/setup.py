@@ -13,6 +13,7 @@ from ibid import db, dbwriter
 from ibid.dbwriter import Write
 from ibid.gateway import GatewayError
 from ibid.routes import NO_STORE, authorized, ctx_of, error, json_object, unauthorized
+from ibid.routes.hooks import webhook_secret
 from ibid.voice import agentcfg, calls
 
 log = logging.getLogger(__name__)
@@ -98,6 +99,16 @@ async def setup_agent(request: Request) -> Response:
         log.warning("agent setup failed at %s: %s", exc.provider, exc.status)
         return error(502, f"{exc.provider} refused the request (HTTP {exc.status})")
     return JSONResponse({"agent_id": agent_id, "phone_number_id": number}, headers=NO_STORE)
+
+
+@router.get("/api/setup/el-init-secret")
+async def el_init_secret(request: Request) -> Response:
+    """The Authorization header value to give ElevenLabs for the init webhook: a subkey of the init secret,
+    so the init secret (which also derives the call-token key) never leaves the Sprite."""
+    ctx = ctx_of(request)
+    if not authorized(request, ctx.secrets.admin):
+        return unauthorized()
+    return JSONResponse({"authorization": f"Bearer {webhook_secret(ctx.secrets.init)}"}, headers=NO_STORE)
 
 
 @router.post("/api/setup/waker")

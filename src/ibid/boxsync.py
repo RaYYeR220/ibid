@@ -1,9 +1,9 @@
 """Read back what the family changed in their Box folder, act on it, and never overwrite their edits.
 
-Phone numbers in family.md start unverified (and a changed number starts over): Ibid routes inbound calls by
-a number only after the narrator confirmed their name on a call Ibid placed to it (see pipeline.ingest). A
-number another family already holds is refused, and so is a number whose answerer said they were someone
-else, until the family gives a different one.
+Phone numbers in family.md start unverified (and a changed or re-entered number starts over): Ibid routes
+inbound calls by a number only after the narrator confirmed their name on a call Ibid placed to it (see
+pipeline.ingest). A number another family already holds is refused. When a call reached a wrong number,
+Ibid drops it and says so in the sync report; the family may re-enter it if they are sure.
 """
 
 import hashlib
@@ -31,7 +31,11 @@ from ibid.providers.box import BoxConflict, BoxItem
 log = logging.getLogger(__name__)
 
 CLAIMED_ELSEWHERE = "number already belongs to another family"
-DENIED_NUMBER = "the person who answered this number said they were not {name}; please give a different number"
+DENIED_NUMBER = (
+    "Ibid called {name}'s number{when} and the person who answered said this is a wrong number, so Ibid "
+    "stopped calling it. Please check {name}'s number in family.md; if you're sure it is right, re-enter it "
+    "(edit {name}'s line) and Ibid will try it again."
+)
 NARRATOR_FIELDS = ("relation", "phone_e164", "tz", "call_day", "call_hour")
 _CHAPTER_PATH = re.compile(rf"^{re.escape(chapter_md.CHAPTERS_FOLDER)}/(\d+)-")
 _RENDER_TRAILER = re.compile(r"<!--\s*ibid:story=(\d+)\s+sha=([0-9a-f]{64})\s*-->\s*$")
@@ -196,19 +200,8 @@ def _family_rows(conn: sqlite3.Connection, family: Family) -> list[sqlite3.Row]:
     return [r for r in rows if str(r["relation"] or "").casefold() not in familyfile.RESERVED_RELATIONS]
 
 
-def _denied_phone(conn: sqlite3.Connection, narrator_id: int) -> str | None:
-    raw = db.kv_get(conn, denied_key(narrator_id))
-    try:
-        note = json.loads(raw) if raw else None
-    except ValueError:
-        return None
-    if not isinstance(note, dict):
-        return None
-    return phone_key(note.get("phone")) or None
-
-
 def denied_notes(conn: sqlite3.Connection, family: Family) -> list[str]:
-    """One line per narrator whose number reached someone else, until the family gives a new number."""
+    """One line per narrator whose number turned out to be a wrong number, until the family enters one again."""
     out: list[str] = []
     for r in conn.execute("SELECT id, name FROM narrators WHERE family_id=? ORDER BY id", (family.id,)).fetchall():
         raw = db.kv_get(conn, denied_key(int(r["id"])))
@@ -219,12 +212,7 @@ def denied_notes(conn: sqlite3.Connection, family: Family) -> list[str]:
         except ValueError:
             note = {}
         day = str(note.get("at") or "")[:10] if isinstance(note, dict) else ""
-        name = flat(str(r["name"]))
-        when = f" on {day}" if day else ""
-        out.append(
-            f"Ibid called {name}'s number{when} and the person who answered said they were not {name}, "
-            f"so Ibid stopped calling that number. Please check {name}'s number in family.md."
-        )
+        out.append(DENIED_NUMBER.format(name=flat(str(r["name"])), when=f" on {day}" if day else ""))
     return out
 
 
@@ -240,10 +228,9 @@ def _upsert_narrators(
 ) -> tuple[int, list[str]]:
     """Insert or update by name (case-insensitive); only fields the line gives are written, none removed.
 
-    A number another family already holds is refused, and so is a narrator's number whose answerer said
-    they were someone else. A line whose number belongs to a narrator of this family whose name is no
-    longer in the file renames that narrator. A new number starts unverified. Returns (rows changed,
-    refused lines).
+    A number another family already holds is refused. A line whose number belongs to a narrator of this
+    family whose name is no longer in the file renames that narrator. A new or re-entered number starts
+    unverified and clears a wrong-number note. Returns (rows changed, refused lines).
     """
     changed = 0
     refused: list[str] = []
@@ -274,9 +261,6 @@ def _upsert_narrators(
                 (family.id, line.name, *given.values()),
             )
             changed += 1
-            continue
-        if phone and _denied_phone(conn, int(row["id"])) == phone:
-            refused.append(f"{line.line} ({DENIED_NUMBER.format(name=flat(line.name))})")
             continue
         diff: dict[str, object] = {k: v for k, v in given.items() if row[k] != v}
         if phone and phone_key(row["phone_e164"]) != phone:

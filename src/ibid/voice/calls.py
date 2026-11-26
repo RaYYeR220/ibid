@@ -4,6 +4,12 @@ in, and browser sessions for the public demo.
 Identity always rides on a token Ibid signs (dynamic variable ibid_call). A narrator token goes out only on
 a call Ibid places to that narrator, or to an inbound caller whose number a narrator confirmed on such a
 call; everyone else gets a guest token, which reaches only the public demo family.
+
+Honest limits:
+- The init webhook is necessarily a narrator-token oracle for verified numbers: whoever calls Ibid's number
+  from a verified number (caller ID can be spoofed) is greeted as that narrator and gets their live context.
+- Verification confirms the name, not the family: a person who says "yes, this is Walt" proves they answer
+  to that name at that number, not that they are the Walt the family meant.
 """
 
 import json
@@ -15,10 +21,11 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
 
-from ibid import calltoken, db, familyfile, schedule
+from ibid import calltoken, db, familyfile, jobs, schedule
 from ibid.context import Ctx
+from ibid.gateway import GatewayError
 from ibid.pipeline.rows import household_id, load_family, load_narrator, match_phone
-from ibid.providers.elevenlabs import Conversation
+from ibid.providers.elevenlabs import Conversation, ElevenLabsCallFailed
 from ibid.voice import agentcfg
 from ibid.voice.agentcfg import Opening
 
@@ -27,7 +34,8 @@ log = logging.getLogger(__name__)
 AGENT_KEY = "elevenlabs.agent_id"
 PHONE_NUMBER_KEY = "elevenlabs.phone_number_id"
 LLM_SECRET_KEY = "elevenlabs.llm_secret_id"
-CALL_TOKEN_TTL_S = 6 * 3600
+UNCERTAIN_PREFIX = "outbound.uncertain:"
+CALL_TOKEN_TTL_S = 2 * 3600
 MAX_LATE_S = 2 * 3600
 GUEST_NAME = "there"
 INIT_TYPE = "conversation_initiation_client_data"
@@ -43,16 +51,22 @@ def _now(ctx: Ctx) -> int:
     return int(ctx.clock().timestamp())
 
 
+def uncertain_key(narrator_id: int) -> str:
+    """kv note: an outbound call may or may not have rung (the request failed after it was sent)."""
+    return f"{UNCERTAIN_PREFIX}{narrator_id}"
+
+
 def variables(token: str, kind: Opening, name: str, family: str, last_topic: str = "") -> dict[str, str]:
     """The dynamic variables for one call; every call sends all of them (ElevenLabs requires each one the
-    agent defines). Only ibid_call identifies anyone, and only because Ibid signed it."""
+    agent defines). Only ibid_call identifies anyone, and only because Ibid signed it. An identity call
+    (verify) carries the narrator's and family's names only, never a story title."""
     named = kind in ("narrator", "verify")
     return {
         "ibid_call": token,
         "narrator_name": familyfile.flat(name) if named else GUEST_NAME,
         "family_name": "" if kind == "guest" else familyfile.flat(family),
         "verify_name": "1" if kind == "verify" else "0",
-        "last_topic": "" if kind == "guest" else familyfile.flat(last_topic)[:TITLE_CHARS],
+        "last_topic": "" if kind in ("guest", "verify") else familyfile.flat(last_topic)[:TITLE_CHARS],
         "opening": agentcfg.opening(kind, name, family),
     }
 
@@ -63,6 +77,7 @@ def guest_variables(ctx: Ctx) -> dict[str, str]:
 
 
 def narrator_token(ctx: Ctx, narrator_id: int) -> str:
+    """Short-lived: calls start at once, and ingest checks expiry against the call's start."""
     return calltoken.issue(calltoken.derive_key(ctx.secrets.init), narrator_id, _now(ctx), CALL_TOKEN_TTL_S)
 
 
@@ -79,12 +94,29 @@ def last_topic(conn: sqlite3.Connection, narrator_id: int) -> str:
 # outbound
 
 
+def _mark(conn: sqlite3.Connection, narrator_id: int, record: dict[str, Any]) -> None:
+    db.kv_set(conn, schedule.placed_key(narrator_id), json.dumps(record))
+
+
+def _definitely_refused(exc: Exception) -> bool:
+    """ElevenLabs or the gateway answered that the call was not placed (nothing rang)."""
+    if isinstance(exc, ElevenLabsCallFailed):
+        return True
+    return isinstance(exc, GatewayError) and 400 <= exc.status < 500
+
+
 async def place_outbound(ctx: Ctx, narrator_id: int, due_unix: int | None = None) -> str | None:
     """Phone a narrator for their weekly call; returns the conversation id, or None when the call is no
-    longer due (too late, no number, already called this week).
+    longer due (too late, no number, already called this week), was placed without an id, or may have rung.
 
     A number nobody has confirmed yet gets the identity opening ("Hi, is this Walt?") and verify_name=1;
-    ingest then asks Jev whether the person who answered confirmed it."""
+    ingest then asks Jev whether the person who answered confirmed it.
+
+    Never rings twice: kv outbound.placed:<id> is written as "dialing" before the request, so a retry or a
+    worker that died mid-request finds the narrator recently called. Only a definite refusal (a 4xx, or
+    ElevenLabs saying it did not place the call) removes the marker and fails the job for a retry. A
+    timeout, 5xx or transport error after sending leaves the marker, records outbound.uncertain:<id> and
+    ends the job: a missed week is better than a second ring."""
     conn = ctx.conn
     now = ctx.clock()
     if due_unix is not None and now.timestamp() - due_unix > MAX_LATE_S:
@@ -109,9 +141,19 @@ async def place_outbound(ctx: Ctx, narrator_id: int, due_unix: int | None = None
     sent = variables(
         narrator_token(ctx, narrator.id), kind, narrator.name, family.name, last_topic(conn, narrator.id)
     )
-    conv_id = await ctx.elevenlabs.outbound_call(agent_id, number_id, narrator.phone_e164, sent)
-    placed = {"at": schedule.as_utc(now).isoformat(), "conv_id": conv_id}
-    db.kv_set(conn, schedule.placed_key(narrator.id), json.dumps(placed))
+    at = schedule.as_utc(now).isoformat()
+    _mark(conn, narrator.id, {"state": "dialing", "at": at})
+    try:
+        conv_id = await ctx.elevenlabs.outbound_call(agent_id, number_id, narrator.phone_e164, sent)
+    except Exception as exc:
+        if _definitely_refused(exc):
+            db.kv_delete(conn, schedule.placed_key(narrator.id))
+            raise
+        log.warning("outbound call to narrator %s may have rung, not retrying: %s", narrator.id, exc)
+        _mark(conn, narrator.id, {"state": "uncertain", "at": at})
+        db.kv_set(conn, uncertain_key(narrator.id), json.dumps({"at": at, "error": jobs.describe(exc)}))
+        return None
+    _mark(conn, narrator.id, {"state": "placed", "at": at, "conv_id": conv_id})
     log.info("outbound call placed to narrator %s (%s)", narrator.id, conv_id)
     return conv_id
 
@@ -180,8 +222,8 @@ def init_response(ctx: Ctx, req: InitRequest) -> dict[str, Any]:
     → a guest token. Ingest then files the call by its own rules, parking unconfirmed numbers."""
     try:
         found = _caller_variables(ctx, req)
-    except sqlite3.OperationalError as exc:
-        log.warning("init webhook could not read the database, answering as a guest: %s", exc)
+    except Exception:
+        log.exception("init webhook could not identify the caller, answering as a guest")
         found = None
     return init_data(found if found is not None else guest_variables(ctx))
 
@@ -201,40 +243,64 @@ async def browser_session(ctx: Ctx, agent_id: str) -> dict[str, Any]:
 
 
 class SessionLimiter:
-    """In-memory limit on browser sessions: per_ip per window_s for each client address, daily in total."""
+    """In-memory limits on browser sessions. Per client address, counted when the request passes the check:
+    per_ip per window_s and per_ip_daily per day. In total: daily sessions that actually opened (spend()
+    after success), so failures upstream do not use up the day."""
+
+    MAX_TRACKED = 10_000
 
     def __init__(
         self,
         per_ip: int = 10,
         window_s: float = 60.0,
+        per_ip_daily: int = 20,
         daily: int = 200,
         clock: Callable[[], float] = time.monotonic,
     ) -> None:
         self.per_ip = per_ip
         self.window_s = window_s
+        self.per_ip_daily = per_ip_daily
         self.daily = daily
         self.clock = clock
-        self._recent: dict[str, deque[float]] = {}
-        self._day: deque[float] = deque()
+        self._minute: dict[str, deque[float]] = {}
+        self._ip_day: dict[str, deque[float]] = {}
+        self._spent: deque[float] = deque()
+
+    @staticmethod
+    def _expire(seen: deque[float], before: float) -> None:
+        while seen and seen[0] <= before:
+            seen.popleft()
+
+    def _sweep(self, table: dict[str, deque[float]], before: float) -> None:
+        for addr in list(table):
+            self._expire(table[addr], before)
+            if not table[addr]:
+                del table[addr]
 
     def allow(self, ip: str) -> bool:
+        """The cheap check, before any work: False when the day's sessions are spent or this address is
+        over its limits; otherwise the request counts against the address."""
         now = self.clock()
-        while self._day and self._day[0] <= now - DAY_S:
-            self._day.popleft()
-        if len(self._day) >= self.daily:
+        self._expire(self._spent, now - DAY_S)
+        if len(self._spent) >= self.daily:
             return False
-        for addr in list(self._recent):
-            seen = self._recent[addr]
-            while seen and seen[0] <= now - self.window_s:
-                seen.popleft()
-            if not seen:
-                del self._recent[addr]
-        seen = self._recent.setdefault(ip, deque())
-        if len(seen) >= self.per_ip:
+        self._sweep(self._minute, now - self.window_s)
+        if len(self._ip_day) >= self.MAX_TRACKED:
+            self._sweep(self._ip_day, now - DAY_S)
+        if ip not in self._ip_day and len(self._ip_day) >= self.MAX_TRACKED:
             return False
-        seen.append(now)
-        self._day.append(now)
+        minute = self._minute.setdefault(ip, deque())
+        day = self._ip_day.setdefault(ip, deque())
+        self._expire(day, now - DAY_S)
+        if len(minute) >= self.per_ip or len(day) >= self.per_ip_daily:
+            return False
+        minute.append(now)
+        day.append(now)
         return True
+
+    def spend(self) -> None:
+        """A session opened: it counts against the day's total."""
+        self._spent.append(self.clock())
 
 
 # transcripts for web pages

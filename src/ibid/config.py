@@ -27,7 +27,8 @@ class Thresholds(BaseModel):
     retell_candidate_min_score: float = 0.35
     retell_candidate_stories: int = 5
     identity_confirm: float = 0.85
-    identity_deny: float = 0.20
+    identity_wrong_number: float = 0.85
+    identity_deny_max_confirm: float = 0.50
 
 
 def _default_data_dir() -> Path:
@@ -46,6 +47,7 @@ class Settings(BaseSettings):
     connection_ids: dict[str, str] = {}
     voice_id: str = ""
     fly_org: str = ""
+    trust_proxy_ip: bool = False
 
 
 @lru_cache

@@ -2,12 +2,18 @@
 
 Who was on the call comes from a token Ibid signed, else from caller ID, else the caller is a guest of the
 public demo family. Caller ID only counts for numbers a narrator confirmed: a number in family.md starts
-unverified, and becomes verified only when Ibid placed a call to it for that narrator and Jev judges, from
-the first turns, that the person who answered confirmed being that narrator (p >= identity_confirm). A clear
-denial (p < identity_deny) clears the number, parks the call and keeps nothing of it, and leaves a note for
-the family. In between, the number stays unverified and the call is ingested normally: Ibid itself dialled
-that number for that narrator at the family's request, so what was said belongs to that family's archive.
-An inbound call from an unverified number is parked, never filed in the public guestbook.
+unverified, and becomes verified only when Ibid placed a call to it for that narrator and Jev, reading the
+whole call, judges that the person who answered confirmed being that narrator (confirm_identity p >=
+identity_confirm). The number is dropped only on a clear wrong number: someone said the narrator cannot be
+reached there (wrong_number p >= identity_wrong_number) and nobody confirmed being them (confirm_identity p <
+identity_deny_max_confirm). Then the number is cleared, the call is parked (its files kept for the operator,
+never ingested) and the family gets a note. A spouse or carer answering, voicemail, or a puzzled "who?" is
+not a wrong number. Everything else leaves the number unverified and the call is ingested normally: Ibid
+itself dialled that number for that narrator at the family's request, so what was said belongs to that
+family's archive. An inbound call from an unverified number is parked, never filed in the public guestbook.
+
+Honest limit: verification confirms the name, not the family. Someone who answers "yes, this is Walt" at
+the number the family gave proves they answer to that name there, not that they are the family's Walt.
 """
 
 import json
@@ -16,7 +22,6 @@ import re
 import sqlite3
 from dataclasses import asdict
 from datetime import UTC, datetime
-from pathlib import Path
 from typing import Any
 
 from ibid import calltoken, db, familyfile, jobs
@@ -40,6 +45,7 @@ from ibid.pipeline.rows import (
 )
 from ibid.pipeline.segment import StoryUnit
 from ibid.providers.elevenlabs import Conversation
+from ibid.providers.jev import JevFormatError, NoulResult
 from ibid.voice import context as voice_context
 
 log = logging.getLogger(__name__)
@@ -60,11 +66,15 @@ POLL_MARK_KEY = "poll.since_unix"
 VERIFY_VAR = "verify_name"
 IDENTITY_QUESTION = "confirm_identity"
 IDENTITY_INSTRUCTIONS = "Did the person who answered confirm that they are the person named in state.expected_name?"
-IDENTITY_TURNS = 6
+WRONG_NUMBER_QUESTION = "wrong_number"
+WRONG_NUMBER_INSTRUCTIONS = (
+    "Did someone on the call say that the person named in state.expected_name does not live at or cannot be "
+    "reached at this number (a wrong number)?"
+)
+IDENTITY_TURNS = 40
 IDENTITY_TURN_CHARS = 500
-DENIED_NOTE = "the person who answered said they were not the narrator Ibid called"
+DENIED_NOTE = "a wrong number: the person who answered said the narrator cannot be reached at this number"
 UNVERIFIED_NOTE = "the caller's number is not verified: no narrator has confirmed it on a call Ibid placed"
-REDACTED = "removed: the person who answered was not the narrator Ibid called"
 _SAFE_ID = re.compile(r"^[A-Za-z0-9_-]{1,128}$")
 
 
@@ -300,83 +310,81 @@ def _identity_state(narrator: Narrator, conv: Conversation) -> dict[str, Any]:
     return {"expected_name": narrator.name, "turns": turns}
 
 
-async def _identity_p(ctx: Ctx, call_id: int, narrator: Narrator, conv: Conversation) -> tuple[float, int] | None:
-    """Jev's p that the person who answered confirmed being the narrator (asked once per call); None when
-    nobody said anything to judge."""
-    row = ctx.conn.execute(
-        "SELECT id, p FROM decisions WHERE kind=? AND subject_type='call' AND subject_id=? AND p IS NOT NULL "
-        "ORDER BY id DESC LIMIT 1",
-        (IDENTITY_QUESTION, call_id),
-    ).fetchone()
-    if row is not None:
-        return float(row["p"]), int(row["id"])
+async def _identity_ps(
+    ctx: Ctx, call_id: int, narrator: Narrator, conv: Conversation
+) -> dict[str, tuple[float, int]] | None:
+    """Jev's p and decision id for confirm_identity and wrong_number (asked once per call, over the whole
+    call); None when nobody said anything to judge."""
+    names = (IDENTITY_QUESTION, WRONG_NUMBER_QUESTION)
+    found: dict[str, tuple[float, int]] = {}
+    for name in names:
+        row = ctx.conn.execute(
+            "SELECT id, p FROM decisions WHERE kind=? AND subject_type='call' AND subject_id=? AND p IS NOT NULL "
+            "ORDER BY id DESC LIMIT 1",
+            (name, call_id),
+        ).fetchone()
+        if row is not None:
+            found[name] = (float(row["p"]), int(row["id"]))
+    if len(found) == len(names):
+        return found
     state = _identity_state(narrator, conv)
     if not any(t["role"] == "user" and t["text"] for t in state["turns"]):
         return None
-    result = await ctx.jev.noul(IDENTITY_QUESTION, IDENTITY_INSTRUCTIONS, state, ("call", call_id))
-    return result.p, result.decision_id
+    questions = {
+        IDENTITY_QUESTION: {"type": "noul", "instructions": IDENTITY_INSTRUCTIONS},
+        WRONG_NUMBER_QUESTION: {"type": "noul", "instructions": WRONG_NUMBER_INSTRUCTIONS},
+    }
+    answers = await ctx.jev.ask_many(questions, state, ("call", call_id))
+    out: dict[str, tuple[float, int]] = {}
+    for name in names:
+        answer = answers[name]
+        if not isinstance(answer, NoulResult):
+            raise JevFormatError(f"answer '{name}' is not a noul")
+        out[name] = (answer.p, answer.decision_id)
+    return out
 
 
-def _redacted(request_json: str | None) -> str:
-    try:
-        body = json.loads(request_json or "")
-        body["state"]["turns"] = REDACTED
-        return json.dumps(body)
-    except (ValueError, TypeError, KeyError):
-        return json.dumps({"state": REDACTED})
-
-
-def _deny(ctx: Ctx, conv_id: str, call_id: int, narrator: Narrator, caller: str, decision_id: int) -> None:
-    """The person who answered is not the narrator: keep nothing of the call, stop using the number, and
-    leave a note for the family (shown in the next Box sync report)."""
+def _deny(ctx: Ctx, conv_id: str, call_id: int, narrator: Narrator, caller: str, decisions: list[int]) -> None:
+    """A wrong number: stop using it, park the call (its transcript and audio stay on disk for the operator
+    and are never ingested), un-mark questions the brain thought it asked, and leave the family a note
+    (shown in the next Box sync report)."""
     conn = ctx.conn
-    row = conn.execute("SELECT transcript_path, audio_path FROM calls WHERE id=?", (call_id,)).fetchone()
     with transaction(conn):
         if phone_key(narrator.phone_e164) == phone_key(caller):
             conn.execute("UPDATE narrators SET phone_e164=NULL, phone_verified_at=NULL WHERE id=?", (narrator.id,))
             db.kv_set(conn, denied_key(narrator.id), json.dumps({"phone": phone_key(caller), "at": _stamp(ctx)}))
         conn.execute("UPDATE questions SET asked_call_id=NULL WHERE asked_call_id=?", (call_id,))
-        conn.execute(
-            "UPDATE calls SET narrator_id=NULL, status=?, transcript_path=NULL, audio_path=NULL WHERE id=?",
-            (PARKED, call_id),
-        )
-        stored = conn.execute("SELECT request_json FROM decisions WHERE id=?", (decision_id,)).fetchone()
-        conn.execute(
-            "UPDATE decisions SET request_json=?, action='hold' WHERE id=?",
-            (_redacted(None if stored is None else stored[0]), decision_id),
-        )
+        conn.execute("UPDATE calls SET narrator_id=NULL, status=? WHERE id=?", (PARKED, call_id))
+        conn.executemany("UPDATE decisions SET action='hold' WHERE id=?", [(d,) for d in decisions])
         db.kv_set(conn, parked_key(conv_id), DENIED_NOTE)
-    paths = [] if row is None else [row["transcript_path"], row["audio_path"]]
-    for path in paths:
-        if path:
-            Path(path).unlink(missing_ok=True)
 
 
 async def _confirm_identity(ctx: Ctx, conv_id: str, conv: Conversation, call_id: int) -> bool:
-    """On a call Ibid placed to an unverified number: verify it, or park the call when the person who
-    answered was someone else. True when the call was parked."""
+    """On a call Ibid placed to an unverified number: verify it, or park the call on a clear wrong number.
+    True when the call was parked."""
     narrator = _call_narrator(ctx.conn, call_id)
     if not _identity_pending(conv, narrator):
         return False
-    judged = await _identity_p(ctx, call_id, narrator, conv)
+    judged = await _identity_ps(ctx, call_id, narrator, conv)
     if judged is None:
         log.info("call %s: nobody answered the identity question; the number stays unverified", conv_id)
         return False
-    p, decision_id = judged
+    (confirm, confirm_id), (wrong, wrong_id) = judged[IDENTITY_QUESTION], judged[WRONG_NUMBER_QUESTION]
     t = ctx.thresholds
-    if p >= t.identity_confirm:
-        ctx.jev.record_action(decision_id, "auto")
+    if wrong >= t.identity_wrong_number and confirm < t.identity_deny_max_confirm:
+        _deny(ctx, conv_id, call_id, narrator, conv.caller or "", [confirm_id, wrong_id])
+        return True
+    ctx.jev.record_action(wrong_id, "skip")
+    if confirm >= t.identity_confirm:
+        ctx.jev.record_action(confirm_id, "auto")
         if phone_key(narrator.phone_e164) == phone_key(conv.caller):
             ctx.conn.execute(
                 "UPDATE narrators SET phone_verified_at=? WHERE id=? AND phone_verified_at IS NULL",
                 (_stamp(ctx), narrator.id),
             )
         return False
-    if p >= t.identity_deny:
-        ctx.jev.record_action(decision_id, "skip")
-        return False
-    _deny(ctx, conv_id, call_id, narrator, conv.caller or "", decision_id)
-    return True
+    ctx.jev.record_action(confirm_id, "skip")
+    return False
 
 
 def _saved_units(conn: sqlite3.Connection, call_id: int) -> list[StoryUnit] | None:

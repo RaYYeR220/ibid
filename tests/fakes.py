@@ -359,8 +359,10 @@ class FakeElevenLabs:
         self.fetched: list[str] = []
         self.listed: list[tuple[str, int]] = []
         self.outbound: list[dict[str, Any]] = []
-        self.outbound_error: Exception | None = None
+        self.outbound_error: BaseException | None = None
+        self.outbound_ids: list[str | None] = []
         self.signed: list[str] = []
+        self.signed_error: Exception | None = None
         self.agents: dict[str, dict[str, Any]] = {}
         self.upserts: list[tuple[str | None, dict[str, Any]]] = []
         self.assigned: list[tuple[str, str]] = []
@@ -388,15 +390,20 @@ class FakeElevenLabs:
 
     async def outbound_call(
         self, agent_id: str, phone_number_id: str, to_e164: str, dynamic_vars: dict[str, Any]
-    ) -> str:
-        if self.outbound_error is not None:
-            raise self.outbound_error
+    ) -> str | None:
+        """Records every request sent; outbound_error is raised after sending, outbound_ids overrides the ids."""
         self.outbound.append(
             {"agent_id": agent_id, "phone_number_id": phone_number_id, "to": to_e164, "vars": dict(dynamic_vars)}
         )
+        if self.outbound_error is not None:
+            raise self.outbound_error
+        if self.outbound_ids:
+            return self.outbound_ids.pop(0)
         return f"conv_out_{len(self.outbound)}"
 
     async def signed_url(self, agent_id: str) -> str:
+        if self.signed_error is not None:
+            raise self.signed_error
         self.signed.append(agent_id)
         return f"wss://api.elevenlabs.io/v1/convai/conversation?agent_id={agent_id}&conversation_signature=s{len(self.signed)}"
 

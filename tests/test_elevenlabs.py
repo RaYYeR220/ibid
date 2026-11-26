@@ -51,17 +51,18 @@ async def test_outbound_call_body(el: ElevenLabs) -> None:
 
 
 @respx.mock
-@pytest.mark.parametrize(
-    "body",
-    [
-        {"success": False, "message": "busy", "conversation_id": None},
-        {"success": True, "message": "ok", "conversation_id": None},
-    ],
-)
-async def test_outbound_call_failure(el: ElevenLabs, body: dict) -> None:
+async def test_outbound_call_failure(el: ElevenLabs) -> None:
+    body = {"success": False, "message": "busy", "conversation_id": None}
     respx.post(f"{E}/v1/convai/twilio/outbound-call").respond(200, json=body)
     with pytest.raises(ElevenLabsCallFailed):
         await el.outbound_call("a1", "pn1", "+15550001", {})
+
+
+@respx.mock
+async def test_outbound_call_success_without_conversation_id(el: ElevenLabs) -> None:
+    body = {"success": True, "message": "ok", "conversation_id": None}
+    respx.post(f"{E}/v1/convai/twilio/outbound-call").respond(200, json=body)
+    assert await el.outbound_call("a1", "pn1", "+15550001", {}) is None
 
 
 @respx.mock

@@ -83,9 +83,12 @@ QUEUE_NOTE = (
 )
 STEER_NOTE = "When the narrator has finished their current thought, steer gently toward \"suggested_next_question\"."
 IDENTITY_NOTE = (
-    "Ibid has not yet confirmed that this phone number reaches the narrator named in the data. Until the "
-    "person on the line has said they are that narrator, do not mention any story, question or other family "
-    "member. If they say they are someone else, follow the identity rule in your instructions."
+    "This is Ibid's first call to this phone number, and Ibid has not yet confirmed that it reaches the "
+    "narrator named in the data. Keep the whole call a warm first conversation, even after the person says "
+    "who they are: introduce yourself, explain that the family asked Ibid to collect their stories, ask how "
+    "they are and whether a weekly call would suit them, and listen to whatever they choose to tell you. Do "
+    "not bring up any family story, question, detail or other family member on this call. If they say they "
+    "are someone else, follow the identity rule in your instructions."
 )
 WRAP_UP_NOTE = (
     "The narrator may be getting tired. Gently offer to stop for today. If they agree, thank them warmly "
@@ -308,7 +311,8 @@ def read_steer(
 
 
 def identity_pending(caller: Caller) -> bool:
-    """A narrator call to a number nobody has confirmed yet (Ibid's first call to it)."""
+    """A narrator call to a number nobody has confirmed yet (Ibid's first call to it). Such a call gets no
+    recall, no family questions and no steering: whoever answered may not be the narrator."""
     n = caller.narrator
     return caller.mode == "narrator" and n is not None and bool(n.phone_e164) and not n.phone_verified_at
 
@@ -358,6 +362,8 @@ def render(caller: Caller, found: list[Recalled], queued: list[Queued], steer: S
 async def build(ctx: Ctx, caller: Caller, messages: list[dict[str, Any]]) -> TurnContext:
     """Reads only: everything the turn needs from SQLite and Pinecone, rendered into Ibid's notes."""
     conn = ctx.conn
+    if identity_pending(caller):
+        return TurnContext(caller, [], [], None, render(caller, [], [], None))
     asked: set[int] = set()
     steer: SteerNote | None = None
     if caller.ref is not None:

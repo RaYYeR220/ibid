@@ -79,7 +79,9 @@ class ElevenLabs:
         phone_number_id: str,
         to_e164: str,
         dynamic_vars: dict[str, Any],
-    ) -> str:
+    ) -> str | None:
+        """The conversation id; None when ElevenLabs reports success without one (the call was placed).
+        ElevenLabsCallFailed when ElevenLabs says it did not place the call."""
         resp = await self.gw.request(
             PROVIDER,
             "POST",
@@ -92,10 +94,10 @@ class ElevenLabs:
             },
         )
         body = resp.json()
-        conv_id = body.get("conversation_id")
-        if body.get("success") is False or not conv_id:
+        if body.get("success") is False:
             raise ElevenLabsCallFailed(str(body.get("message") or "outbound call was not started"))
-        return str(conv_id)
+        conv_id = body.get("conversation_id")
+        return str(conv_id) if conv_id else None
 
     async def list_conversations(self, agent_id: str, since_unix: int) -> list[ConvSummary]:
         out: list[ConvSummary] = []

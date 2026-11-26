@@ -98,7 +98,7 @@ def test_load_secrets_first_boot_race_reads_the_winner(tmp_path: Path, monkeypat
 
 def test_identity_thresholds_defaults() -> None:
     t = config.Thresholds()
-    assert (t.identity_confirm, t.identity_deny) == (0.85, 0.20)
+    assert (t.identity_confirm, t.identity_wrong_number, t.identity_deny_max_confirm) == (0.85, 0.85, 0.50)
 
 
 def test_narrator_phone_verified_column_on_old_db(tmp_path: Path) -> None:

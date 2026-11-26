@@ -1,3 +1,4 @@
+import asyncio
 import json
 import sqlite3
 from datetime import UTC, datetime, timedelta
@@ -7,9 +8,10 @@ import pytest
 
 from ibid import boxsync, calltoken, db, jobs, schedule, worker
 from ibid.context import Ctx
+from ibid.gateway import GatewayError, GatewayUpstreamError
 from ibid.pipeline import ingest
 from ibid.pipeline.rows import load_family, load_narrator
-from ibid.providers.elevenlabs import Conversation, Turn
+from ibid.providers.elevenlabs import Conversation, ElevenLabsCallFailed, Turn
 from ibid.voice import agentcfg, calls
 from ibid.voice import context as voice_context
 from tests.fakes import FakeClock, call_token
@@ -61,12 +63,18 @@ async def test_outbound_call_issues_token_and_vars(wired: Ctx, clock: FakeClock)
     now = int(clock.now.timestamp())
     assert calltoken.verify(key, sent["ibid_call"], now) == 1
     assert calltoken.verify(ctx.secrets.init, sent["ibid_call"], now) is None
-    assert calltoken.read(key, sent["ibid_call"]).expires <= now + calls.CALL_TOKEN_TTL_S
     assert (sent["narrator_name"], sent["family_name"], sent["verify_name"]) == ("Walt", "Halloran", "0")
     assert sent["opening"].startswith("Hi Walt, it's Ibid")
     assert ctx.secrets.init not in json.dumps(sent) and ctx.secrets.llm not in json.dumps(sent)
-    assert placed(ctx, 1) == {"at": SUNDAY_16Z.isoformat(), "conv_id": "conv_out_1"}
+    assert placed(ctx, 1) == {"state": "placed", "at": SUNDAY_16Z.isoformat(), "conv_id": "conv_out_1"}
     assert schedule.due(ctx.conn, SUNDAY_16Z) == []
+
+
+def test_narrator_token_ttl_2h(wired: Ctx, clock: FakeClock) -> None:
+    assert calls.CALL_TOKEN_TTL_S == 2 * 3600
+    token = calls.narrator_token(wired, 1)
+    signed = calltoken.read(calltoken.derive_key(wired.secrets.init), token)
+    assert signed is not None and signed.expires == int(clock.now.timestamp()) + 2 * 3600
 
 
 async def test_outbound_verify_name_flag_for_unverified_phone(wired: Ctx) -> None:
@@ -74,6 +82,22 @@ async def test_outbound_verify_name_flag_for_unverified_phone(wired: Ctx) -> Non
     sent = wired.elevenlabs.outbound[0]["vars"]
     assert (sent["narrator_name"], sent["verify_name"]) == ("Walt", "1")
     assert sent["opening"] == "Hi, is this Walt? This is Ibid, calling for the Halloran family."
+
+
+async def test_verify_call_vars_carry_no_topic(wired: Ctx) -> None:
+    ctx = wired
+    ctx.conn.execute("INSERT INTO stories(id, family_id, title, status) VALUES(20, 1, 'The barn dance', 'active')")
+    ctx.conn.execute("INSERT INTO tellings(id, story_id, narrator_id, text) VALUES(30, 20, 1, 'barn')")
+
+    await calls.place_outbound(ctx, 1, int(SUNDAY_16Z.timestamp()))
+    sent = ctx.elevenlabs.outbound[0]["vars"]
+    assert (sent["verify_name"], sent["last_topic"]) == ("1", "")
+    assert "barn" not in json.dumps(sent).lower()
+
+    db.kv_delete(ctx.conn, schedule.placed_key(1))
+    verify(ctx)
+    await calls.place_outbound(ctx, 1, int(SUNDAY_16Z.timestamp()))
+    assert ctx.elevenlabs.outbound[1]["vars"]["last_topic"] == "The barn dance"
 
 
 async def test_outbound_job_runs_in_worker_and_never_calls_twice(wired: Ctx) -> None:
@@ -103,7 +127,84 @@ async def test_outbound_skips_stale_or_unreachable_and_fails_without_agent(wired
     assert db.kv_get(ctx.conn, schedule.placed_key(1)) is None
 
 
-def outbound_conv(ctx: Ctx, conv_id: str, answer: str, verify_name: str = "1") -> Conversation:
+def queue_outbound(ctx: Ctx) -> None:
+    payload = {"narrator_id": 1, "due_unix": int(SUNDAY_16Z.timestamp())}
+    jobs.enqueue(ctx.conn, jobs.OUTBOUND, payload, dedupe_key="outbound:1:2026-11-29")
+
+
+def job_rows(ctx: Ctx) -> list[tuple[str, str | None]]:
+    return [(r[0], r[1]) for r in ctx.conn.execute("SELECT status, error FROM jobs ORDER BY id")]
+
+
+@pytest.mark.parametrize("error", ["timeout", "5xx"])
+async def test_timeout_after_send_does_not_redial(wired: Ctx, error: str) -> None:
+    ctx = wired
+    ctx.elevenlabs.outbound_error = {
+        "timeout": GatewayUpstreamError("elevenlabs", 0, "ReadTimeout: timed out"),
+        "5xx": GatewayUpstreamError("elevenlabs", 502, "bad gateway"),
+    }[error]
+    queue_outbound(ctx)
+    assert await worker.step(ctx)
+
+    assert job_rows(ctx) == [("done", None)]
+    uncertain = json.loads(db.kv_get(ctx.conn, calls.uncertain_key(1)) or "{}")
+    assert uncertain["at"] and "elevenlabs" in uncertain["error"]
+    assert placed(ctx, 1)["state"] == "uncertain"
+    assert schedule.recently_called(ctx.conn, 1, SUNDAY_16Z)
+
+    ctx.elevenlabs.outbound_error = None
+    queue_outbound(ctx)
+    assert await worker.step(ctx)
+    assert len(ctx.elevenlabs.outbound) == 1
+
+
+async def test_success_without_conversation_id_is_placed(wired: Ctx) -> None:
+    ctx = wired
+    ctx.elevenlabs.outbound_ids = [None]
+
+    assert await calls.place_outbound(ctx, 1, int(SUNDAY_16Z.timestamp())) is None
+
+    assert placed(ctx, 1) == {"state": "placed", "at": SUNDAY_16Z.isoformat(), "conv_id": None}
+    assert schedule.recently_called(ctx.conn, 1, SUNDAY_16Z)
+    assert db.kv_get(ctx.conn, calls.uncertain_key(1)) is None
+
+
+@pytest.mark.parametrize("error", ["422", "refused"])
+async def test_4xx_rejection_clears_dialing_marker(wired: Ctx, error: str) -> None:
+    ctx = wired
+    ctx.elevenlabs.outbound_error = {
+        "422": GatewayError("elevenlabs", 422, "invalid number"),
+        "refused": ElevenLabsCallFailed("number is busy"),
+    }[error]
+    queue_outbound(ctx)
+    assert await worker.step(ctx)
+
+    [(status, failure)] = job_rows(ctx)
+    assert status == "queued" and failure
+    assert db.kv_get(ctx.conn, schedule.placed_key(1)) is None
+    assert db.kv_get(ctx.conn, calls.uncertain_key(1)) is None
+    assert not schedule.recently_called(ctx.conn, 1, SUNDAY_16Z)
+
+
+async def test_worker_death_after_post_does_not_redial(wired: Ctx) -> None:
+    ctx = wired
+    ctx.elevenlabs.outbound_error = asyncio.CancelledError()
+    queue_outbound(ctx)
+    job = jobs.claim_next(ctx.conn, ctx.clock())
+    assert job is not None
+    with pytest.raises(asyncio.CancelledError):
+        await worker.execute(ctx, job)
+    assert placed(ctx, 1)["state"] == "dialing"
+
+    ctx.elevenlabs.outbound_error = None
+    jobs.requeue_running(ctx.conn)
+    assert await worker.step(ctx)
+
+    assert len(ctx.elevenlabs.outbound) == 1
+    assert job_rows(ctx) == [("done", None)]
+
+
+def outbound_conv(ctx: Ctx, conv_id: str, answer: str, verify_name: str = "1", chatter: int = 0) -> Conversation:
     token = call_token(ctx, 1)
     turns = [
         Turn("agent", "Hi, is this Walt? This is Ibid, calling for the Halloran family.", 0.0),
@@ -111,6 +212,7 @@ def outbound_conv(ctx: Ctx, conv_id: str, answer: str, verify_name: str = "1") -
         Turn("agent", "Lovely. What do you remember about the barn?", 6.0),
         Turn("user", BARN, 9.0),
     ]
+    turns += [Turn("agent" if i % 2 else "user", f"more talk {i}", 20.0 + i) for i in range(chatter)]
     variables = {"ibid_call": token, "narrator_name": "Walt", "family_name": "Halloran", "verify_name": verify_name}
     conv = Conversation(
         conv_id, turns, variables, WALT, "done", int(ctx.clock().timestamp()) - 600, direction="outbound"
@@ -127,10 +229,24 @@ def phone_row(ctx: Ctx, narrator_id: int = 1) -> sqlite3.Row:
     return ctx.conn.execute("SELECT phone_e164, phone_verified_at FROM narrators WHERE id=?", (narrator_id,)).fetchone()
 
 
+def judge(ctx: Ctx, confirm: float, wrong: float) -> None:
+    ctx.jev.answers.update(
+        {ingest.IDENTITY_QUESTION: confirm, ingest.WRONG_NUMBER_QUESTION: wrong, "privacy": 0.1}
+    )
+
+
+def decision_actions(ctx: Ctx) -> dict[str, str | None]:
+    rows = ctx.conn.execute(
+        "SELECT kind, action FROM decisions WHERE kind IN (?, ?)",
+        (ingest.IDENTITY_QUESTION, ingest.WRONG_NUMBER_QUESTION),
+    )
+    return {r[0]: r[1] for r in rows}
+
+
 async def test_confirm_identity_verifies_phone(wired: Ctx) -> None:
     ctx = wired
     outbound_conv(ctx, "conv_yes", "Yes, this is Walt speaking.")
-    ctx.jev.answers.update({ingest.IDENTITY_QUESTION: 0.95, "privacy": 0.1})
+    judge(ctx, 0.95, 0.02)
     ctx.ollama.queue(units(), [])
 
     call_id = await ingest.ingest_conversation(ctx, "conv_yes")
@@ -141,66 +257,100 @@ async def test_confirm_identity_verifies_phone(wired: Ctx) -> None:
     row = phone_row(ctx)
     assert row["phone_e164"] == WALT and row["phone_verified_at"] == "2026-11-29T16:00:00Z"
     asked = ctx.jev.calls[0]
-    question = asked["questions"][ingest.IDENTITY_QUESTION]
-    assert question == {"type": "noul", "instructions": ingest.IDENTITY_INSTRUCTIONS}
+    assert asked["questions"] == {
+        ingest.IDENTITY_QUESTION: {"type": "noul", "instructions": ingest.IDENTITY_INSTRUCTIONS},
+        ingest.WRONG_NUMBER_QUESTION: {"type": "noul", "instructions": ingest.WRONG_NUMBER_INSTRUCTIONS},
+    }
     assert ingest.IDENTITY_INSTRUCTIONS == (
         "Did the person who answered confirm that they are the person named in state.expected_name?"
+    )
+    assert ingest.WRONG_NUMBER_INSTRUCTIONS == (
+        "Did someone on the call say that the person named in state.expected_name does not live at or "
+        "cannot be reached at this number (a wrong number)?"
     )
     assert asked["state"]["expected_name"] == "Walt"
     assert [t["role"] for t in asked["state"]["turns"]] == ["agent", "user", "agent", "user"]
     assert asked["subject"] == ("call", call_id)
-    action = ctx.conn.execute("SELECT action FROM decisions WHERE kind=?", (ingest.IDENTITY_QUESTION,)).fetchone()
-    assert action[0] == "auto"
+    assert decision_actions(ctx)[ingest.IDENTITY_QUESTION] == "auto"
     assert ctx.conn.execute("SELECT COUNT(*) FROM stories WHERE created_call_id=?", (call_id,)).fetchone()[0] == 1
 
 
-async def test_confirm_identity_unsure_ingests_and_stays_unverified(wired: Ctx) -> None:
+async def test_identity_judged_on_whole_transcript_capped(wired: Ctx) -> None:
     ctx = wired
-    outbound_conv(ctx, "conv_mm", "Who's asking?")
-    ctx.jev.answers.update({ingest.IDENTITY_QUESTION: 0.5, "privacy": 0.1})
+    outbound_conv(ctx, "conv_long", "Speaking!", chatter=50)
+    judge(ctx, 0.95, 0.0)
     ctx.ollama.queue(units(), [])
 
-    call_id = await ingest.ingest_conversation(ctx, "conv_mm")
+    await ingest.ingest_conversation(ctx, "conv_long")
 
+    turns = ctx.jev.calls[0]["state"]["turns"]
+    assert len(turns) == ingest.IDENTITY_TURNS == 40
+    assert turns[1]["text"] == "Speaking!" and turns[-1]["text"] == "more talk 35"
+
+
+async def assert_ingested_unverified(ctx: Ctx, conv_id: str) -> None:
+    call_id = await ingest.ingest_conversation(ctx, conv_id)
     row = ctx.conn.execute("SELECT narrator_id, status FROM calls WHERE id=?", (call_id,)).fetchone()
     assert tuple(row) == (1, "ingested")
     assert tuple(phone_row(ctx)) == (WALT, None)
+    assert db.kv_get(ctx.conn, ingest.denied_key(1)) is None
+    assert set(decision_actions(ctx).values()) == {"skip"}
 
 
-async def test_confirm_identity_denial_clears_phone_and_parks(wired: Ctx) -> None:
+async def test_spouse_answering_does_not_deny(wired: Ctx) -> None:
+    outbound_conv(wired, "conv_june", "No, this is June, his wife. He's out in the garden, he'll be back soon.")
+    judge(wired, 0.1, 0.05)
+    wired.ollama.queue(units(), [])
+    await assert_ingested_unverified(wired, "conv_june")
+
+
+async def test_voicemail_does_not_deny(wired: Ctx) -> None:
+    outbound_conv(wired, "conv_vm", "Hi, you've reached Walt and June. Leave a message after the tone.")
+    judge(wired, 0.3, 0.1)
+    wired.ollama.queue(units(), [])
+    await assert_ingested_unverified(wired, "conv_vm")
+
+
+async def test_conflicting_identity_answers_do_not_deny(wired: Ctx) -> None:
+    outbound_conv(wired, "conv_mixed", "Walt? Wrong number. Oh wait, yes, it's me, sorry.")
+    judge(wired, 0.6, 0.95)
+    wired.ollama.queue(units(), [])
+    await assert_ingested_unverified(wired, "conv_mixed")
+
+
+async def test_wrong_number_denies_and_keeps_files(wired: Ctx) -> None:
     ctx = wired
-    conv = outbound_conv(ctx, "conv_no", "No, there's no Walt here. This is Bob.")
+    conv = outbound_conv(ctx, "conv_no", "No Walt here, you have the wrong number. This is Bob.")
     ref = calltoken.ref(conv.dynamic_vars["ibid_call"])
     added = ctx.conn.execute(
         "INSERT INTO questions(narrator_id, text, source) VALUES(1, 'Who built the barn?', 'family')"
     )
     question_id = int(added.lastrowid or 0)
     db.kv_set(ctx.conn, voice_context.asked_key(ref), json.dumps([question_id]))
-    ctx.jev.answers[ingest.IDENTITY_QUESTION] = 0.05
+    judge(ctx, 0.05, 0.95)
     stories_before = ctx.conn.execute("SELECT COUNT(*) FROM stories").fetchone()[0]
 
     call_id = await ingest.ingest_conversation(ctx, "conv_no")
 
     call = ctx.conn.execute("SELECT * FROM calls WHERE id=?", (call_id,)).fetchone()
     assert (call["narrator_id"], call["status"]) == (None, "parked")
-    assert call["transcript_path"] is None and call["audio_path"] is None
-    assert not (ctx.data_dir / "calls" / "conv_no.json").exists()
-    assert not (ctx.data_dir / "calls" / "conv_no.mp3").exists()
+    assert call["transcript_path"].endswith("conv_no.json") and call["audio_path"].endswith("conv_no.mp3")
+    assert (ctx.data_dir / "calls" / "conv_no.json").exists()
+    assert (ctx.data_dir / "calls" / "conv_no.mp3").exists()
     assert tuple(phone_row(ctx)) == (None, None)
     denied = json.loads(db.kv_get(ctx.conn, ingest.denied_key(1)) or "{}")
     assert denied["phone"] == WALT and denied["at"]
-    assert db.kv_get(ctx.conn, ingest.parked_key("conv_no"))
+    assert db.kv_get(ctx.conn, ingest.parked_key("conv_no")) == ingest.DENIED_NOTE
     assert ctx.conn.execute("SELECT asked_call_id FROM questions WHERE id=?", (question_id,)).fetchone()[0] is None
     assert ctx.conn.execute("SELECT COUNT(*) FROM stories").fetchone()[0] == stories_before
     assert ctx.ollama.calls == [] and ctx.pinecone.upserts == []
-    request = ctx.conn.execute("SELECT request_json, action FROM decisions WHERE kind=?", (ingest.IDENTITY_QUESTION,))
-    stored, action = request.fetchone()
-    assert "Bob" not in stored and BARN not in stored and action == "hold"
+    assert decision_actions(ctx) == {ingest.IDENTITY_QUESTION: "hold", ingest.WRONG_NUMBER_QUESTION: "hold"}
     assert schedule.due(ctx.conn, SUNDAY_16Z + timedelta(days=7)) == []
 
     assert await ingest.ingest_conversation(ctx, "conv_no") == call_id
+    assert len(ctx.jev.calls) == 1
     report = await boxsync.sync(ctx, load_family(ctx.conn, 1))
-    assert len(report.notes) == 1 and "Walt" in report.notes[0] and "family.md" in report.notes[0]
+    assert len(report.notes) == 1 and "Walt" in report.notes[0] and "wrong number" in report.notes[0]
     assert WALT not in report.notes[0]
 
 
@@ -257,13 +407,14 @@ def test_kv_prune_removes_old_brain_rows(ctx: Ctx, clock: FakeClock) -> None:
         "brain.asked:new": timedelta(hours=1),
         "outbound.placed:1": timedelta(days=31),
         "outbound.placed:2": timedelta(days=10),
+        "outbound.uncertain:1": timedelta(days=31),
         "call.parked:conv_x": timedelta(days=90),
         "phone.denied:1": timedelta(days=90),
     }
     for key, age in rows.items():
         conn.execute("INSERT INTO kv(key, value, updated_at) VALUES(?, '1', ?)", (key, stamp(age)))
 
-    assert worker.prune_kv(conn, now) == 3
+    assert worker.prune_kv(conn, now) == 4
 
     left = {r[0] for r in conn.execute("SELECT key FROM kv")}
     assert left == {

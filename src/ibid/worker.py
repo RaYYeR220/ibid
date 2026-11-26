@@ -35,6 +35,7 @@ PRUNE_AGES = {
     "brain.steer:": timedelta(days=2),
     "brain.asked:": timedelta(days=2),
     "outbound.placed:": timedelta(days=30),
+    "outbound.uncertain:": timedelta(days=30),
 }
 
 

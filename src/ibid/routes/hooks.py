@@ -3,11 +3,15 @@
 from fastapi import APIRouter, Request, Response
 from fastapi.responses import JSONResponse
 
-from ibid import dbwriter, schedule
+from ibid import calltoken, dbwriter, schedule
 from ibid.routes import NO_STORE, authorized, ctx_of, error, json_object, unauthorized
 from ibid.voice import calls
 
 router = APIRouter()
+
+
+def webhook_secret(init_secret: str) -> str:
+    return calltoken.derive_key(init_secret, calltoken.WEBHOOK_LABEL)
 
 
 @router.post("/hooks/wake")
@@ -25,10 +29,11 @@ async def wake(request: Request) -> Response:
 
 @router.post("/hooks/el-init")
 async def el_init(request: Request) -> Response:
-    """ElevenLabs asks who is calling before it connects an inbound phone call. Authenticated with the raw
-    init secret (sent by ElevenLabs as a workspace-secret header); answers from database reads only."""
+    """ElevenLabs asks who is calling before it connects an inbound phone call. Authenticated with the
+    webhook subkey of the init secret (GET /api/setup/el-init-secret), sent by ElevenLabs as a
+    workspace-secret header; the init secret itself never leaves the Sprite. Reads only, never a 500."""
     ctx = ctx_of(request)
-    if not authorized(request, ctx.secrets.init):
+    if not authorized(request, webhook_secret(ctx.secrets.init)):
         return unauthorized()
     body = await json_object(request)
     if body is None:

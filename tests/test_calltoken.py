@@ -34,6 +34,16 @@ def test_calltoken_rejects_tampered_and_expired() -> None:
         assert calltoken.verify(SECRET, bad, NOW) is None  # type: ignore[arg-type]
 
 
+def test_derive_key_labels_separate_keys() -> None:
+    init = "init-secret"
+    token_key = calltoken.derive_key(init)
+    assert token_key == calltoken.derive_key(init, calltoken.KEY_LABEL)
+    webhook = calltoken.derive_key(init, calltoken.WEBHOOK_LABEL)
+    assert calltoken.WEBHOOK_LABEL == b"el-init"
+    assert webhook == hmac.new(init.encode(), b"el-init", hashlib.sha256).hexdigest()
+    assert len({init, token_key, webhook}) == 3
+
+
 def test_derive_key_is_hmac_of_init_secret() -> None:
     want = hmac.new(b"init-secret", b"ibid_call", hashlib.sha256).hexdigest()
     assert calltoken.derive_key("init-secret") == want

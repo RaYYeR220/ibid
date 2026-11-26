@@ -753,25 +753,24 @@ async def test_family_md_phone_change_resets_verification(ctx: Ctx, halloran: di
     assert verified(ctx.conn)[-1] == ("Ruth", "+15705550123", None)
 
 
-async def test_family_md_refuses_denied_number_until_changed(ctx: Ctx, halloran: dict[str, int]) -> None:
+async def test_family_can_reenter_denied_number(ctx: Ctx, halloran: dict[str, int]) -> None:
     await boxsync.sync(ctx, family(ctx))
     ctx.conn.execute("UPDATE narrators SET phone_e164=NULL WHERE id=1")
     db.kv_set(ctx.conn, ingest.denied_key(1), json.dumps({"phone": "+15705550101", "at": "2026-11-29T16:10:00Z"}))
-    same = "- Walt (grandfather) +1 570 555 0101"
 
-    report = await edit_family_md(ctx, f"{same}\n")
+    waiting = await boxsync.sync(ctx, family(ctx))
 
-    assert verified(ctx.conn)[0] == ("Walt", None, None)
-    assert len(report.unparsed_lines) == 1 and report.unparsed_lines[0].startswith(f"family.md: {same} (")
-    assert len(report.notes) == 1 and "Walt" in report.notes[0] and "2026-11-29" in report.notes[0]
+    assert len(waiting.notes) == 1
+    note = waiting.notes[0]
+    assert "Walt" in note and "2026-11-29" in note and "wrong number" in note and "re-enter" in note
+    assert "+1" not in note and "0101" not in note
     stored = json.loads(db.kv_get(ctx.conn, "boxsync.report:1") or "{}")
-    assert stored["notes"] == report.notes
-    assert (await boxsync.sync(ctx, family(ctx))).notes == report.notes
+    assert stored["notes"] == waiting.notes
 
-    fixed = await edit_family_md(ctx, "- Walt (grandfather) +1 570 555 0177\n")
+    again = await edit_family_md(ctx, "- Walt (grandfather) +1 570 555 0101\n")
 
-    assert verified(ctx.conn)[0] == ("Walt", "+15705550177", None)
-    assert fixed.notes == [] and fixed.unparsed_lines == []
+    assert verified(ctx.conn)[0] == ("Walt", "+15705550101", None)
+    assert again.notes == [] and again.unparsed_lines == []
     assert db.kv_get(ctx.conn, ingest.denied_key(1)) is None
 
 

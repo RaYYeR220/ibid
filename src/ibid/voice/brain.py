@@ -232,9 +232,10 @@ def _spawn(work: Coroutine[Any, Any, Any]) -> asyncio.Task[Any] | None:
 
 
 async def _after_turn(ctx: Ctx, turn: TurnContext, messages: list[dict[str, Any]], reply_text: str) -> None:
-    """Asked-question marks and the next steer. A guest without a token keeps no state, so nothing runs."""
+    """Asked-question marks and the next steer. A guest without a token keeps no state, and an identity call
+    (first call to an unconfirmed number) is never steered, so nothing runs for either."""
     ref = turn.caller.ref
-    if ref is None:
+    if ref is None or context.identity_pending(turn.caller):
         return
     asked: set[int] = set()
     try:

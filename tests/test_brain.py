@@ -94,6 +94,13 @@ def add_question(conn: sqlite3.Connection, narrator_id: int, text: str, source: 
     return int(cur.lastrowid or 0)
 
 
+@pytest.fixture
+def halloran(halloran: dict[str, int], conn: sqlite3.Connection) -> dict[str, int]:
+    """The Halloran fixture with both narrators' numbers already confirmed on an earlier call."""
+    conn.execute("UPDATE narrators SET phone_verified_at='2026-11-01T16:00:00Z' WHERE phone_e164 IS NOT NULL")
+    return halloran
+
+
 class BrainClient(httpx.AsyncClient):
     ctx: Ctx
 
@@ -481,6 +488,42 @@ async def test_steer_scheduled_after_user_turn_and_failure_is_ignored(
     await post(client, request_body(token, "Hello.", "Yes."))
     note = json.loads(db.kv_get(ctx.conn, context.steer_key(ref)) or "{}")
     assert note["next_question"] == "What was your first car?"
+
+
+async def test_identity_call_context_has_no_recall_questions_or_steer(
+    ctx: Ctx, client: BrainClient, halloran: dict[str, int]
+) -> None:
+    ctx.conn.execute("UPDATE narrators SET phone_verified_at=NULL WHERE id=1")
+    ctx.conn.execute("INSERT INTO stories(id, family_id, title, status) VALUES(20, 1, 'The barn dance', 'active')")
+    ctx.conn.execute(
+        "INSERT INTO tellings(id, story_id, narrator_id, text) VALUES(30, 20, 1, 'The barn on Mill Road.')"
+    )
+    add_question(ctx.conn, 1, "What was your first car?")
+    token = call_token(ctx, 1)
+    ref = calltoken.ref(token)
+    steer_row = {"next_question": "What was your first car?", "question_ids": [], "wrap_up_p": 0.9, "user_turns": 1}
+    db.kv_set(ctx.conn, context.steer_key(ref), json.dumps(steer_row))
+    ctx.pinecone.by_ns = {"halloran": [Hit("telling-30", 0.9, {"story_id": 20})]}
+    ctx.jev.answers.update({"next_question": ("q1", 0.8), "wrap_up": 0.9})
+    ctx.ollama.queue("Lovely to meet you, Walt.", "How are you keeping?")
+
+    await post(client, request_body(token, "Yes, this is Walt."))
+    await post(client, request_body(token, "Yes, this is Walt.", "I'm fine, thanks."))
+
+    for call in (0, 1):
+        note = ibid_note(ctx, call)
+        assert context.IDENTITY_NOTE in note
+        assert context.STEER_NOTE not in note and context.WRAP_UP_NOTE not in note
+        data = note_data(note)
+        assert data["caller"]["name"] == "Walt"
+        assert not {"remembered_stories", "family_questions", "suggested_next_question"} & set(data)
+        assert "barn" not in note.lower() and "first car" not in note.lower()
+    assert ctx.pinecone.searches == []
+    assert ctx.jev.calls == []
+    assert json.loads(db.kv_get(ctx.conn, context.steer_key(ref)) or "{}") == steer_row
+    assert db.kv_get(ctx.conn, context.asked_key(ref)) is None
+    lowered = context.IDENTITY_NOTE.lower()
+    assert "whole call" in lowered and "even after" in lowered
 
 
 async def test_wrap_up_offer_in_next_context(ctx: Ctx, client: BrainClient, halloran: dict[str, int]) -> None:

@@ -9,6 +9,7 @@ import pytest
 
 from ibid import calltoken, db, jobs, server, worker
 from ibid.context import Ctx
+from ibid.gateway import GatewayUpstreamError
 from ibid.voice import agentcfg, calls
 from tests.fakes import TEST_SECRETS, FakeClock
 
@@ -23,7 +24,8 @@ def bearer(secret: str) -> dict[str, str]:
 
 WAKE = bearer(TEST_SECRETS.wake)
 ADMIN = bearer(TEST_SECRETS.admin)
-INIT = bearer(TEST_SECRETS.init)
+WEBHOOK_SECRET = calltoken.derive_key(TEST_SECRETS.init, calltoken.WEBHOOK_LABEL)
+INIT = bearer(WEBHOOK_SECRET)
 
 
 class RouteClient(httpx.AsyncClient):
@@ -146,6 +148,7 @@ async def test_init_known_verified_caller_returns_narrator_vars(client: RouteCli
     assert set(got) == set(agentcfg.PLACEHOLDERS)
     key = calltoken.derive_key(TEST_SECRETS.init)
     assert calltoken.verify(key, got["ibid_call"], int(SUNDAY_16Z.timestamp())) == 1
+    assert calltoken.read(key, got["ibid_call"]).expires == int(SUNDAY_16Z.timestamp()) + 2 * 3600
     assert (got["narrator_name"], got["family_name"], got["verify_name"]) == ("Walt", "Halloran", "0")
     assert got["last_topic"] == "The barn dance"
     assert got["opening"].startswith("Hi Walt")
@@ -208,15 +211,38 @@ async def test_init_for_another_agent_gets_guest_token(client: RouteClient, hall
     assert_guest(resp.json()["dynamic_variables"])
 
 
-async def test_init_requires_raw_init_secret(client: RouteClient, halloran: dict[str, int]) -> None:
-    derived = calltoken.derive_key(TEST_SECRETS.init)
-    for headers in ({}, bearer(derived), WAKE, ADMIN, bearer("x" + TEST_SECRETS.init)):
+async def test_el_init_rejects_raw_init_secret(client: RouteClient, halloran: dict[str, int]) -> None:
+    token_key = calltoken.derive_key(TEST_SECRETS.init)
+    for headers in ({}, bearer(TEST_SECRETS.init), bearer(token_key), WAKE, ADMIN, bearer("x" + WEBHOOK_SECRET)):
         assert (await init(client, WALT, headers)).status_code == 401
-    assert (await init(client, WALT)).status_code == 200
+
+
+async def test_el_init_accepts_derived_webhook_secret(client: RouteClient, halloran: dict[str, int]) -> None:
+    assert (await client.get("/api/setup/el-init-secret")).status_code == 401
+    assert (await client.get("/api/setup/el-init-secret", headers=WAKE)).status_code == 401
+    given = await client.get("/api/setup/el-init-secret", headers=ADMIN)
+    assert given.status_code == 200 and given.headers["cache-control"] == "no-store"
+    header = given.json()["authorization"]
+    assert header == f"Bearer {WEBHOOK_SECRET}"
+    assert TEST_SECRETS.init not in given.text
+
+    assert (await init(client, WALT, {"Authorization": header})).status_code == 200
     bad = await client.post("/hooks/el-init", content=b"not json", headers=INIT)
     assert bad.status_code == 400
     listed = await client.post("/hooks/el-init", json=["+15705550101"], headers=INIT)
     assert listed.status_code == 400
+
+
+async def test_el_init_unexpected_error_answers_guest(
+    client: RouteClient, halloran: dict[str, int], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def broken(conn: sqlite3.Connection, number: str | None) -> None:
+        raise RuntimeError("something unexpected")
+
+    monkeypatch.setattr(calls, "match_phone", broken)
+    resp = await init(client, WALT)
+    assert resp.status_code == 200
+    assert_guest(resp.json()["dynamic_variables"])
 
 
 # /api/call/session
@@ -244,6 +270,7 @@ async def test_session_rate_limited(client: RouteClient, halloran: dict[str, int
     ctx = client.ctx
     add_public_family(ctx.conn)
     db.kv_set(ctx.conn, calls.AGENT_KEY, "agent_1")
+    ctx.settings.trust_proxy_ip = True
     now = [1000.0]
     client.app.state.session_limiter = calls.SessionLimiter(per_ip=10, window_s=60, daily=12, clock=lambda: now[0])
     alice, bob = {"Fly-Client-IP": "203.0.113.7"}, {"Fly-Client-IP": "198.51.100.9"}
@@ -259,7 +286,54 @@ async def test_session_rate_limited(client: RouteClient, halloran: dict[str, int
     assert len(ctx.elevenlabs.signed) == 13
 
     default = calls.SessionLimiter()
-    assert (default.per_ip, default.window_s, default.daily) == (10, 60.0, 200)
+    assert (default.per_ip, default.window_s, default.per_ip_daily, default.daily) == (10, 60.0, 20, 200)
+
+
+def session_ready(client: RouteClient, **limits: Any) -> list[float]:
+    add_public_family(client.ctx.conn)
+    db.kv_set(client.ctx.conn, calls.AGENT_KEY, "agent_1")
+    now = [1000.0]
+    client.app.state.session_limiter = calls.SessionLimiter(clock=lambda: now[0], **limits)
+    return now
+
+
+async def test_proxy_ip_header_ignored_by_default(client: RouteClient, halloran: dict[str, int]) -> None:
+    session_ready(client, per_ip=2)
+    spoofed = [{"Fly-Client-IP": f"203.0.113.{i}", "X-Forwarded-For": f"198.51.100.{i}"} for i in range(3)]
+    codes = [(await client.get("/api/call/session", headers=h)).status_code for h in spoofed]
+    assert codes == [200, 200, 429]
+
+    client.ctx.settings.trust_proxy_ip = True
+    assert (await client.get("/api/call/session", headers=spoofed[2])).status_code == 200
+
+
+async def test_per_ip_daily_cap(client: RouteClient, halloran: dict[str, int]) -> None:
+    now = session_ready(client)
+    client.ctx.settings.trust_proxy_ip = True
+    alice, bob = {"Fly-Client-IP": "203.0.113.7"}, {"Fly-Client-IP": "198.51.100.9"}
+    codes = []
+    for _ in range(21):
+        codes.append((await client.get("/api/call/session", headers=alice)).status_code)
+        now[0] += 61
+    assert codes == [200] * 20 + [429]
+    assert (await client.get("/api/call/session", headers=bob)).status_code == 200
+    now[0] += 86400
+    assert (await client.get("/api/call/session", headers=alice)).status_code == 200
+
+
+async def test_failed_sessions_do_not_spend_global_budget(client: RouteClient, halloran: dict[str, int]) -> None:
+    now = session_ready(client, daily=2)
+    ctx = client.ctx
+    ctx.elevenlabs.signed_error = GatewayUpstreamError("elevenlabs", 503, "unavailable")
+    for _ in range(3):
+        assert (await client.get("/api/call/session")).status_code == 502
+        now[0] += 61
+    ctx.elevenlabs.signed_error = None
+    codes = []
+    for _ in range(3):
+        codes.append((await client.get("/api/call/session")).status_code)
+        now[0] += 61
+    assert codes == [200, 200, 429]
 
 
 # /api/setup/*

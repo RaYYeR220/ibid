@@ -7,6 +7,7 @@ from dataclasses import dataclass
 DEFAULT_TTL_S = 7 * 24 * 3600
 SIG_HEX = 32
 KEY_LABEL = b"ibid_call"
+WEBHOOK_LABEL = b"el-init"
 _TOKEN = re.compile(r"([0-9]{1,18})\.([0-9]{1,18})\.([0-9a-f]{32})")
 
 
@@ -16,9 +17,10 @@ class Token:
     expires: int
 
 
-def derive_key(init_secret: str) -> str:
-    """The call-token key, kept apart from the init secret that authenticates Ibid's init webhook."""
-    return hmac.new(init_secret.encode("utf-8"), KEY_LABEL, hashlib.sha256).hexdigest()
+def derive_key(init_secret: str, label: bytes = KEY_LABEL) -> str:
+    """A subkey of the init secret for one purpose: KEY_LABEL signs call tokens, WEBHOOK_LABEL is the bearer
+    ElevenLabs sends to the init webhook. The init secret itself never leaves the Sprite."""
+    return hmac.new(init_secret.encode("utf-8"), label, hashlib.sha256).hexdigest()
 
 
 def _sig(secret: str, payload: str) -> str:
