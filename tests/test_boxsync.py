@@ -811,8 +811,8 @@ async def test_privacy_yes_beats_no_in_same_read(ctx: Ctx, halloran: dict[str, i
     family_edit(
         f,
         familyfile.REVIEW_HEADER
-        + "\n<!-- ibid:review=2 -->\nKeep it?\n- [ ] yes\n- [x] no\n"
-        + "\n<!-- ibid:review=4 -->\nKeep it?\n- [x] yes\n- [ ] no\n",
+        + "\n<!-- ibid:review=2 -->\nKeep \"The '55 flood\" out of the family book? (p=0.80)\n- [ ] yes\n- [x] no\n"
+        + "\n<!-- ibid:review=4 -->\nKeep “The ’55 flood” out of the family book? (p=1.00)\n- [x] yes\n- [ ] no\n",
     )
     ctx.conn.execute("DELETE FROM jobs")
 
@@ -903,3 +903,85 @@ async def test_phoneless_narrator_not_required_for_asked_mark(ctx: Ctx, halloran
     ctx.box.downloads.clear()
     await boxsync.sync(ctx, family(ctx))
     assert ctx.box.downloads == []
+
+
+def add_inherited_privacy(conn: sqlite3.Connection) -> None:
+    """P=11 is held because its candidate was private: review 3, no decision."""
+    conn.execute("UPDATE stories SET status='private' WHERE id=11")
+    conn.execute(
+        "INSERT INTO reviews(id, decision_id, prompt, box_line_key, status, candidate_story_id) "
+        "VALUES(3, NULL, ?, 'privacy-story-11', 'open', 11)",
+        ('Keep "The flood again" out of the family book? (p=0.80)',),
+    )
+
+
+async def test_privacy_no_and_merge_same_read_keeps_survivor_private(ctx: Ctx, halloran: dict[str, int]) -> None:
+    add_retell_review(ctx.conn)
+    add_privacy_review(ctx.conn)
+    add_inherited_privacy(ctx.conn)
+    await boxsync.sync(ctx, family(ctx))
+    tick(ctx.box, 2, "yes")
+    tick(ctx.box, 1, "yes")
+    tick(ctx.box, 3, "no")
+
+    report = await boxsync.sync(ctx, family(ctx))
+
+    assert report.reviews_resolved == 3
+    assert ctx.conn.execute("SELECT status FROM stories WHERE id=10").fetchone()[0] == "private"
+    story = ctx.conn.execute("SELECT status, merged_into FROM stories WHERE id=11").fetchone()
+    assert tuple(story) == ("merged", 10)
+    rows = ctx.conn.execute("SELECT id, status, candidate_story_id FROM reviews ORDER BY id").fetchall()
+    assert [tuple(r) for r in rows] == [(1, "yes", 10), (2, "yes", 10), (3, "no", 11)]
+    assert privacy_items(text_of(root_file(ctx.box, "review.md"))) == []
+
+
+async def test_privacy_no_after_earlier_yes_and_merge_keeps_survivor_private(
+    ctx: Ctx, halloran: dict[str, int]
+) -> None:
+    add_retell_review(ctx.conn)
+    add_privacy_review(ctx.conn)
+    await boxsync.sync(ctx, family(ctx))
+    tick(ctx.box, 2, "yes")
+    await boxsync.sync(ctx, family(ctx))
+    assert ctx.conn.execute("SELECT status FROM reviews WHERE id=2").fetchone()[0] == "yes"
+    add_inherited_privacy(ctx.conn)
+    await boxsync.sync(ctx, family(ctx))
+    tick(ctx.box, 1, "yes")
+    tick(ctx.box, 3, "no")
+
+    await boxsync.sync(ctx, family(ctx))
+
+    assert ctx.conn.execute("SELECT status FROM stories WHERE id=10").fetchone()[0] == "private"
+    assert ctx.conn.execute("SELECT merged_into FROM stories WHERE id=11").fetchone()[0] == 10
+    assert ctx.conn.execute("SELECT status FROM reviews WHERE id=3").fetchone()[0] == "no"
+
+
+async def test_privacy_answer_on_stale_prompt_is_not_applied(
+    ctx: Ctx, halloran: dict[str, int], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    add_retell_review(ctx.conn)
+    add_inherited_privacy(ctx.conn)
+    await boxsync.sync(ctx, family(ctx))
+    tick(ctx.box, 1, "yes")
+    real = ctx.box.download
+
+    async def racing_download(fid: str) -> bytes:
+        data = await real(fid)
+        if ctx.box.files[fid]["name"] == "review.md":
+            family_edit(ctx.box.files[fid], data.decode() + "\nJune was typing here.\n")
+        return data
+
+    monkeypatch.setattr(ctx.box, "download", racing_download)
+    await boxsync.sync(ctx, family(ctx))
+    monkeypatch.setattr(ctx.box, "download", real)
+    review = ctx.conn.execute("SELECT * FROM reviews WHERE id=3").fetchone()
+    assert (review["candidate_story_id"], review["status"]) == (10, "open")
+    assert 'Keep "The flood again"' in text_of(root_file(ctx.box, "review.md"))
+    tick(ctx.box, 3, "no")
+
+    await boxsync.sync(ctx, family(ctx))
+
+    assert ctx.conn.execute("SELECT status FROM stories WHERE id=10").fetchone()[0] == "private"
+    assert ctx.conn.execute("SELECT status FROM reviews WHERE id=3").fetchone()[0] == "open"
+    md = text_of(root_file(ctx.box, "review.md"))
+    assert privacy_items(md) == ['Keep "The \'55 flood" out of the family book? (p=0.80)']

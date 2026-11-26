@@ -417,7 +417,9 @@ async def _sync_reviews(ctx: Ctx, family: Family, folder: FamilyFolder, report: 
         if got is None:
             return
         report.changed_files.append(name)
-        report.reviews_resolved += await reviews.apply_answers(ctx, family, familyfile.parse_review(got.text))
+        answers = familyfile.parse_review(got.text)
+        shown = familyfile.review_prompts(got.text)
+        report.reviews_resolved += await reviews.apply_answers(ctx, family, answers, shown)
         _track(ctx, path, item.id, item.etag, got.sha1, got.text)
         current = got.sha1
     desired = familyfile.render_review(reviews.open_reviews(conn, family))

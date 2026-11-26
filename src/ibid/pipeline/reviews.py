@@ -8,7 +8,7 @@ import sqlite3
 from ibid import db, jobs
 from ibid.context import Ctx
 from ibid.db import transaction
-from ibid.familyfile import Answer
+from ibid.familyfile import Answer, same_prompt
 from ibid.models import Family
 from ibid.pipeline import privacy
 from ibid.pipeline.rows import survivor
@@ -72,19 +72,28 @@ def _open_review(conn: sqlite3.Connection, family: Family, review_id: int) -> sq
     return row
 
 
-async def apply_answers(ctx: Ctx, family: Family, answers: dict[int, Answer | None]) -> int:
+async def apply_answers(
+    ctx: Ctx, family: Family, answers: dict[int, Answer | None], shown: dict[int, str] | None = None
+) -> int:
     """Apply one read of the family's answers; returns how many reviews were resolved.
 
-    Keep-private answers go first. When the same read says yes and no to privacy questions about
-    one story, yes wins and all of them close as yes.
+    An answer counts only for the question the family was shown: with shown (the prompt line read
+    under each marker), a review whose prompt has changed since is left open. Privacy answers go
+    before any merge, keep-private first, so each binds to the story named in its prompt; then
+    same-story answers. When one read says yes and no to privacy questions about one story, yes wins
+    and all of them close as yes.
     """
     conn = ctx.conn
     given: dict[int, Answer] = {}
     rows: dict[int, sqlite3.Row] = {}
     for review_id, answer in answers.items():
         row = _open_review(conn, family, review_id) if answer is not None else None
-        if row is not None and answer is not None:
-            given[review_id], rows[review_id] = answer, row
+        if row is None or answer is None:
+            continue
+        if shown is not None and not same_prompt(shown.get(review_id, ""), str(row["prompt"])):
+            log.info("review %s left open: the family answered an older version of its question", review_id)
+            continue
+        given[review_id], rows[review_id] = answer, row
     by_story: dict[int, list[int]] = {}
     for review_id, row in rows.items():
         if _is_privacy(row):
@@ -98,8 +107,12 @@ async def apply_answers(ctx: Ctx, family: Family, answers: dict[int, Answer | No
                     _close(ctx, rows[review_id], "yes", "hold")
             resolved += len(ids)
             settled.update(ids)
-    rest = [i for i in rows if i not in settled]
-    rest.sort(key=lambda i: (not (_is_privacy(rows[i]) and given[i] == "yes"), i))
+    def order(review_id: int) -> tuple[int, int]:
+        if _is_privacy(rows[review_id]):
+            return (0 if given[review_id] == "yes" else 1, review_id)
+        return (2, review_id)
+
+    rest = sorted((i for i in rows if i not in settled), key=order)
     for review_id in rest:
         if await resolve_review(ctx, family, review_id, given[review_id]):
             resolved += 1

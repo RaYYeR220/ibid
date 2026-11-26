@@ -268,14 +268,40 @@ def mark_asked(text: str, marks: dict[int, str]) -> str:
     return "".join(lines)
 
 
-def _plain(prompt: str) -> str:
+def prompt_line(prompt: str) -> str:
     """One line that cannot open or close an HTML comment (which would hide the tick boxes)."""
     return flat(prompt.replace("<!--", " ").replace("-->", " "))
 
 
+def same_prompt(shown: str, prompt: str) -> bool:
+    """The family was shown this prompt (ignoring case, spacing, quote style and punctuation)."""
+
+    def key(text: str) -> str:
+        return re.sub(r"\W+", "", text.casefold())
+
+    return key(shown) == key(prompt_line(prompt))
+
+
 def render_review(items: list[tuple[int, str]]) -> str:
-    blocks = [f"<!-- ibid:review={rid} -->\n{_plain(prompt)}\n- [ ] yes\n- [ ] no\n" for rid, prompt in items]
+    blocks = [f"<!-- ibid:review={rid} -->\n{prompt_line(prompt)}\n- [ ] yes\n- [ ] no\n" for rid, prompt in items]
     return "\n".join([REVIEW_HEADER, *blocks])
+
+
+def review_prompts(text: str) -> dict[int, str]:
+    """The question line shown under each review marker (the first other line before its tick boxes)."""
+    out: dict[int, str] = {}
+    current: int | None = None
+    for raw, line in zip(text.splitlines(), visible_lines(text)):
+        marker = _MARKER.match(raw)
+        if marker:
+            current = int(marker.group(1))
+            continue
+        if current is not None and current not in out and line.strip():
+            if _TICK.match(line):
+                current = None
+            else:
+                out[current] = flat(line)
+    return out
 
 
 def parse_review(text: str) -> dict[int, Answer | None]:

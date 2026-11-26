@@ -147,3 +147,12 @@ def test_family_md_reserved_relations_unparsed() -> None:
 def test_narrator_line_keeps_its_source_line() -> None:
     parsed = familyfile.parse_family("  - Ruth (aunt)  \n")
     assert parsed.narrators[0].line == "- Ruth (aunt)"
+
+
+def test_review_prompts_bind_answers_to_the_question_shown() -> None:
+    md = familyfile.render_review([(3, 'Keep "The flood again" out of the family book? (p=0.80)'), (4, "Keep it?")])
+    md = md.replace("<!-- ibid:review=4 -->\nKeep it?\n", "<!-- ibid:review=4 -->\n")
+    shown = familyfile.review_prompts(md)
+    assert shown == {3: 'Keep "The flood again" out of the family book? (p=0.80)'}
+    assert familyfile.same_prompt("keep “The flood   again” out of the family book? (p=0.80)", shown[3])
+    assert not familyfile.same_prompt(shown[3], 'Keep "The \'55 flood" out of the family book? (p=0.80)')
