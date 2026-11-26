@@ -1,7 +1,7 @@
 import json
 import sqlite3
 import time
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
 from typing import Any
 from urllib.parse import urlsplit
@@ -94,6 +94,14 @@ def parse_connections(payload: Any) -> dict[str, str]:
     return found
 
 
+LogRow = tuple[str, str, str, int, int]
+
+
+def write_log(conn: sqlite3.Connection, row: LogRow) -> None:
+    """One gateway_log row: provider, method, path without query string, status, ms."""
+    conn.execute("INSERT INTO gateway_log(provider, method, path, status, ms) VALUES(?,?,?,?,?)", row)
+
+
 class GatewayClient:
     def __init__(
         self,
@@ -101,9 +109,11 @@ class GatewayClient:
         conn: sqlite3.Connection | None = None,
         ids: dict[str, str] | None = None,
         http: httpx.AsyncClient | None = None,
+        log_sink: Callable[[LogRow], None] | None = None,
     ) -> None:
         self.base = base.rstrip("/")
         self.conn = conn
+        self.log_sink = log_sink
         self._explicit = dict(ids or {})
         self.ids: dict[str, str] = {**self._load_stored(), **self._explicit}
         self._owns_http = http is None
@@ -141,14 +151,13 @@ class GatewayClient:
         )
 
     def _log(self, provider: str, method: str, path: str, status: int, started: float) -> None:
-        if self.conn is None:
-            return
         ms = max(0, int((time.monotonic() - started) * 1000))
+        row: LogRow = (provider, method.upper(), path.split("?", 1)[0], status, ms)
         try:
-            self.conn.execute(
-                "INSERT INTO gateway_log(provider, method, path, status, ms) VALUES(?,?,?,?,?)",
-                (provider, method.upper(), path.split("?", 1)[0], status, ms),
-            )
+            if self.log_sink is not None:
+                self.log_sink(row)
+            elif self.conn is not None:
+                write_log(self.conn, row)
         except Exception:
             pass
 

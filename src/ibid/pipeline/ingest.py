@@ -106,7 +106,7 @@ def _resolve_narrator(conn: sqlite3.Connection, conv: Conversation, key: str, st
         if conn.execute("SELECT 1 FROM narrators WHERE id=?", (signed.narrator_id,)).fetchone() is None:
             raise CallParked("token names an unknown narrator")
         return signed.narrator_id
-    if token is not None:
+    if token is not None and not (isinstance(token, str) and calltoken.read_guest(key, token)):
         log.info("ignoring a call token Ibid did not sign")
     phone = phone_key(conv.caller)
     if phone:
@@ -182,23 +182,33 @@ def _open_call(
                 (narrator_id, INGESTING, transcript_path, audio_path, existing["id"]),
             )
             call_id = int(existing["id"])
-        _link_asked(conn, conv, call_id, narrator_id, key, started)
+        _settle_brain_state(conn, conv, call_id, narrator_id, key, started)
         return call_id, False
 
 
-def _link_asked(
+def _forget_brain_state(conn: sqlite3.Connection, ref: str) -> None:
+    db.kv_delete(conn, voice_context.asked_key(ref))
+    db.kv_delete(conn, voice_context.steer_key(ref))
+
+
+def _settle_brain_state(
     conn: sqlite3.Connection, conv: Conversation, call_id: int, narrator_id: int, key: str, started: int
 ) -> None:
-    """Questions the live brain asked on this call (kv brain.asked:<ref>) are marked asked by it.
+    """Hand the live brain's per-call kv state to the ingested call, then drop it.
 
-    Only for a token that was valid when the call started, and only questions of the call's family."""
+    A guest token Ibid signed: its steer/asked keys are deleted. A narrator token valid when the call
+    started: the questions the brain asked (kv brain.asked:<ref>) are marked asked by this call, only
+    questions of the call's family."""
     token = conv.dynamic_vars.get(CALL_TOKEN_VAR)
     if not isinstance(token, str):
+        return
+    ref = calltoken.ref(token)
+    if calltoken.read_guest(key, token) is not None:
+        _forget_brain_state(conn, ref)
         return
     signed = calltoken.read(key, token)
     if signed is None or started >= signed.expires:
         return
-    ref = calltoken.ref(token)
     ids = sorted(voice_context.asked_ids(conn, ref))
     if ids:
         marks = ",".join("?" * len(ids))
@@ -208,8 +218,7 @@ def _link_asked(
             "(SELECT family_id FROM narrators WHERE id=?))",
             (call_id, *ids, narrator_id),
         )
-    db.kv_delete(conn, voice_context.asked_key(ref))
-    db.kv_delete(conn, voice_context.steer_key(ref))
+    _forget_brain_state(conn, ref)
 
 
 def _park(

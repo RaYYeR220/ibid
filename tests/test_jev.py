@@ -113,3 +113,24 @@ async def test_jev_gateway_error_propagates(jev: Jev, conn: sqlite3.Connection) 
     with pytest.raises(GatewayUpstreamError):
         await jev.noul("retell", "?", "s", ("chapter", 1))
     assert conn.execute("SELECT COUNT(*) FROM decisions").fetchone()[0] == 0
+
+
+@respx.mock
+async def test_ask_many_records_through_db_run(conn: sqlite3.Connection) -> None:
+    runs: list[int] = []
+
+    async def db_run(fn):  # type: ignore[no-untyped-def]
+        runs.append(1)
+        return fn(conn)
+
+    answers = {"a": {"type": "noul", "noul": 0.4}, "b": {"type": "noul", "noul": 0.6}}
+    respx.post(URL).respond(200, json=envelope(answers))
+    async with GatewayClient(ids={"typesafe": "tc1"}) as gw:
+        jev = Jev(gw, conn, db_run=db_run)
+        out = await jev.ask_many(
+            {"a": {"type": "noul", "instructions": "A?"}, "b": {"type": "noul", "instructions": "B?"}}, {}, ("x", 1)
+        )
+    assert runs == [1]
+    rows = conn.execute("SELECT id, kind, p FROM decisions ORDER BY id").fetchall()
+    assert [(r["kind"], r["p"]) for r in rows] == [("a", 0.4), ("b", 0.6)]
+    assert [out["a"].decision_id, out["b"].decision_id] == [r["id"] for r in rows]

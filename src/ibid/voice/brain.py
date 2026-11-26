@@ -3,7 +3,8 @@ import json
 import logging
 import sqlite3
 import time
-from collections.abc import AsyncIterator
+from collections.abc import AsyncGenerator, AsyncIterator, Coroutine
+from contextlib import aclosing
 from dataclasses import dataclass
 from typing import Any
 
@@ -21,9 +22,16 @@ BUFFER_PHRASE = "Mm, let me think... "
 APOLOGY = "Sorry — could you say that again?"
 BUDGET_S = 0.6
 CONTEXT_TIMEOUT_S = 3.0
+FIRST_TOKEN_S = 8.0
+CHUNK_GAP_S = 10.0
 DONE = "data: [DONE]\n\n"
 
 _steers: dict[str, asyncio.Task[Any]] = {}
+_background: set[asyncio.Task[Any]] = set()
+
+
+class UpstreamFailed(Exception):
+    """The model stalled or answered with an error instead of a reply."""
 
 
 @dataclass(frozen=True)
@@ -83,8 +91,17 @@ def forwarded(messages: list[dict[str, Any]], note: str) -> list[dict[str, Any]]
 
 
 def _mark_activity(ctx: Ctx) -> None:
+    """Tell the worker a call is live. Queued on the writer thread, so a locked database costs the call nothing."""
+    value = str(int(ctx.clock().timestamp()))
+
+    def write(conn: sqlite3.Connection) -> None:
+        db.kv_set(conn, ACTIVITY_KEY, value)
+
+    if ctx.writer is not None:
+        ctx.writer.submit(write)
+        return
     try:
-        db.kv_set(ctx.conn, ACTIVITY_KEY, str(int(ctx.clock().timestamp())))
+        write(ctx.conn)
     except sqlite3.Error as exc:
         log.warning("could not record brain activity: %s", exc)
 
@@ -99,15 +116,43 @@ async def _settle(building: "asyncio.Future[TurnContext]", caller: Caller, start
     return turn
 
 
+async def _upstream(
+    ctx: Ctx, messages: list[dict[str, Any]], model: str, tools: list[dict[str, Any]] | None
+) -> AsyncGenerator[dict[str, Any], None]:
+    """Model chunks with bounded silence: FIRST_TOKEN_S for the first, CHUNK_GAP_S between the rest.
+
+    A stall or an error chunk raises UpstreamFailed; the upstream stream is always closed."""
+    stream = ctx.ollama.stream_chat(messages, model, tools)
+    wait = FIRST_TOKEN_S
+    try:
+        while True:
+            try:
+                chunk = await asyncio.wait_for(anext(stream), wait)
+            except StopAsyncIteration:
+                return
+            except TimeoutError as exc:
+                raise UpstreamFailed(f"no model output for {wait:.1f} s") from exc
+            if isinstance(chunk, dict) and "error" in chunk and not chunk.get("choices"):
+                raise UpstreamFailed(f"model error: {str(chunk['error'])[:200]}")
+            wait = CHUNK_GAP_S
+            yield chunk
+    finally:
+        close = getattr(stream, "aclose", None)
+        if close is not None:
+            await close()
+
+
 async def reply(ctx: Ctx, req: ChatRequest) -> AsyncIterator[str]:
-    """SSE lines for one turn. Always ends with [DONE]; a failure becomes a short apology, never an error."""
+    """SSE lines for one turn. Always ends with [DONE]; a failure becomes a short apology, never an error.
+
+    Nothing here writes to SQLite on the event loop, and the after-turn work starts only once [DONE] is out."""
     model = ctx.settings.models.brain
     created = int(ctx.clock().timestamp())
     turn: TurnContext | None = None
     reply_text: list[str] = []
     try:
         _mark_activity(ctx)
-        caller = context.resolve(ctx, parse_markers(req.messages).token, req.messages)
+        caller = context.resolve(ctx, parse_markers(req.messages).token)
         started = time.perf_counter()
         building = asyncio.ensure_future(context.build(ctx, caller, req.messages))
         try:
@@ -118,45 +163,62 @@ async def reply(ctx: Ctx, req: ChatRequest) -> AsyncIterator[str]:
         finally:
             if not building.done():
                 building.cancel()
-        async for chunk in ctx.ollama.stream_chat(forwarded(req.messages, turn.message), model, req.tools or None):
-            reply_text.append(_content(chunk))
-            yield sse(chunk)
+        async with aclosing(_upstream(ctx, forwarded(req.messages, turn.message), model, req.tools or None)) as chunks:
+            async for chunk in chunks:
+                reply_text.append(_content(chunk))
+                yield sse(chunk)
+    except UpstreamFailed as exc:
+        log.warning("brain reply cut short: %s", exc)
+        yield sse(text_chunk(APOLOGY, model, created, "stop"))
     except Exception:
         log.exception("brain reply failed")
         yield sse(text_chunk(APOLOGY, model, created, "stop"))
-    if turn is not None:
-        try:
-            _after_turn(ctx, turn, req.messages, "".join(reply_text))
-        except Exception:
-            log.exception("after-turn bookkeeping failed")
     yield DONE
+    if turn is not None:
+        _spawn(_after_turn(ctx, turn, req.messages, "".join(reply_text)))
 
 
-def _after_turn(ctx: Ctx, turn: TurnContext, messages: list[dict[str, Any]], reply_text: str) -> None:
+def _spawn(work: Coroutine[Any, Any, Any]) -> asyncio.Task[Any]:
+    task = asyncio.get_running_loop().create_task(work)
+    _background.add(task)
+    task.add_done_callback(_background.discard)
+    return task
+
+
+async def _after_turn(ctx: Ctx, turn: TurnContext, messages: list[dict[str, Any]], reply_text: str) -> None:
+    """Asked-question marks and the next steer. A guest without a token keeps no state, so nothing runs."""
     ref = turn.caller.ref
+    if ref is None:
+        return
     asked: set[int] = set()
     try:
-        asked = context.mark_asked(ctx.conn, ref, turn.queued, reply_text)
-        context.drop_spoken_suggestion(ctx.conn, ref, turn.steer, reply_text)
+        asked = await context.mark_asked(ctx, ref, turn.queued, reply_text)
+        await context.drop_spoken_suggestion(ctx, ref, turn.steer, reply_text)
     except Exception as exc:
         log.warning("could not record asked questions: %s", jobs.describe(exc))
-    if messages and messages[-1].get("role") == "user":
-        remaining = [q for q in turn.queued if not set(q.ids) & asked]
-        schedule_steer(ctx, turn.caller, messages, remaining, turn.recall[0] if turn.recall else None)
+    try:
+        if messages and messages[-1].get("role") == "user":
+            remaining = [q for q in turn.queued if not set(q.ids) & asked]
+            schedule_steer(ctx, turn.caller, messages, remaining, turn.recall[0] if turn.recall else None)
+    except Exception:
+        log.exception("could not schedule steering")
 
 
 def schedule_steer(
     ctx: Ctx, caller: Caller, messages: list[dict[str, Any]], queued: list[Queued], best: Recalled | None
 ) -> asyncio.Task[Any] | None:
     """One steer in flight per call; a turn that arrives meanwhile is covered by the next one."""
+    ref = caller.ref
+    if ref is None:
+        return None
     loop = asyncio.get_running_loop()
-    running = _steers.get(caller.ref)
+    running = _steers.get(ref)
     if running is not None and not running.done() and running.get_loop() is loop:
         return None
     task = loop.create_task(steer.run(ctx, caller, messages, queued, best))
-    _steers[caller.ref] = task
+    _steers[ref] = task
 
-    def forget(done: asyncio.Task[Any], ref: str = caller.ref) -> None:
+    def forget(done: asyncio.Task[Any]) -> None:
         if _steers.get(ref) is done:
             del _steers[ref]
 
@@ -164,15 +226,18 @@ def schedule_steer(
     return task
 
 
-async def drain_steers() -> None:
+async def drain(ctx: Ctx | None = None) -> None:
+    """Wait for after-turn work and steers started on this loop, then for queued writes."""
     loop = asyncio.get_running_loop()
     while True:
-        tasks = [t for t in _steers.values() if t.get_loop() is loop and not t.done()]
+        tasks = [t for t in (*_background, *_steers.values()) if t.get_loop() is loop and not t.done()]
         if not tasks:
-            return
+            break
         await asyncio.gather(*tasks, return_exceptions=True)
+    if ctx is not None and ctx.writer is not None:
+        await ctx.writer.flush()
 
 
-def cancel_steers() -> None:
-    for task in list(_steers.values()):
+def cancel_background() -> None:
+    for task in [*_background, *_steers.values()]:
         task.cancel()

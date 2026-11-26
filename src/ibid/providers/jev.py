@@ -1,5 +1,6 @@
 import json
 import sqlite3
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from typing import Any
 
@@ -8,6 +9,7 @@ from ibid.gateway import GatewayClient
 PROVIDER = "typesafe"
 PATH = "/v1/systemone"
 ACTIONS = ("auto", "ask", "skip", "hold")
+DbRun = Callable[[Callable[[sqlite3.Connection], Any]], Awaitable[Any]]
 
 
 class JevFormatError(Exception):
@@ -35,10 +37,13 @@ def _number(value: Any, what: str) -> float:
 
 
 class Jev:
-    def __init__(self, gw: GatewayClient, conn: sqlite3.Connection, model: str = "jev-latest") -> None:
+    def __init__(
+        self, gw: GatewayClient, conn: sqlite3.Connection, model: str = "jev-latest", db_run: DbRun | None = None
+    ) -> None:
         self.gw = gw
         self.conn = conn
         self.model = model
+        self.db_run = db_run
 
     async def noul(
         self, name: str, instructions: str, state: Any, subject: tuple[str, int]
@@ -83,14 +88,27 @@ class Jev:
 
         results: dict[str, NoulResult | ChoiceResult] = {}
         request_json = json.dumps(body)
-        for name, question in questions.items():
+        rows = [
+            (name, subject[0], subject[1], request_json, json.dumps(parsed[name][0]), parsed[name][1], parsed[name][2])
+            for name in questions
+        ]
+
+        def insert(conn: sqlite3.Connection) -> list[int]:
+            return [
+                int(
+                    conn.execute(
+                        "INSERT INTO decisions(kind, subject_type, subject_id, request_json, response_json, p, "
+                        "confidence) VALUES(?,?,?,?,?,?,?)",
+                        row,
+                    ).lastrowid
+                    or 0
+                )
+                for row in rows
+            ]
+
+        ids = await self.db_run(insert) if self.db_run is not None else insert(self.conn)
+        for (name, question), decision_id in zip(questions.items(), ids, strict=True):
             answer, p, confidence = parsed[name]
-            cur = self.conn.execute(
-                "INSERT INTO decisions(kind, subject_type, subject_id, request_json, response_json, p, confidence) "
-                "VALUES(?,?,?,?,?,?,?)",
-                (name, subject[0], subject[1], request_json, json.dumps(answer), p, confidence),
-            )
-            decision_id = int(cur.lastrowid or 0)
             if question["type"] == "noul":
                 results[name] = NoulResult(p=p, decision_id=decision_id)
             else:

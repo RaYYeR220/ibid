@@ -1,5 +1,4 @@
 import asyncio
-import hashlib
 import json
 import logging
 import re
@@ -7,7 +6,7 @@ import sqlite3
 from dataclasses import dataclass, replace
 from typing import Any, Literal
 
-from ibid import calltoken, db, familyfile, jobs
+from ibid import calltoken, db, dbwriter, familyfile, jobs
 from ibid.config import Thresholds
 from ibid.context import Ctx
 from ibid.models import Family, Narrator
@@ -25,7 +24,18 @@ QUERY_TURNS = 2
 MAX_DETAILS = 12
 MAX_QUEUED = 5
 SUMMARY_CHARS = 200
-MIN_MATCH_WORDS = 3
+MAX_STEER_AGE_TURNS = 2
+ASKED_OVERLAP = 0.6
+MIN_WORD_LETTERS = 4
+STOP_WORDS = frozenset(
+    """
+    about above after again also back been before being both could does doing done down each ever from have
+    having here into just know like love many more most much must only other over really said same should some
+    such tell than that their them then there these they thing think this those through under until very want
+    were what when where which while whom whose will with would your yours remember wonder maybe perhaps
+    """.split()
+)
+_LETTERS = re.compile(r"[^\W\d_]+")
 
 Mode = Literal["narrator", "household", "guest"]
 
@@ -52,9 +62,14 @@ RECALL_NOTE = (
     "\"remembered_stories\" are stories this person told before. Use them only to show you remember and to ask "
     "about details they have not told yet. Never correct them."
 )
+HOUSEHOLD_RECALL_NOTE = (
+    "\"family_stories\" are stories this family has shared on earlier calls; never say the caller told them, "
+    "since you may not know who is on the line. Use them only to ask about details nobody has told yet. "
+    "Never correct anyone."
+)
 QUEUE_NOTE = (
     "The family would love answers to \"family_questions\". When there is a natural pause, ask at most one of "
-    "them, in your own warm words."
+    "them, warmly, keeping its key words so the family can tell it was asked."
 )
 STEER_NOTE = "When the narrator has finished their current thought, steer gently toward \"suggested_next_question\"."
 WRAP_UP_NOTE = (
@@ -65,8 +80,10 @@ WRAP_UP_NOTE = (
 
 @dataclass(frozen=True)
 class Caller:
+    """ref names the call's state in kv (sha256 of its token); None for a guest without a token, who gets none."""
+
     mode: Mode
-    ref: str
+    ref: str | None
     family: Family | None = None
     narrator: Narrator | None = None
 
@@ -137,9 +154,8 @@ def spoken_turns(messages: list[dict[str, Any]]) -> list[tuple[str, str]]:
     return out
 
 
-def guest_ref(messages: list[dict[str, Any]]) -> str:
-    first = next((t for role, t in spoken_turns(messages) if role == "user"), "")
-    return hashlib.sha256(f"guest:{first}".encode()).hexdigest()
+def user_turns(messages: list[dict[str, Any]]) -> int:
+    return sum(1 for role, _ in spoken_turns(messages) if role == "user")
 
 
 def _public_family(conn: sqlite3.Connection) -> Family | None:
@@ -147,18 +163,23 @@ def _public_family(conn: sqlite3.Connection) -> Family | None:
     return None if row is None else load_family(conn, int(row[0]))
 
 
-def resolve(ctx: Ctx, token: str | None, messages: list[dict[str, Any]]) -> Caller:
-    """Who is on the call: only a token Ibid signed names a narrator; anyone else is a guest."""
+def resolve(ctx: Ctx, token: str | None) -> Caller:
+    """Who is on the call: only a narrator token Ibid signed names a narrator. A guest token Ibid signed
+    gives a guest with per-call state; anything else is a guest with no state at all."""
     conn = ctx.conn
     if token:
-        nid = calltoken.verify(calltoken.derive_key(ctx.secrets.init), token, int(ctx.clock().timestamp()))
+        key = calltoken.derive_key(ctx.secrets.init)
+        now = int(ctx.clock().timestamp())
+        nid = calltoken.verify(key, token, now)
         row = None if nid is None else conn.execute("SELECT relation FROM narrators WHERE id=?", (nid,)).fetchone()
         relation = "" if row is None else str(row["relation"] or "").casefold()
         if nid is not None and row is not None and relation != familyfile.GUEST_RELATION:
             narrator = load_narrator(conn, nid)
             mode: Mode = "household" if relation == familyfile.HOUSEHOLD_RELATION else "narrator"
             return Caller(mode, calltoken.ref(token), load_family(conn, narrator.family_id), narrator)
-    return Caller("guest", guest_ref(messages), _public_family(conn))
+        if nid is None and calltoken.verify_guest(key, token, now) is not None:
+            return Caller("guest", calltoken.ref(token), _public_family(conn))
+    return Caller("guest", None, _public_family(conn))
 
 
 def query_text(messages: list[dict[str, Any]]) -> str:
@@ -185,9 +206,10 @@ def _told_by(conn: sqlite3.Connection, story_id: int, narrator_id: int) -> bool:
 
 async def recall(ctx: Ctx, caller: Caller, query: str) -> list[Recalled]:
     """Top stories for the turn: the caller's family namespace only, active stories only, and for a
-    narrator only the stories they told themselves."""
+    narrator only the stories they told themselves. Guests get none: other guests' stories are not
+    for strangers."""
     family = caller.family
-    if family is None or not family.pinecone_ns or not query.strip():
+    if caller.mode == "guest" or family is None or not family.pinecone_ns or not query.strip():
         return []
     conn = ctx.conn
     found = await memory.candidates(ctx.pinecone, family, query, ctx.thresholds)
@@ -248,12 +270,18 @@ def queued_questions(conn: sqlite3.Connection, caller: Caller, asked: set[int]) 
     return [Queued(tuple(ids), text) for ids, text in list(grouped.values())[:MAX_QUEUED]]
 
 
-def read_steer(conn: sqlite3.Connection, ref: str, asked: set[int], thresholds: Thresholds) -> SteerNote | None:
+def read_steer(
+    conn: sqlite3.Connection, ref: str, asked: set[int], thresholds: Thresholds, turns: int
+) -> SteerNote | None:
+    """The latest steer for the call, unless it is more than MAX_STEER_AGE_TURNS user turns old."""
     try:
         data = json.loads(db.kv_get(conn, steer_key(ref)) or "null")
     except ValueError:
         return None
     if not isinstance(data, dict):
+        return None
+    made_at = data.get("user_turns")
+    if isinstance(made_at, int) and not isinstance(made_at, bool) and turns - made_at > MAX_STEER_AGE_TURNS:
         return None
     question = data.get("next_question")
     ids = tuple(i for i in data.get("question_ids") or [] if isinstance(i, int))
@@ -284,14 +312,15 @@ def render(caller: Caller, found: list[Recalled], queued: list[Queued], steer: S
     if caller.family is not None:
         data["family"] = caller.family.name
     if found:
-        notes.append(RECALL_NOTE)
+        household = caller.mode == "household"
+        notes.append(HOUSEHOLD_RECALL_NOTE if household else RECALL_NOTE)
         stories = []
         for i, r in enumerate(found):
             story: dict[str, Any] = {"title": r.title, "summary": r.summary}
             if i == 0:
                 story["details"] = list(r.details)
             stories.append(story)
-        data["remembered_stories"] = stories
+        data["family_stories" if household else "remembered_stories"] = stories
     if queued:
         notes.append(QUEUE_NOTE)
         data["family_questions"] = [q.text for q in queued]
@@ -304,10 +333,14 @@ def render(caller: Caller, found: list[Recalled], queued: list[Queued], steer: S
 
 
 async def build(ctx: Ctx, caller: Caller, messages: list[dict[str, Any]]) -> TurnContext:
+    """Reads only: everything the turn needs from SQLite and Pinecone, rendered into Ibid's notes."""
     conn = ctx.conn
-    asked = asked_ids(conn, caller.ref)
+    asked: set[int] = set()
+    steer: SteerNote | None = None
+    if caller.ref is not None:
+        asked = asked_ids(conn, caller.ref)
+        steer = read_steer(conn, caller.ref, asked, ctx.thresholds, user_turns(messages))
     queued = queued_questions(conn, caller, asked)
-    steer = read_steer(conn, caller.ref, asked, ctx.thresholds)
     try:
         found = await asyncio.wait_for(recall(ctx, caller, query_text(messages)), RECALL_TIMEOUT_S)
     except Exception as exc:
@@ -316,31 +349,41 @@ async def build(ctx: Ctx, caller: Caller, messages: list[dict[str, Any]]) -> Tur
     return TurnContext(caller, found, queued, steer, render(caller, found, queued, steer))
 
 
-def _words(text: str) -> str:
-    return " ".join(re.sub(r"[^\w]+", " ", text.casefold()).split())
+def content_words(text: str) -> set[str]:
+    """Lowercased words of at least MIN_WORD_LETTERS letters, stop-words left out."""
+    return {w for w in _LETTERS.findall(text.casefold()) if len(w) >= MIN_WORD_LETTERS and w not in STOP_WORDS}
 
 
 def said(question: str, reply: str) -> bool:
-    """Whether the reply contains the question (case, spacing and punctuation ignored)."""
-    q = _words(question)
-    return len(q.split()) >= MIN_MATCH_WORDS and f" {q} " in f" {_words(reply)} "
+    """Whether the reply asked the question, in its own words or not: most of its content words are there."""
+    words = content_words(question)
+    return bool(words) and len(words & content_words(reply)) / len(words) >= ASKED_OVERLAP
 
 
-def mark_asked(conn: sqlite3.Connection, ref: str, queued: list[Queued], reply: str) -> set[int]:
+async def mark_asked(ctx: Ctx, ref: str, queued: list[Queued], reply: str) -> set[int]:
     """Record the queued questions the reply asked; ingest links them to the call later."""
     hit = {i for q in queued if said(q.text, reply) for i in q.ids}
     if hit:
-        db.kv_set(conn, asked_key(ref), json.dumps(sorted(asked_ids(conn, ref) | hit)))
+
+        def write(conn: sqlite3.Connection) -> None:
+            db.kv_set(conn, asked_key(ref), json.dumps(sorted(asked_ids(conn, ref) | hit)))
+
+        await dbwriter.write(ctx.writer, ctx.conn, write)
     return hit
 
 
-def drop_spoken_suggestion(conn: sqlite3.Connection, ref: str, steer: SteerNote | None, reply: str) -> None:
+async def drop_spoken_suggestion(ctx: Ctx, ref: str, steer: SteerNote | None, reply: str) -> None:
     if steer is None or not steer.next_question or not said(steer.next_question, reply):
         return
-    try:
-        data = json.loads(db.kv_get(conn, steer_key(ref)) or "null")
-    except ValueError:
-        return
-    if isinstance(data, dict) and data.get("next_question") == steer.next_question:
-        data["next_question"], data["question_ids"] = None, []
-        db.kv_set(conn, steer_key(ref), json.dumps(data))
+    spoken = steer.next_question
+
+    def write(conn: sqlite3.Connection) -> None:
+        try:
+            data = json.loads(db.kv_get(conn, steer_key(ref)) or "null")
+        except ValueError:
+            return
+        if isinstance(data, dict) and data.get("next_question") == spoken:
+            data["next_question"], data["question_ids"] = None, []
+            db.kv_set(conn, steer_key(ref), json.dumps(data))
+
+    await dbwriter.write(ctx.writer, ctx.conn, write)

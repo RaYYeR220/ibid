@@ -8,6 +8,7 @@ import httpx
 
 from ibid import sprite
 from ibid.config import Secrets, Settings, Thresholds
+from ibid.dbwriter import Writer
 from ibid.gateway import GatewayClient
 from ibid.providers.apify import Apify
 from ibid.providers.box import Box
@@ -43,6 +44,7 @@ class Ctx:
     secrets: Secrets
     clock: Callable[[], datetime] = utcnow
     checkpoint: Callable[[str], Awaitable[str | None]] = take_checkpoint
+    writer: Writer | None = None
 
 
 def build_ctx(

@@ -1,6 +1,7 @@
 import hashlib
 import hmac
 import re
+import secrets
 from dataclasses import dataclass
 
 DEFAULT_TTL_S = 7 * 24 * 3600
@@ -53,3 +54,44 @@ def verify(secret: str, token: str, now: int) -> int | None:
 def ref(token: str) -> str:
     """A stable name for the call that does not reveal the token (the token is a bearer credential)."""
     return hashlib.sha256(token.encode("utf-8")).hexdigest()
+
+
+
+GUEST_PREFIX = "g"
+GUEST_TTL_S = 4 * 3600
+_GUEST = re.compile(r"g\.([0-9a-f]{32})\.([0-9]{1,18})\.([0-9a-f]{32})")
+
+
+@dataclass(frozen=True)
+class GuestToken:
+    nonce: str
+    expires: int
+
+
+def issue_guest(key: str, now: int, ttl_s: int = GUEST_TTL_S) -> str:
+    """A token for one guest session: random 128-bit nonce, expiry, signature over "g.<nonce>.<expires>".
+
+    The "g." prefix keeps guest and narrator tokens apart: neither parser accepts the other's form."""
+    payload = f"{GUEST_PREFIX}.{secrets.token_hex(16)}.{int(now) + int(ttl_s)}"
+    return f"{payload}.{_sig(key, payload)}"
+
+
+def read_guest(key: str, token: str) -> GuestToken | None:
+    """The guest token's contents when Ibid signed it, expired or not."""
+    if not isinstance(token, str):
+        return None
+    m = _GUEST.fullmatch(token)
+    if m is None:
+        return None
+    nonce, expires, sig = m.groups()
+    if not hmac.compare_digest(_sig(key, f"{GUEST_PREFIX}.{nonce}.{expires}").encode("ascii"), sig.encode("ascii")):
+        return None
+    return GuestToken(nonce=nonce, expires=int(expires))
+
+
+def verify_guest(key: str, token: str, now: int) -> str | None:
+    """The session nonce of a valid, unexpired guest token."""
+    signed = read_guest(key, token)
+    if signed is None or int(now) >= signed.expires:
+        return None
+    return signed.nonce

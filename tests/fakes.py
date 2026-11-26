@@ -2,7 +2,7 @@ import asyncio
 import hashlib
 import json
 import sqlite3
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Awaitable, Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -22,6 +22,7 @@ from ibid.providers.pinecone import Hit
 from ibid.sources import SourceDeps
 
 Answer = float | tuple[str, float] | dict[str, float]
+DbRun = Callable[[Callable[[sqlite3.Connection], Any]], Awaitable[Any]]
 
 
 def content_chunk(text: str, finish_reason: str | None = None) -> dict[str, Any]:
@@ -44,10 +45,12 @@ def tool_call_chunk(name: str, arguments: dict[str, Any], call_id: str = "call_1
 
 @dataclass
 class Stream:
-    """A scripted streaming reply: chunk dicts in order; an exception in the list is raised at that point."""
+    """A scripted streaming reply: chunk dicts in order; an exception in the list is raised at that point and a
+    number pauses that many seconds. closed turns True once the consumer is done with the stream."""
 
-    parts: list[dict[str, Any] | BaseException]
+    parts: list[dict[str, Any] | BaseException | float]
     delay_s: float = 0.0
+    closed: bool = False
 
 
 class FakeOllama:
@@ -83,12 +86,18 @@ class FakeOllama:
         if not isinstance(item, Stream):
             yield content_chunk(item if isinstance(item, str) else json.dumps(item))
             return
-        for part in item.parts:
-            if item.delay_s:
-                await asyncio.sleep(item.delay_s)
-            if isinstance(part, BaseException):
-                raise part
-            yield part
+        try:
+            for part in item.parts:
+                if item.delay_s:
+                    await asyncio.sleep(item.delay_s)
+                if isinstance(part, BaseException):
+                    raise part
+                if isinstance(part, (int, float)):
+                    await asyncio.sleep(part)
+                    continue
+                yield part
+        finally:
+            item.closed = True
 
     async def chat_json[T](self, messages: list[dict[str, Any]], model: str, schema: type[T]) -> T:
         self.calls.append({"messages": messages, "model": model, "schema": schema})
@@ -112,10 +121,13 @@ class FakeOllama:
 class FakeJev:
     """Writes real decisions rows; answers maps a question name or name prefix to p or (label, p)."""
 
-    def __init__(self, conn: sqlite3.Connection, answers: dict[str, Answer] | None = None) -> None:
+    def __init__(
+        self, conn: sqlite3.Connection, answers: dict[str, Answer] | None = None, db_run: DbRun | None = None
+    ) -> None:
         self.conn = conn
         self.answers: dict[str, Answer] = dict(answers or {})
         self.calls: list[dict[str, Any]] = []
+        self.db_run = db_run
 
     def _lookup(self, name: str) -> Answer:
         if name in self.answers:
@@ -151,6 +163,7 @@ class FakeJev:
         self.calls.append({"questions": questions, "state": state, "subject": subject})
         results: dict[str, NoulResult | ChoiceResult] = {}
         request_json = json.dumps({"model": "jev-latest", "state": state, "questions": questions})
+        decided: list[tuple[str, dict[str, Any], dict[str, Any], float, float | None]] = []
         for name, question in questions.items():
             answer = self._lookup(name)
             if question["type"] == "noul":
@@ -171,12 +184,23 @@ class FakeJev:
                     raise AssertionError(f"FakeJev: choice '{name}' needs a (label, p) answer")
                 confidence = p
                 response = {"type": "choice", "choice": label, "probabilities": probs, "confidence": p}
-            cur = self.conn.execute(
-                "INSERT INTO decisions(kind, subject_type, subject_id, request_json, response_json, p, confidence) "
-                "VALUES(?,?,?,?,?,?,?)",
-                (name, subject[0], subject[1], request_json, json.dumps(response), p, confidence),
-            )
-            decision_id = int(cur.lastrowid or 0)
+            decided.append((name, question, response, p, confidence))
+
+        def insert(conn: sqlite3.Connection) -> list[int]:
+            return [
+                int(
+                    conn.execute(
+                        "INSERT INTO decisions(kind, subject_type, subject_id, request_json, response_json, p, "
+                        "confidence) VALUES(?,?,?,?,?,?,?)",
+                        (name, subject[0], subject[1], request_json, json.dumps(response), p, confidence),
+                    ).lastrowid
+                    or 0
+                )
+                for name, _, response, p, confidence in decided
+            ]
+
+        ids = await self.db_run(insert) if self.db_run is not None else insert(self.conn)
+        for (name, question, response, p, _), decision_id in zip(decided, ids, strict=True):
             if question["type"] == "noul":
                 results[name] = NoulResult(p=p, decision_id=decision_id)
             else:

@@ -1,7 +1,7 @@
 import json
 from typing import Any
 
-from ibid import db
+from ibid import calltoken, db
 from ibid.context import Ctx
 from ibid.voice import context, steer
 from ibid.voice.context import Queued, Recalled
@@ -26,7 +26,7 @@ def messages() -> list[dict[str, Any]]:
 
 
 def walt(ctx: Ctx) -> context.Caller:
-    return context.resolve(ctx, call_token(ctx, 1), messages())
+    return context.resolve(ctx, call_token(ctx, 1))
 
 
 def queued(*texts: str) -> list[Queued]:
@@ -114,10 +114,32 @@ async def test_steer_guest_subject_is_public_family(ctx: Ctx, halloran: dict[str
     ctx.conn.execute(
         "INSERT INTO families(id, slug, name, pinecone_ns, public) VALUES(2, 'guestbook', 'Guestbook', 'guestbook', 1)"
     )
-    caller = context.resolve(ctx, None, messages())
-    assert caller.mode == "guest"
+    guest = calltoken.issue_guest(calltoken.derive_key(ctx.secrets.init), int(ctx.clock().timestamp()))
+    caller = context.resolve(ctx, guest)
+    assert caller.mode == "guest" and caller.ref == calltoken.ref(guest)
     ctx.jev.answers.update({"wrap_up": 0.1})
     await steer.run(ctx, caller, messages(), [], None)
     assert ctx.jev.calls[0]["subject"] == ("family", 2)
     assert ctx.jev.calls[0]["state"]["turns"][-1]["speaker"] == "caller"
+
+
+async def test_steer_without_a_call_ref_does_nothing(ctx: Ctx, halloran: dict[str, int]) -> None:
+    caller = context.resolve(ctx, None)
+    assert caller.mode == "guest" and caller.ref is None
+    ctx.jev.answers.update({"wrap_up": 0.9})
+    assert await steer.run(ctx, caller, messages(), [], None) is None
+    assert ctx.jev.calls == []
+    assert ctx.conn.execute("SELECT COUNT(*) FROM kv WHERE key LIKE 'brain.%'").fetchone()[0] == 0
+
+
+async def test_steer_skips_already_asked(ctx: Ctx, halloran: dict[str, int]) -> None:
+    caller = walt(ctx)
+    assert caller.ref is not None
+    db.kv_set(ctx.conn, context.asked_key(caller.ref), json.dumps([100]))
+    ctx.jev.answers.update({"next_question": ("q1", 0.7), "wrap_up": 0.1})
+    note = await steer.run(ctx, caller, messages(), queued("What was your first car?", "Who taught you to swim?"), None)
+    question = ctx.jev.calls[0]["questions"]["next_question"]
+    assert question["criteria"]["q1"] == "Who taught you to swim?" and "q2" not in question["criteria"]
+    assert "already asked" in question["instructions"]
+    assert note is not None and note["next_question"] == "Who taught you to swim?"
 

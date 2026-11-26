@@ -57,3 +57,36 @@ def test_calltoken_ref_is_a_digest_not_the_token() -> None:
     ref = calltoken.ref(token)
     assert ref == hashlib.sha256(token.encode()).hexdigest()
     assert token not in ref
+
+
+def test_guest_token_roundtrip_and_expiry() -> None:
+    token = calltoken.issue_guest(SECRET, NOW)
+    prefix, nonce, expires, sig = token.split(".")
+    assert prefix == "g" and len(nonce) == 32 and int(expires) == NOW + calltoken.GUEST_TTL_S
+    want = hmac.new(SECRET.encode(), f"g.{nonce}.{expires}".encode(), hashlib.sha256).hexdigest()[:32]
+    assert sig == want
+    assert calltoken.verify_guest(SECRET, token, NOW) == nonce
+    assert calltoken.verify_guest(SECRET, token, NOW + calltoken.GUEST_TTL_S - 1) == nonce
+    assert calltoken.verify_guest(SECRET, token, NOW + calltoken.GUEST_TTL_S) is None
+    assert calltoken.verify_guest("other", token, NOW) is None
+    assert calltoken.verify_guest(SECRET, f"g.{nonce}.{int(expires) + 1}.{sig}", NOW) is None
+    assert calltoken.read_guest(SECRET, token) == calltoken.GuestToken(nonce=nonce, expires=int(expires))
+    assert calltoken.issue_guest(SECRET, NOW) != token
+    short = calltoken.issue_guest(SECRET, NOW, ttl_s=60)
+    assert calltoken.verify_guest(SECRET, short, NOW + 60) is None
+    for bad in ("", "g", "g.x.1.y", token + ".x", token.upper(), None, 7):
+        assert calltoken.verify_guest(SECRET, bad, NOW) is None  # type: ignore[arg-type]
+
+
+def test_guest_and_narrator_tokens_not_interchangeable() -> None:
+    guest = calltoken.issue_guest(SECRET, NOW)
+    narrator = calltoken.issue(SECRET, 42, NOW)
+    assert calltoken.verify(SECRET, guest, NOW) is None
+    assert calltoken.read(SECRET, guest) is None
+    assert calltoken.verify_guest(SECRET, narrator, NOW) is None
+    assert calltoken.read_guest(SECRET, narrator) is None
+    nid, expires, sig = narrator.split(".")
+    nonce = nid.rjust(32, "0")
+    assert calltoken.verify_guest(SECRET, f"g.{nonce}.{expires}.{sig}", NOW) is None
+    _, g_nonce, g_expires, g_sig = guest.split(".")
+    assert calltoken.verify(SECRET, f"{int(g_nonce, 16) % 10**18}.{g_expires}.{g_sig}", NOW) is None

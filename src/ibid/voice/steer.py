@@ -1,13 +1,15 @@
+import asyncio
 import json
 import logging
+import sqlite3
 from typing import Any
 
 from pydantic import BaseModel
 
-from ibid import db, familyfile, jobs
+from ibid import db, dbwriter, familyfile, jobs
 from ibid.context import Ctx
 from ibid.providers.jev import ChoiceResult, NoulResult
-from ibid.voice.context import Caller, Queued, Recalled, spoken_turns, steer_key
+from ibid.voice.context import Caller, Queued, Recalled, asked_ids, spoken_turns, steer_key, user_turns
 
 log = logging.getLogger(__name__)
 
@@ -18,12 +20,13 @@ MAX_CANDIDATES = 5
 MAX_FOLLOWUPS = 2
 STATE_TURNS = 6
 MAX_QUESTION_CHARS = 200
+STEER_TIMEOUT_S = 20.0
 
 NEXT_INSTRUCTIONS = (
     "An interviewer is recording a family elder's life stories by phone. Which question should the interviewer "
     "steer toward next? Prefer questions the family asked for, and a question that fits what the narrator is "
-    "talking about now. Choose 'stay' when the narrator is in the middle of a story or the conversation should "
-    "simply follow them."
+    "talking about now. Never choose a question the interviewer already asked in these turns. Choose 'stay' "
+    "when the narrator is in the middle of a story or the conversation should simply follow them."
 )
 STAY_CRITERION = "Do not steer yet: keep following what the narrator is telling now."
 WRAP_UP_QUESTION = "Does the narrator sound tired or ready to end?"
@@ -99,19 +102,24 @@ async def _candidates(
 async def run(
     ctx: Ctx, caller: Caller, messages: list[dict[str, Any]], queued: list[Queued], best: Recalled | None
 ) -> dict[str, Any] | None:
-    """Pick the next question and judge wrap-up for the following turn; never raises."""
+    """Pick the next question and judge wrap-up for the following turn, within STEER_TIMEOUT_S; never raises.
+
+    A call without a ref (a guest with no token) keeps no state, so there is nothing to steer."""
+    if caller.ref is None:
+        return None
     try:
-        return await _run(ctx, caller, messages, queued, best)
+        return await asyncio.wait_for(_run(ctx, caller, caller.ref, messages, queued, best), STEER_TIMEOUT_S)
     except Exception as exc:
         log.warning("steer skipped for this turn: %s", jobs.describe(exc))
         return None
 
 
 async def _run(
-    ctx: Ctx, caller: Caller, messages: list[dict[str, Any]], queued: list[Queued], best: Recalled | None
+    ctx: Ctx, caller: Caller, ref: str, messages: list[dict[str, Any]], queued: list[Queued], best: Recalled | None
 ) -> dict[str, Any]:
     turns = last_turns(caller, messages)
-    options = await _candidates(ctx, queued, best, turns)
+    asked = asked_ids(ctx.conn, ref)
+    options = await _candidates(ctx, [q for q in queued if not set(q.ids) & asked], best, turns)
     labels = {f"q{i}": option for i, option in enumerate(options, start=1)}
     questions: dict[str, dict[str, Any]] = {}
     if labels:
@@ -125,7 +133,7 @@ async def _run(
     wrap = answers.get(WRAP_UP)
     if not isinstance(wrap, NoulResult):
         raise TypeError("wrap_up answer is not a noul result")
-    ctx.jev.record_action(wrap.decision_id, "auto" if wrap.p >= ctx.thresholds.wrap_up else "skip")
+    actions = [(wrap.decision_id, "auto" if wrap.p >= ctx.thresholds.wrap_up else "skip")]
     note: dict[str, Any] = {
         "next_question": None,
         "question_ids": [],
@@ -133,15 +141,20 @@ async def _run(
         "choice_p": None,
         "wrap_up_p": wrap.p,
         "decisions": [wrap.decision_id],
-        "user_turns": sum(1 for role, _ in spoken_turns(messages) if role == "user"),
+        "user_turns": user_turns(messages),
     }
     choice = answers.get(NEXT_QUESTION)
     if isinstance(choice, ChoiceResult):
         picked = labels.get(choice.label)
-        ctx.jev.record_action(choice.decision_id, "auto" if picked is not None else "skip")
+        actions.insert(0, (choice.decision_id, "auto" if picked is not None else "skip"))
         note.update(choice=choice.label, choice_p=choice.probabilities.get(choice.label))
         note["decisions"].insert(0, choice.decision_id)
         if picked is not None:
             note["next_question"], note["question_ids"] = picked[0], list(picked[1])
-    db.kv_set(ctx.conn, steer_key(caller.ref), json.dumps(note))
+
+    def record(conn: sqlite3.Connection) -> None:
+        conn.executemany("UPDATE decisions SET action=? WHERE id=?", [(a, d) for d, a in actions])
+        db.kv_set(conn, steer_key(ref), json.dumps(note))
+
+    await dbwriter.write(ctx.writer, ctx.conn, record)
     return note

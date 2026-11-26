@@ -472,6 +472,24 @@ async def test_ingest_parks_expired_token_at_call_time(
     assert count(ctx.conn, "narrators", "relation='guest'") == 0
 
 
+async def test_ingest_cleans_guest_steer_keys(ctx: Ctx, halloran: dict[str, int], clock: FakeClock) -> None:
+    add_public_family(ctx)
+    key = calltoken.derive_key(ctx.secrets.init)
+    guest = calltoken.issue_guest(key, int(clock.now.timestamp()))
+    other = calltoken.issue_guest(key, int(clock.now.timestamp()))
+    for token in (guest, other):
+        ref = calltoken.ref(token)
+        db.kv_set(ctx.conn, f"brain.steer:{ref}", '{"next_question": null}')
+        db.kv_set(ctx.conn, f"brain.asked:{ref}", "[]")
+    narrator = await ingest_barn(ctx, "conv_guest", {"ibid_call": guest})
+    assert (narrator["relation"], narrator["family_id"]) == ("guest", 2)
+    gone = calltoken.ref(guest)
+    assert db.kv_get(ctx.conn, f"brain.steer:{gone}") is None
+    assert db.kv_get(ctx.conn, f"brain.asked:{gone}") is None
+    kept = calltoken.ref(other)
+    assert db.kv_get(ctx.conn, f"brain.steer:{kept}") is not None
+
+
 @pytest.mark.parametrize("variant", ["no_start_time", "unknown_narrator"])
 async def test_ingest_parks_signed_token_it_cannot_use(
     ctx: Ctx, halloran: dict[str, int], clock: FakeClock, variant: str

@@ -260,3 +260,15 @@ async def test_stream_caller_error_propagates_unchanged(
             raise exc
     rows = conn.execute("SELECT status FROM gateway_log").fetchall()
     assert [r["status"] for r in rows] == [200]
+
+
+@respx.mock
+async def test_log_sink_takes_rows_off_the_connection(conn: sqlite3.Connection) -> None:
+    rows: list[tuple] = []
+    respx.get(f"{BOX}/x").respond(200)
+    async with GatewayClient(conn=conn, ids={"box": "cid1"}, log_sink=rows.append) as gw:
+        await gw.request("box", "get", "/x?q=secret")
+    assert len(rows) == 1
+    provider, method, path, status, ms = rows[0]
+    assert (provider, method, path, status) == ("box", "GET", "/x", 200) and ms >= 0
+    assert conn.execute("SELECT COUNT(*) FROM gateway_log").fetchone()[0] == 0
