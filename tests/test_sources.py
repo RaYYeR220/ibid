@@ -1,0 +1,352 @@
+from typing import Any
+
+import httpx
+import pytest
+import respx
+
+from ibid.models import Claim
+from ibid.providers.apify import ApifyRunFailed
+from ibid.sources import LOOKUPS, Found, SourceDeps, SourceError, newspapers, places, prices, weather, web
+
+GEOCODE = "https://geocoding-api.open-meteo.com/v1/search"
+ARCHIVE = "https://archive-api.open-meteo.com/v1/archive"
+LOC = "https://www.loc.gov/collections/chronicling-america/"
+
+STROUDSBURG_GEO = {
+    "results": [
+        {
+            "id": 5211303,
+            "name": "Stroudsburg",
+            "latitude": 40.98686,
+            "longitude": -75.19463,
+            "country_code": "US",
+            "admin1": "Pennsylvania",
+        }
+    ]
+}
+STROUDSBURG_1955 = {
+    "latitude": 40.99,
+    "longitude": -75.2,
+    "generationtime_ms": 0.4,
+    "utc_offset_seconds": -14400,
+    "timezone": "America/New_York",
+    "daily_units": {
+        "time": "iso8601",
+        "precipitation_sum": "mm",
+        "snowfall_sum": "cm",
+        "temperature_2m_max": "°C",
+        "temperature_2m_min": "°C",
+    },
+    "daily": {
+        "time": ["1955-08-17", "1955-08-18", "1955-08-19"],
+        "precipitation_sum": [0.1, 80.1, 12.4],
+        "snowfall_sum": [0.0, 0.0, 0.0],
+        "temperature_2m_max": [27.5, 22.1, 20.3],
+        "temperature_2m_min": [17.2, 17.9, 16.0],
+    },
+}
+
+
+def claim(text: str = "claim", **kw: Any) -> Claim:
+    return Claim(id=1, story_id=1, text=text, **kw)
+
+
+class FakeApify:
+    def __init__(self, items: list[dict[str, Any]] | None = None, exc: Exception | None = None) -> None:
+        self.items = items or []
+        self.exc = exc
+        self.calls: list[tuple[str, dict[str, Any]]] = []
+
+    async def run(self, actor: str, input: dict[str, Any], **kw: Any) -> list[dict[str, Any]]:
+        self.calls.append((actor, input))
+        if self.exc:
+            raise self.exc
+        return self.items
+
+
+@pytest.fixture
+async def http():
+    async with httpx.AsyncClient() as c:
+        yield c
+
+
+def deps(http: httpx.AsyncClient, apify: FakeApify | None = None, cc: str | None = "US") -> SourceDeps:
+    return SourceDeps(http=http, apify=apify, country_code=cc)  # type: ignore[arg-type]
+
+
+def test_lookups_registry() -> None:
+    assert set(LOOKUPS) == {"weather", "newspaper", "web", "place", "price"}
+    assert LOOKUPS["weather"] is weather.lookup
+
+
+# weather
+
+
+@respx.mock
+async def test_weather_excerpt_numbers(http: httpx.AsyncClient) -> None:
+    geo = respx.get(GEOCODE).mock(return_value=httpx.Response(200, json=STROUDSBURG_GEO))
+    arch = respx.get(ARCHIVE).mock(return_value=httpx.Response(200, json=STROUDSBURG_1955))
+    out = await weather.lookup(claim(when_text="1955-08-18", where_text="Stroudsburg, PA"), deps(http))
+    assert len(out) == 1
+    f = out[0]
+    assert isinstance(f, Found)
+    assert f.source == "era5"
+    assert f.title == "ERA5 reanalysis (Open-Meteo archive)"
+    assert f.published == "1955-08-17"
+    assert "1955-08-18: precipitation 80.1 mm, snowfall 0.0 cm, max 22.1 °C, min 17.9 °C" in f.excerpt
+    assert "Stroudsburg" in f.excerpt and "40.9869" in f.excerpt
+    assert f.raw == STROUDSBURG_1955
+    assert f.url == str(arch.calls[0].request.url)
+    assert f.url.startswith(ARCHIVE) and "start_date=1955-08-17" in f.url
+    q = geo.calls[0].request.url.params
+    assert q["name"] == "Stroudsburg" and q["countryCode"] == "US" and q["count"] == "1"
+    aq = arch.calls[0].request.url.params
+    assert aq["daily"] == "precipitation_sum,snowfall_sum,temperature_2m_max,temperature_2m_min"
+    assert aq["timezone"] == "auto" and aq["end_date"] == "1955-08-19"
+
+
+@respx.mock
+async def test_weather_no_geocode_match_returns_empty(http: httpx.AsyncClient) -> None:
+    respx.get(GEOCODE).mock(return_value=httpx.Response(200, json={"generationtime_ms": 0.2}))
+    arch = respx.get(ARCHIVE).mock(return_value=httpx.Response(200, json=STROUDSBURG_1955))
+    assert await weather.lookup(claim(when_text="1955-08-18", where_text="Nowhereville"), deps(http)) == []
+    assert not arch.called
+
+
+@respx.mock
+async def test_weather_vague_date_or_no_place_returns_empty(http: httpx.AsyncClient) -> None:
+    g = respx.get(GEOCODE).mock(return_value=httpx.Response(200, json=STROUDSBURG_GEO))
+    assert await weather.lookup(claim(when_text="1955", where_text="Stroudsburg"), deps(http)) == []
+    assert await weather.lookup(claim(when_text="1955-08-18", where_text=None), deps(http)) == []
+    assert not g.called
+
+
+@respx.mock
+async def test_weather_month_summary(http: httpx.AsyncClient) -> None:
+    days = [f"1971-11-{d:02d}" for d in range(1, 31)]
+    precip = [1.0] * 30
+    precip[9] = 25.0
+    snow = [0.0] * 30
+    snow[24] = 30.5
+    body = {
+        "latitude": 41.0,
+        "longitude": -75.2,
+        "daily": {
+            "time": days,
+            "precipitation_sum": precip,
+            "snowfall_sum": snow,
+            "temperature_2m_max": [5.0] * 30,
+            "temperature_2m_min": [-1.0] * 30,
+        },
+    }
+    respx.get(GEOCODE).mock(return_value=httpx.Response(200, json=STROUDSBURG_GEO))
+    respx.get(ARCHIVE).mock(return_value=httpx.Response(200, json=body))
+    out = await weather.lookup(claim(when_text="1971-11", where_text="Stroudsburg, PA"), deps(http))
+    ex = out[0].excerpt
+    assert "total precipitation 54.0 mm" in ex
+    assert "total snowfall 30.5 cm" in ex
+    assert "wettest day 1971-11-10 (25.0 mm)" in ex
+    assert "snowiest day 1971-11-25 (30.5 cm)" in ex
+    assert "1971-11-02:" not in ex
+
+
+@respx.mock
+async def test_weather_no_country_code_and_http_error(http: httpx.AsyncClient) -> None:
+    geo = respx.get(GEOCODE).mock(return_value=httpx.Response(200, json=STROUDSBURG_GEO))
+    respx.get(ARCHIVE).mock(return_value=httpx.Response(429, text="slow down"))
+    with pytest.raises(SourceError) as ei:
+        await weather.lookup(claim(when_text="1955-08-18", where_text="Stroudsburg"), deps(http, cc=None))
+    assert ei.value.source == "era5" and ei.value.status == 429
+    assert "countryCode" not in geo.calls[0].request.url.params
+
+
+# newspapers
+
+LOC_JSON = {
+    "results": [
+        {
+            "url": "https://www.loc.gov/item/sn1/1955-08-19/ed-1/",
+            "title": "The Daily Record",
+            "date": "1955-08-19",
+            "description": ["Flood waters rose along the Brodhead creek."],
+            "image_url": ["https://tile.loc.gov/a.jpg", "https://tile.loc.gov/b.jpg"],
+        },
+        {"id": "https://www.loc.gov/item/sn2/", "title": "Another", "date": "1955-08-20", "snippet": "snip"},
+    ]
+}
+
+
+@respx.mock
+async def test_newspapers_after_1963_empty(http: httpx.AsyncClient) -> None:
+    r = respx.get(LOC).mock(return_value=httpx.Response(200, json=LOC_JSON))
+    assert await newspapers.lookup(claim("snow in town", when_text="1971-11-25"), deps(http)) == []
+    assert await newspapers.lookup(claim("snow in town", when_text="1971"), deps(http)) == []
+    assert not r.called
+
+
+@respx.mock
+async def test_newspapers_maps_results(http: httpx.AsyncClient) -> None:
+    r = respx.get(LOC).mock(return_value=httpx.Response(200, json=LOC_JSON))
+    out = await newspapers.lookup(
+        claim("The flood hit Stroudsburg in the summer", when_text="1955-08-18"), deps(http)
+    )
+    assert [f.source for f in out] == ["loc", "loc"]
+    assert out[0].url == "https://www.loc.gov/item/sn1/1955-08-19/ed-1/"
+    assert out[0].published == "1955-08-19"
+    assert out[0].excerpt == "Flood waters rose along the Brodhead creek."
+    assert out[0].image_url == "https://tile.loc.gov/a.jpg"
+    assert out[1].url == "https://www.loc.gov/item/sn2/" and out[1].excerpt == "snip"
+    assert out[1].image_url is None
+    p = r.calls[0].request.url.params
+    assert p["dates"] == "1955/1955" and p["fo"] == "json" and p["c"] == "5"
+    assert p["q"] == "flood hit Stroudsburg summer"
+
+
+@respx.mock
+async def test_newspapers_cloudflare_falls_back_to_apify(http: httpx.AsyncClient) -> None:
+    respx.get(LOC).mock(return_value=httpx.Response(403, html="<html>Just a moment</html>"))
+    ap = FakeApify([{"markdown": "x" * 2000, "metadata": {"url": "u"}}])
+    out = await newspapers.lookup(claim("The flood hit Stroudsburg", when_text="1955-08-18"), deps(http, ap))
+    assert len(out) == 1
+    f = out[0]
+    assert f.source == "loc" and f.image_url is None and f.published is None
+    assert f.title == "Chronicling America search: flood hit Stroudsburg"
+    assert len(f.excerpt) == 1200
+    actor, inp = ap.calls[0]
+    assert actor == "apify/rag-web-browser" and inp["maxResults"] == 1
+    assert inp["query"].startswith(LOC) and "fo=json" not in inp["query"]
+    assert "dates=1955%2F1955" in inp["query"] or "dates=1955/1955" in inp["query"]
+    assert f.url == inp["query"]
+
+
+@respx.mock
+async def test_newspapers_html_200_falls_back(http: httpx.AsyncClient) -> None:
+    respx.get(LOC).mock(
+        return_value=httpx.Response(200, html="<html>challenge</html>", headers={"content-type": "text/html"})
+    )
+    ap = FakeApify([{"markdown": "page"}])
+    out = await newspapers.lookup(claim("flood", when_text="1955-08-18"), deps(http, ap))
+    assert out[0].excerpt == "page"
+
+
+@respx.mock
+async def test_newspapers_no_apify_raises_when_blocked(http: httpx.AsyncClient) -> None:
+    respx.get(LOC).mock(return_value=httpx.Response(403, html="<html>blocked</html>"))
+    with pytest.raises(SourceError) as ei:
+        await newspapers.lookup(claim("flood", when_text="1955-08-18"), deps(http))
+    assert ei.value.source == "loc" and ei.value.status == 403
+    assert "blocked and no fallback" in str(ei.value)
+
+
+@respx.mock
+async def test_newspapers_other_http_error_raises(http: httpx.AsyncClient) -> None:
+    respx.get(LOC).mock(return_value=httpx.Response(500, text="boom"))
+    with pytest.raises(SourceError) as ei:
+        await newspapers.lookup(claim("flood", when_text="1955-08-18"), deps(http, FakeApify()))
+    assert ei.value.status == 500
+
+
+# web
+
+
+async def test_web_maps_apify_items(http: httpx.AsyncClient) -> None:
+    ap = FakeApify(
+        [
+            {"metadata": {"url": "https://a.example/1", "title": "A"}, "markdown": "a" * 1500},
+            {"metadata": {"url": "https://b.example/2", "title": "B"}, "markdown": "bee"},
+            {"metadata": {"title": "no url"}, "markdown": "skip me"},
+        ]
+    )
+    out = await web.lookup(claim("Elvis played the Stroudsburg fair"), deps(http, ap))
+    assert ap.calls == [("apify/rag-web-browser", {"query": "Elvis played the Stroudsburg fair", "maxResults": 3})]
+    assert [(f.source, f.url, f.title, f.published, f.image_url) for f in out] == [
+        ("web", "https://a.example/1", "A", None, None),
+        ("web", "https://b.example/2", "B", None, None),
+    ]
+    assert len(out[0].excerpt) == 1200 and out[1].excerpt == "bee"
+
+
+async def test_web_failures_raise(http: httpx.AsyncClient) -> None:
+    with pytest.raises(SourceError):
+        await web.lookup(claim("x"), deps(http))
+    with pytest.raises(SourceError):
+        await web.lookup(claim("x"), deps(http, FakeApify(exc=ApifyRunFailed("FAILED", "r1"))))
+
+
+# places
+
+
+async def test_places_maps_item(http: httpx.AsyncClient) -> None:
+    ap = FakeApify(
+        [{"url": "https://maps.google.com/?cid=1", "title": "Dairy Queen", "address": "1 Main St, Stroudsburg, PA"}]
+    )
+    out = await places.lookup(claim(where_text="Dairy Queen Stroudsburg"), deps(http, ap))
+    assert ap.calls == [
+        (
+            "compass/crawler-google-places",
+            {"searchStringsArray": ["Dairy Queen Stroudsburg"], "maxCrawledPlacesPerSearch": 1, "language": "en"},
+        )
+    ]
+    f = out[0]
+    assert f.source == "places" and f.url == "https://maps.google.com/?cid=1" and f.title == "Dairy Queen"
+    assert f.excerpt == "Dairy Queen — 1 Main St, Stroudsburg, PA — open"
+
+
+async def test_places_status_closed(http: httpx.AsyncClient) -> None:
+    base = {"url": "u", "title": "T", "address": "A"}
+    out = await places.lookup(claim(where_text="T"), deps(http, FakeApify([{**base, "permanentlyClosed": True}])))
+    assert out[0].excerpt == "T — A — permanently closed"
+    out = await places.lookup(claim(where_text="T"), deps(http, FakeApify([{**base, "temporarilyClosed": True}])))
+    assert out[0].excerpt == "T — A — temporarily closed"
+
+
+async def test_places_no_where_or_no_apify(http: httpx.AsyncClient) -> None:
+    assert await places.lookup(claim(where_text=None), deps(http, FakeApify())) == []
+    assert await places.lookup(claim(where_text="T"), deps(http, FakeApify([]))) == []
+    with pytest.raises(SourceError):
+        await places.lookup(claim(where_text="T"), deps(http))
+
+
+# prices
+
+
+async def test_prices_inflation(http: httpx.AsyncClient) -> None:
+    out = await prices.lookup(claim("A Coke cost 25¢", when_text="1960"), deps(http))
+    f = out[0]
+    assert f.source == "bls_cpi" and f.url == "https://fred.stlouisfed.org/series/CPIAUCNS"
+    assert f.title == "CPI-U annual average (BLS)" and f.published == "1960"
+    assert f.excerpt.startswith("$0.25 in 1960 ≈ $2.")
+    assert f.excerpt.endswith("in 2025 dollars (CPI-U annual averages)")
+    value = float(f.excerpt.split("≈ $")[1].split(" ")[0])
+    assert 2.50 < value < 3.00
+
+
+@pytest.mark.parametrize(
+    ("text", "when", "amount"),
+    [
+        ("gas was $4 a gallon", "1980", 4.0),
+        ("it cost $4.50", "1980", 4.5),
+        ("a loaf was 25 cents in 1965", None, 0.25),
+        ("candy was 5¢ in 1965", None, 0.05),
+        ("a quarter bought a movie in 1955", None, 0.25),
+        ("a dime in 1955", None, 0.10),
+        ("a nickel in 1955", None, 0.05),
+        ("a penny in 1955", None, 0.01),
+        ("a dollar in 1955", None, 1.0),
+    ],
+)
+async def test_prices_parses_amounts(http: httpx.AsyncClient, text: str, when: str | None, amount: float) -> None:
+    out = await prices.lookup(claim(text, when_text=when), deps(http))
+    assert out[0].raw["amount"] == amount
+
+
+async def test_prices_missing_pieces_empty(http: httpx.AsyncClient) -> None:
+    assert await prices.lookup(claim("it was cheap", when_text="1960"), deps(http)) == []
+    assert await prices.lookup(claim("it cost $4"), deps(http)) == []
+    assert await prices.lookup(claim("it cost $4", when_text="1850"), deps(http)) == []
+
+
+def test_cpi_table_complete() -> None:
+    t = prices.load_cpi()
+    assert sorted(t) == list(range(1913, 2026))
+    assert abs(t[1960] - 29.58) < 0.01
