@@ -4,14 +4,22 @@ import re
 import sqlite3
 from dataclasses import asdict
 
-from ibid import calltoken, db, jobs
+from ibid import calltoken, db, familyfile, jobs
 from ibid.context import Ctx
 from ibid.db import transaction
 from ibid.gateway import GatewayError
 from ibid.models import Family, Narrator
 from ibid.pipeline import claims, memory, privacy, retell, route, segment, verify
 from ibid.pipeline.memory import Candidate
-from ibid.pipeline.rows import load_claim, load_family, load_narrator, load_story, survivor, teller_name
+from ibid.pipeline.rows import (
+    load_claim,
+    load_family,
+    load_narrator,
+    load_story,
+    phone_key,
+    survivor,
+    teller_name,
+)
 from ibid.pipeline.segment import StoryUnit
 from ibid.providers.elevenlabs import Conversation
 
@@ -19,10 +27,12 @@ log = logging.getLogger(__name__)
 
 INGESTING = "ingesting"
 INGESTED = "ingested"
+PARKED = "parked"
 NOT_READY = frozenset({"initiated", "in-progress", "processing"})
 FINISHED = frozenset({"done", "failed"})
 GUEST_NAME = "Guest"
-GUEST_RELATION = "guest"
+GUEST_RELATION = familyfile.GUEST_RELATION
+HOUSEHOLD_RELATION = familyfile.HOUSEHOLD_RELATION
 EARLIER_TELLINGS = 5
 PHONE_DIRECTIONS = ("inbound", "outbound")
 CALL_TOKEN_VAR = "ibid_call"
@@ -35,16 +45,20 @@ class ConversationNotReady(Exception):
     pass
 
 
+class CallParked(Exception):
+    """The caller could belong to more than one family; nobody's archive gets the call."""
+
+
+def parked_key(conv_id: str) -> str:
+    return f"call.parked:{conv_id}"
+
+
 def _units_key(call_id: int) -> str:
     return f"ingest.units:{call_id}"
 
 
 def _unit_key(call_id: int, index: int) -> str:
     return f"ingest.unit:{call_id}:{index}"
-
-
-def _phone(number: str | None) -> str:
-    return re.sub(r"[^\d+]", "", number or "")
 
 
 def _direction(conv: Conversation) -> str:
@@ -54,10 +68,27 @@ def _direction(conv: Conversation) -> str:
     return given if isinstance(given, str) and given in PHONE_DIRECTIONS else "inbound"
 
 
+def _household(conn: sqlite3.Connection, family_id: int) -> int:
+    """The narrator standing for a family's shared line (several narrators, one number)."""
+    row = conn.execute(
+        "SELECT id FROM narrators WHERE family_id=? AND relation=? ORDER BY id LIMIT 1", (family_id, HOUSEHOLD_RELATION)
+    ).fetchone()
+    if row is not None:
+        return int(row[0])
+    name = conn.execute("SELECT name FROM families WHERE id=?", (family_id,)).fetchone()[0]
+    cur = conn.execute(
+        "INSERT INTO narrators(family_id, name, relation) VALUES(?,?,?)",
+        (family_id, f"{name} household", HOUSEHOLD_RELATION),
+    )
+    return int(cur.lastrowid or 0)
+
+
 def _resolve_narrator(conn: sqlite3.Connection, conv: Conversation, secret: str, now: int) -> int:
     """Signed call token, else caller ID on a phone call, else a guest of the public family.
 
     Plain dynamic variables are client-controlled on browser calls, so only a token Ibid signed counts.
+    A number shared inside one family maps to that family's household narrator; a number held in
+    several families raises CallParked.
     """
     token = conv.dynamic_vars.get(CALL_TOKEN_VAR)
     if token is not None:
@@ -65,13 +96,19 @@ def _resolve_narrator(conn: sqlite3.Connection, conv: Conversation, secret: str,
         if nid is not None and conn.execute("SELECT 1 FROM narrators WHERE id=?", (nid,)).fetchone():
             return nid
         log.warning("ignoring a call token that did not verify")
-    phone = _phone(conv.caller)
+    phone = phone_key(conv.caller)
     if phone:
-        for r in conn.execute(
-            "SELECT id, phone_e164 FROM narrators WHERE phone_e164 IS NOT NULL ORDER BY id"
-        ):
-            if _phone(r["phone_e164"]) == phone:
-                return int(r["id"])
+        rows = conn.execute(
+            "SELECT id, family_id, phone_e164 FROM narrators WHERE phone_e164 IS NOT NULL ORDER BY id"
+        ).fetchall()
+        matches = [(int(r["id"]), int(r["family_id"])) for r in rows if phone_key(r["phone_e164"]) == phone]
+        families = {family_id for _, family_id in matches}
+        if len(matches) == 1:
+            return matches[0][0]
+        if len(families) == 1:
+            return _household(conn, families.pop())
+        if families:
+            raise CallParked(f"the caller's number belongs to narrators in {len(families)} families")
     family = conn.execute("SELECT id FROM families WHERE public=1 ORDER BY id LIMIT 1").fetchone()
     if family is None:
         raise LookupError("no public family to receive a guest call")
@@ -106,26 +143,53 @@ def _open_call(
     existing: sqlite3.Row | None,
     transcript_path: str,
     audio_path: str | None,
-) -> int:
+) -> tuple[int, bool]:
+    """The call row, and whether the call was parked instead of being given to a narrator."""
     conn = ctx.conn
     with transaction(conn):
         if existing is not None and existing["narrator_id"] is not None:
             narrator_id = int(existing["narrator_id"])
         else:
             now = int(ctx.clock().timestamp())
-            narrator_id = _resolve_narrator(conn, conv, ctx.secrets.init, now)
+            try:
+                narrator_id = _resolve_narrator(conn, conv, ctx.secrets.init, now)
+            except CallParked as exc:
+                db.kv_set(conn, parked_key(conv_id), str(exc))
+                return _park(conn, conv_id, conv, existing, transcript_path, audio_path), True
         if existing is None:
             cur = conn.execute(
                 "INSERT INTO calls(narrator_id, el_conversation_id, direction, status, transcript_path, audio_path) "
                 "VALUES(?,?,?,?,?,?)",
                 (narrator_id, conv_id, _direction(conv), INGESTING, transcript_path, audio_path),
             )
-            return int(cur.lastrowid or 0)
+            return int(cur.lastrowid or 0), False
         conn.execute(
             "UPDATE calls SET narrator_id=?, status=?, transcript_path=?, audio_path=? WHERE id=?",
             (narrator_id, INGESTING, transcript_path, audio_path, existing["id"]),
         )
-        return int(existing["id"])
+        return int(existing["id"]), False
+
+
+def _park(
+    conn: sqlite3.Connection,
+    conv_id: str,
+    conv: Conversation,
+    existing: sqlite3.Row | None,
+    transcript_path: str,
+    audio_path: str | None,
+) -> int:
+    if existing is None:
+        cur = conn.execute(
+            "INSERT INTO calls(narrator_id, el_conversation_id, direction, status, transcript_path, audio_path) "
+            "VALUES(NULL,?,?,?,?,?)",
+            (conv_id, _direction(conv), PARKED, transcript_path, audio_path),
+        )
+        return int(cur.lastrowid or 0)
+    conn.execute(
+        "UPDATE calls SET narrator_id=NULL, status=?, transcript_path=?, audio_path=? WHERE id=?",
+        (PARKED, transcript_path, audio_path, existing["id"]),
+    )
+    return int(existing["id"])
 
 
 def _call_narrator(conn: sqlite3.Connection, call_id: int) -> Narrator:
@@ -175,7 +239,7 @@ async def ingest_conversation(ctx: Ctx, conv_id: str) -> int:
         raise ValueError(f"refusing unsafe conversation id {conv_id!r}")
     conn = ctx.conn
     row = conn.execute("SELECT * FROM calls WHERE el_conversation_id=?", (conv_id,)).fetchone()
-    if row is not None and row["status"] == INGESTED:
+    if row is not None and row["status"] in (INGESTED, PARKED):
         return int(row["id"])
     resuming = row is not None and row["status"] == INGESTING
     units = _saved_units(conn, int(row["id"])) if resuming else None
@@ -187,7 +251,10 @@ async def ingest_conversation(ctx: Ctx, conv_id: str) -> int:
         if resuming:
             call_id = int(row["id"])
         else:
-            call_id = _open_call(ctx, conv_id, conv, row, transcript_path, audio_path)
+            call_id, parked = _open_call(ctx, conv_id, conv, row, transcript_path, audio_path)
+            if parked:
+                log.warning("call %s parked: %s", conv_id, db.kv_get(conn, parked_key(conv_id)))
+                return call_id
             await ctx.checkpoint(f"before:ingest:{call_id}")
         units = await segment.split(
             ctx.ollama, ctx.settings.models.extract, conv.transcript, _call_narrator(conn, call_id)
@@ -375,7 +442,7 @@ async def research(ctx: Ctx, claim_id: int) -> None:
 
 def _seen(conn: sqlite3.Connection, conv_id: str) -> bool:
     if conn.execute(
-        "SELECT 1 FROM calls WHERE el_conversation_id=? AND status=?", (conv_id, INGESTED)
+        "SELECT 1 FROM calls WHERE el_conversation_id=? AND status IN (?, ?)", (conv_id, INGESTED, PARKED)
     ).fetchone():
         return True
     return (

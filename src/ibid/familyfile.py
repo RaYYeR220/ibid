@@ -1,7 +1,7 @@
 """The family's own files in Box: family.md, questions.md and review.md (parse and render)."""
 
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, field, replace
 from typing import Literal
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
@@ -14,6 +14,12 @@ DAYS = {
 }
 NAME_STOP = set("()[]{}<>@+#|") | set("0123456789")
 SEPARATORS = " \t—–-,;:"
+MAX_NAME_CHARS = 40
+MAX_NAME_WORDS = 4
+MAX_RELATION_CHARS = 30
+GUEST_RELATION = "guest"
+HOUSEHOLD_RELATION = "household"
+RESERVED_RELATIONS = frozenset({GUEST_RELATION, HOUSEHOLD_RELATION})
 PHONE_CHARS = re.compile(r"^\+?[\d\s().\-]+$")
 
 _BULLET = re.compile(r"^\s*[-*+]\s+(?P<body>.*?)\s*$")
@@ -51,6 +57,7 @@ class NarratorLine:
     tz: str | None
     call_day: int | None
     call_hour: int | None
+    line: str = field(default="", compare=False)
 
 
 @dataclass(frozen=True)
@@ -168,6 +175,8 @@ def _narrator(body: str) -> NarratorLine | None:
     name = head[:end].strip().rstrip(SEPARATORS).strip()
     if not name or not any(c.isalpha() for c in name):
         return None
+    if len(name) > MAX_NAME_CHARS or len(name.split()) > MAX_NAME_WORDS:
+        return None
     rest = head[end:].strip()
     relation = None
     if rest.startswith("("):
@@ -175,6 +184,8 @@ def _narrator(body: str) -> NarratorLine | None:
         inner = rest[1:close] if close > 0 else ""
         if close > 0 and not any(c.isdigit() for c in inner):
             relation = flat(inner) or None
+            if relation and (len(relation) > MAX_RELATION_CHARS or relation.casefold() in RESERVED_RELATIONS):
+                return None
             rest = rest[close + 1 :].strip()
     rest = rest.strip(SEPARATORS)
     phone = None
@@ -202,7 +213,7 @@ def parse_family(text: str) -> FamilyFile:
         if parsed is None:
             unparsed.append(line.strip())
         else:
-            narrators.append(parsed)
+            narrators.append(replace(parsed, line=line.strip()))
     return FamilyFile(narrators, unparsed)
 
 

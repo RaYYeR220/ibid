@@ -1,4 +1,7 @@
-"""Read back what the family changed in their Box folder, act on it, and never overwrite their edits."""
+"""Read back what the family changed in their Box folder, act on it, and never overwrite their edits.
+
+Honest limit: phone numbers in family.md are not OTP-verified; the first family to claim a number keeps it.
+"""
 
 import hashlib
 import json
@@ -19,12 +22,12 @@ from ibid.pipeline import chapter as chapter_md
 from ibid.pipeline import memory, reviews
 from ibid.pipeline.book import is_held
 from ibid.pipeline.publishing import baselines, blocked_key, book_key
-from ibid.pipeline.rows import load_story, survivor
+from ibid.pipeline.rows import load_story, phone_key, survivor
 from ibid.providers.box import BoxConflict, BoxItem
 
 log = logging.getLogger(__name__)
 
-GUEST_RELATION = "guest"
+CLAIMED_ELSEWHERE = "number already belongs to another family"
 NARRATOR_FIELDS = ("relation", "phone_e164", "tz", "call_day", "call_hour")
 _CHAPTER_PATH = re.compile(rf"^{re.escape(chapter_md.CHAPTERS_FOLDER)}/(\d+)-")
 _RENDER_TRAILER = re.compile(r"<!--\s*ibid:story=(\d+)\s+sha=([0-9a-f]{64})\s*-->\s*$")
@@ -51,6 +54,7 @@ class SyncReport:
     changed_files: list[str] = field(default_factory=list)
     narrators_upserted: int = 0
     questions_added: int = 0
+    questions_withdrawn: int = 0
     reviews_resolved: int = 0
     corrections: int = 0
     unparsed_lines: list[str] = field(default_factory=list)
@@ -173,22 +177,57 @@ async def _sync_family(ctx: Ctx, family: Family, folder: FamilyFolder, report: S
         return
     parsed = familyfile.parse_family(got.text)
     with transaction(ctx.conn):
-        report.narrators_upserted += _upsert_narrators(ctx.conn, family, parsed.narrators)
+        changed, rejected = _upsert_narrators(ctx.conn, family, parsed.narrators)
         _track(ctx, path, item.id, item.etag, got.sha1, got.text)
+    report.narrators_upserted += changed
     report.changed_files.append(name)
-    report.unparsed_lines.extend(f"{name}: {line}" for line in parsed.unparsed)
+    report.unparsed_lines.extend(f"{name}: {line}" for line in [*parsed.unparsed, *rejected])
 
 
-def _upsert_narrators(conn: sqlite3.Connection, family: Family, lines: list[NarratorLine]) -> int:
-    """Insert or update by name (case-insensitive); only fields the line gives are written, none removed."""
+def _family_rows(conn: sqlite3.Connection, family: Family) -> list[sqlite3.Row]:
+    """The family's own narrators (not the guest and household stand-ins Ibid creates)."""
+    rows = conn.execute("SELECT * FROM narrators WHERE family_id=? ORDER BY id", (family.id,)).fetchall()
+    return [r for r in rows if str(r["relation"] or "").casefold() not in familyfile.RESERVED_RELATIONS]
+
+
+def _claimed_elsewhere(conn: sqlite3.Connection, family: Family, phone: str) -> bool:
+    rows = conn.execute(
+        "SELECT phone_e164 FROM narrators WHERE family_id != ? AND phone_e164 IS NOT NULL", (family.id,)
+    )
+    return any(phone_key(r[0]) == phone for r in rows)
+
+
+def _upsert_narrators(
+    conn: sqlite3.Connection, family: Family, lines: list[NarratorLine]
+) -> tuple[int, list[str]]:
+    """Insert or update by name (case-insensitive); only fields the line gives are written, none removed.
+
+    A number another family already holds is refused. A line whose number belongs to a narrator of
+    this family whose name is no longer in the file renames that narrator. Returns (rows changed,
+    refused lines).
+    """
     changed = 0
+    refused: list[str] = []
+    names = {line.name.casefold() for line in lines}
     for line in lines:
-        rows = conn.execute(
-            "SELECT * FROM narrators WHERE family_id=? AND COALESCE(relation, '') != ? ORDER BY id",
-            (family.id, GUEST_RELATION),
-        ).fetchall()
+        phone = phone_key(line.phone_e164)
+        if phone and _claimed_elsewhere(conn, family, phone):
+            refused.append(f"{line.line} ({CLAIMED_ELSEWHERE})")
+            continue
+        rows = _family_rows(conn, family)
         row = next((r for r in rows if str(r["name"]).casefold() == line.name.casefold()), None)
         given = {k: getattr(line, k) for k in NARRATOR_FIELDS if getattr(line, k) is not None}
+        if row is None and phone:
+            row = next(
+                (
+                    r
+                    for r in rows
+                    if phone_key(r["phone_e164"]) == phone and str(r["name"]).casefold() not in names
+                ),
+                None,
+            )
+            if row is not None:
+                given = {"name": line.name, **given}
         if row is None:
             cols = ["family_id", "name", *given]
             conn.execute(
@@ -203,22 +242,34 @@ def _upsert_narrators(conn: sqlite3.Connection, family: Family, lines: list[Narr
                 f"UPDATE narrators SET {', '.join(f'{k}=?' for k in diff)} WHERE id=?", (*diff.values(), row["id"])
             )
             changed += 1
-    return changed
+    return changed, refused
 
 
 # questions.md
 
 
-def _askable(conn: sqlite3.Connection, family: Family) -> list[tuple[int, str]]:
-    rows = conn.execute(
-        "SELECT id, name FROM narrators WHERE family_id=? AND COALESCE(relation, '') != ? ORDER BY id",
-        (family.id, GUEST_RELATION),
-    ).fetchall()
-    return [(int(r["id"]), str(r["name"])) for r in rows]
+@dataclass(frozen=True)
+class _Askable:
+    id: int
+    name: str
+    callable: bool
 
 
-def _targets(narrators: list[tuple[int, str]], line: QuestionLine) -> list[int]:
-    return [nid for nid, name in narrators if line.narrator is None or name == line.narrator]
+def _askable(conn: sqlite3.Connection, family: Family) -> list[_Askable]:
+    return [_Askable(int(r["id"]), str(r["name"]), bool(r["phone_e164"])) for r in _family_rows(conn, family)]
+
+
+def _targets(narrators: list[_Askable], line: QuestionLine) -> list[int]:
+    return [n.id for n in narrators if line.narrator is None or n.name == line.narrator]
+
+
+def _expected(narrators: list[_Askable], line: QuestionLine) -> list[int]:
+    """Narrators who must have been asked before a line counts as asked. A family-wide question
+    waits only for narrators Ibid can phone (unless none can be)."""
+    targets = [n for n in narrators if line.narrator is None or n.name == line.narrator]
+    if line.narrator is None and any(n.callable for n in targets):
+        targets = [n for n in targets if n.callable]
+    return [n.id for n in targets]
 
 
 def _matching(conn: sqlite3.Connection, narrator_id: int, norm: str) -> list[sqlite3.Row]:
@@ -226,7 +277,7 @@ def _matching(conn: sqlite3.Connection, narrator_id: int, norm: str) -> list[sql
     return [r for r in rows if familyfile.normalise_question(r["text"]) == norm]
 
 
-def _add_questions(conn: sqlite3.Connection, narrators: list[tuple[int, str]], lines: list[QuestionLine]) -> int:
+def _add_questions(conn: sqlite3.Connection, narrators: list[_Askable], lines: list[QuestionLine]) -> int:
     added = 0
     for line in lines:
         if line.asked:
@@ -237,6 +288,26 @@ def _add_questions(conn: sqlite3.Connection, narrators: list[tuple[int, str]], l
                 conn.execute("INSERT INTO questions(narrator_id, text, source) VALUES(?,?,'family')", (nid, line.text))
                 added += 1
     return added
+
+
+def _withdraw_questions(conn: sqlite3.Connection, narrators: list[_Askable], lines: list[QuestionLine]) -> int:
+    """Drop the family's unasked questions no open line asks any more; asked ones stay as history."""
+    wanted: dict[int, set[str]] = {n.id: set() for n in narrators}
+    for line in lines:
+        if not line.asked:
+            for nid in _targets(narrators, line):
+                wanted[nid].add(familyfile.normalise_question(line.text))
+    dropped = 0
+    for n in narrators:
+        rows = conn.execute(
+            "SELECT id, text FROM questions WHERE narrator_id=? AND source='family' AND asked_call_id IS NULL",
+            (n.id,),
+        ).fetchall()
+        for r in rows:
+            if familyfile.normalise_question(r["text"]) not in wanted[n.id]:
+                conn.execute("DELETE FROM questions WHERE id=?", (r["id"],))
+                dropped += 1
+    return dropped
 
 
 def _marked(conn: sqlite3.Connection, family: Family) -> set[int]:
@@ -267,7 +338,7 @@ def _asked_on(conn: sqlite3.Connection, rows: list[sqlite3.Row], fallback: str) 
 
 
 def _marks(
-    ctx: Ctx, narrators: list[tuple[int, str]], lines: list[QuestionLine], pending: set[int]
+    ctx: Ctx, narrators: list[_Askable], lines: list[QuestionLine], pending: set[int]
 ) -> tuple[dict[int, str], set[int], set[int]]:
     """Lines whose questions were all asked (with the date), their question ids, and pending ids no open line holds."""
     marks: dict[int, str] = {}
@@ -279,10 +350,12 @@ def _marks(
             continue
         norm = familyfile.normalise_question(line.text)
         rows = [r for nid in _targets(narrators, line) for r in _matching(ctx.conn, nid, norm)]
+        expected = set(_expected(narrators, line))
+        must = [r for r in rows if r["narrator_id"] in expected]
         ids = {int(r["id"]) for r in rows}
         covered |= ids
-        if rows and all(r["asked_call_id"] is not None for r in rows):
-            marks[line.index] = _asked_on(ctx.conn, rows, fallback)
+        if must and all(r["asked_call_id"] is not None for r in must):
+            marks[line.index] = _asked_on(ctx.conn, must, fallback)
             marked |= ids
     return marks, marked, pending - covered
 
@@ -302,10 +375,11 @@ async def _sync_questions(ctx: Ctx, family: Family, folder: FamilyFolder, report
     if got is None:
         return
     narrators = _askable(conn, family)
-    lines, unparsed = familyfile.parse_questions(got.text, [n for _, n in narrators])
+    lines, unparsed = familyfile.parse_questions(got.text, [n.name for n in narrators])
     if changed:
         with transaction(conn):
             report.questions_added += _add_questions(conn, narrators, lines)
+            report.questions_withdrawn += _withdraw_questions(conn, narrators, lines)
         report.changed_files.append(name)
         report.unparsed_lines.extend(f"{name}: {line}" for line in unparsed)
     marks, marked, gone = _marks(ctx, narrators, lines, pending)
@@ -343,9 +417,7 @@ async def _sync_reviews(ctx: Ctx, family: Family, folder: FamilyFolder, report: 
         if got is None:
             return
         report.changed_files.append(name)
-        for review_id, answer in familyfile.parse_review(got.text).items():
-            if answer is not None and await reviews.resolve_review(ctx, family, review_id, answer):
-                report.reviews_resolved += 1
+        report.reviews_resolved += await reviews.apply_answers(ctx, family, familyfile.parse_review(got.text))
         _track(ctx, path, item.id, item.etag, got.sha1, got.text)
         current = got.sha1
     desired = familyfile.render_review(reviews.open_reviews(conn, family))

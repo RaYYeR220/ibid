@@ -249,7 +249,7 @@ async def _append(
     earlier = [n.entry for n in notes if n.telling_id not in new_ids]
     since = str(row["synced_at"] or ctx.clock().isoformat())[:10]
     section = chapter_md.added_section(since, parts, earlier, chapter_md.last_footnote_number(text) + 1)
-    md = chapter_md.append_section(text, section)
+    md = chapter_md.unhold(chapter_md.append_section(text, section), story.id)
     out = md.encode("utf-8")
     try:
         item = await ctx.box.upload_version(remote.id, out, if_match_etag=row["etag"])

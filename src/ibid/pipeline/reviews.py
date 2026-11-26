@@ -27,14 +27,83 @@ def reupsert_key(family_id: int) -> str:
     return f"memory.reupsert:{family_id}"
 
 
+def _is_privacy(review: sqlite3.Row) -> bool:
+    return str(review["box_line_key"] or "").startswith("privacy-")
+
+
+def _story_of(conn: sqlite3.Connection, review: sqlite3.Row) -> int:
+    return survivor(conn, int(review["candidate_story_id"])) or int(review["candidate_story_id"])
+
+
+def _review_p(conn: sqlite3.Connection, review: sqlite3.Row) -> float:
+    """p of the decision behind a review, else the p printed in its prompt, else 1.0."""
+    if review["decision_id"] is not None:
+        row = conn.execute("SELECT p FROM decisions WHERE id=?", (review["decision_id"],)).fetchone()
+        if row is not None and row[0] is not None:
+            return float(row[0])
+    m = _PROMPT_P.search(str(review["prompt"]))
+    return float(m.group(1)) if m else 1.0
+
+
+def _open_privacy(conn: sqlite3.Connection, story_id: int) -> list[sqlite3.Row]:
+    rows: list[sqlite3.Row] = conn.execute(
+        "SELECT * FROM reviews WHERE candidate_story_id=? AND status='open' AND box_line_key LIKE 'privacy-%' "
+        "ORDER BY id",
+        (story_id,),
+    ).fetchall()
+    return rows
+
+
 def open_reviews(conn: sqlite3.Connection, family: Family) -> list[tuple[int, str]]:
+    """Open reviews to show the family, at most one privacy question per story (the highest p)."""
     rows = conn.execute(OPEN_REVIEWS + " ORDER BY r.id", (family.id,)).fetchall()
-    return [(int(r["id"]), str(r["prompt"])) for r in rows]
+    best: dict[int, sqlite3.Row] = {}
+    for r in rows:
+        if _is_privacy(r):
+            story = _story_of(conn, r)
+            if story not in best or _review_p(conn, r) > _review_p(conn, best[story]):
+                best[story] = r
+    shown = {int(r["id"]) for r in best.values()}
+    return [(int(r["id"]), str(r["prompt"])) for r in rows if not _is_privacy(r) or int(r["id"]) in shown]
 
 
 def _open_review(conn: sqlite3.Connection, family: Family, review_id: int) -> sqlite3.Row | None:
     row: sqlite3.Row | None = conn.execute(OPEN_REVIEWS + " AND r.id=?", (family.id, review_id)).fetchone()
     return row
+
+
+async def apply_answers(ctx: Ctx, family: Family, answers: dict[int, Answer | None]) -> int:
+    """Apply one read of the family's answers; returns how many reviews were resolved.
+
+    Keep-private answers go first. When the same read says yes and no to privacy questions about
+    one story, yes wins and all of them close as yes.
+    """
+    conn = ctx.conn
+    given: dict[int, Answer] = {}
+    rows: dict[int, sqlite3.Row] = {}
+    for review_id, answer in answers.items():
+        row = _open_review(conn, family, review_id) if answer is not None else None
+        if row is not None and answer is not None:
+            given[review_id], rows[review_id] = answer, row
+    by_story: dict[int, list[int]] = {}
+    for review_id, row in rows.items():
+        if _is_privacy(row):
+            by_story.setdefault(_story_of(conn, row), []).append(review_id)
+    resolved = 0
+    settled: set[int] = set()
+    for ids in by_story.values():
+        if {given[i] for i in ids} == {"yes", "no"}:
+            with transaction(conn):
+                for review_id in ids:
+                    _close(ctx, rows[review_id], "yes", "hold")
+            resolved += len(ids)
+            settled.update(ids)
+    rest = [i for i in rows if i not in settled]
+    rest.sort(key=lambda i: (not (_is_privacy(rows[i]) and given[i] == "yes"), i))
+    for review_id in rest:
+        if await resolve_review(ctx, family, review_id, given[review_id]):
+            resolved += 1
+    return resolved
 
 
 async def resolve_review(ctx: Ctx, family: Family, review_id: int, answer: Answer) -> bool:
@@ -72,24 +141,34 @@ def _close(ctx: Ctx, review: sqlite3.Row, status: str, action: str) -> None:
 
 
 def _release(ctx: Ctx, review: sqlite3.Row) -> None:
-    """The family said the story may go in the book: make it active, research it, write its chapter."""
+    """The family said the story may go in the book: make it active, research it, write its chapter.
+
+    While another privacy question about the same story is still open, only this one closes."""
     conn = ctx.conn
     story_id = survivor(conn, int(review["candidate_story_id"]))
     with transaction(conn):
-        if story_id is not None:
-            conn.execute("UPDATE stories SET status='active' WHERE id=? AND status='private'", (story_id,))
-            claims = [
-                int(r[0])
-                for r in conn.execute(
-                    "SELECT id FROM claims WHERE story_id=? AND status='skipped_private' ORDER BY id", (story_id,)
-                )
-            ]
-            conn.execute(
-                "UPDATE claims SET status='pending' WHERE story_id=? AND status='skipped_private'", (story_id,)
+        if story_id is None:
+            _close(ctx, review, "no", "skip")
+            return
+        others = any(
+            int(r["id"]) != int(review["id"])
+            for sid in {story_id, int(review["candidate_story_id"])}
+            for r in _open_privacy(conn, sid)
+        )
+        if others:
+            _close(ctx, review, "no", "hold")
+            return
+        conn.execute("UPDATE stories SET status='active' WHERE id=? AND status='private'", (story_id,))
+        claims = [
+            int(r[0])
+            for r in conn.execute(
+                "SELECT id FROM claims WHERE story_id=? AND status='skipped_private' ORDER BY id", (story_id,)
             )
-            for claim_id in claims:
-                jobs.enqueue(conn, jobs.RESEARCH, {"claim_id": claim_id}, dedupe_key=f"research:{claim_id}")
-            jobs.enqueue(conn, jobs.CHAPTER, {"story_id": story_id}, dedupe_key=f"chapter:{story_id}")
+        ]
+        conn.execute("UPDATE claims SET status='pending' WHERE story_id=? AND status='skipped_private'", (story_id,))
+        for claim_id in claims:
+            jobs.enqueue(conn, jobs.RESEARCH, {"claim_id": claim_id}, dedupe_key=f"research:{claim_id}")
+        jobs.enqueue(conn, jobs.CHAPTER, {"story_id": story_id}, dedupe_key=f"chapter:{story_id}")
         _close(ctx, review, "no", "auto")
 
 
@@ -135,29 +214,35 @@ async def _merge(ctx: Ctx, family: Family, review: sqlite3.Row) -> bool:
 
 
 def _carry_privacy(conn: sqlite3.Connection, provisional: sqlite3.Row, target: sqlite3.Row) -> None:
-    """Privacy is sticky across a merge: held content keeps the merged story held until the family answers."""
+    """Privacy is sticky across a merge: held content keeps the merged story held until the family answers.
+
+    The open privacy questions of both stories fold into one: the highest p (a tie keeps the
+    surviving story's own); the others are deleted, being unanswered.
+    """
+    target_id = int(target["id"])
     p = privacy.held_p(conn, int(provisional["id"]))
-    title = str(target["title"])
-    for r in conn.execute(
-        "SELECT id, prompt FROM reviews WHERE candidate_story_id=? AND status='open' "
-        "AND box_line_key LIKE 'privacy-%'",
-        (provisional["id"],),
-    ).fetchall():
-        m = _PROMPT_P.search(str(r["prompt"]))
-        prompt = privacy.prompt(title, float(m.group(1))) if m else str(r["prompt"])
-        conn.execute("UPDATE reviews SET candidate_story_id=?, prompt=? WHERE id=?", (target["id"], prompt, r["id"]))
+    asking = [*_open_privacy(conn, target_id), *_open_privacy(conn, int(provisional["id"]))]
+    if asking:
+        keep = max(
+            asking,
+            key=lambda r: (_review_p(conn, r), int(r["candidate_story_id"]) == target_id, -int(r["id"])),
+        )
+        for r in asking:
+            if r["id"] != keep["id"]:
+                conn.execute("DELETE FROM reviews WHERE id=?", (r["id"],))
+        if int(keep["candidate_story_id"]) != target_id:
+            conn.execute(
+                "UPDATE reviews SET candidate_story_id=?, prompt=? WHERE id=?",
+                (target_id, privacy.prompt(str(target["title"]), _review_p(conn, keep)), keep["id"]),
+            )
     if target["status"] != "active":
         return
-    conn.execute("UPDATE stories SET status='private' WHERE id=?", (target["id"],))
-    asking = conn.execute(
-        "SELECT 1 FROM reviews WHERE candidate_story_id=? AND status='open' AND box_line_key LIKE 'privacy-%'",
-        (target["id"],),
-    ).fetchone()
-    if asking is None:
+    conn.execute("UPDATE stories SET status='private' WHERE id=?", (target_id,))
+    if not asking:
         conn.execute(
             "INSERT INTO reviews(decision_id, prompt, box_line_key, status, candidate_story_id) "
             "VALUES(NULL, ?, ?, 'open', ?)",
-            (privacy.prompt(title, p), f"privacy-story-{target['id']}", target["id"]),
+            (privacy.prompt(str(target["title"]), p), f"privacy-story-{target_id}", target_id),
         )
 
 

@@ -323,6 +323,12 @@ def append_section(text: str, section: str) -> str:
     return f"{text.rstrip()}\n\n{section}\n"
 
 
+def unhold(text: str, story_id: int) -> str:
+    """Turn Ibid's own held trailer for a story back into a plain one; the rest of the text is untouched."""
+    held = re.compile(rf"^<!--\s*ibid:story={story_id}\s+held\s*-->(?=[ \t\r]*$)", re.MULTILINE)
+    return held.sub(f"<!-- ibid:story={story_id} -->", text)
+
+
 def family_owned_key(story_id: int) -> str:
     return f"chapter.family_owned:{story_id}"
 

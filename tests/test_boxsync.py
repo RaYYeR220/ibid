@@ -10,7 +10,7 @@ from ibid.context import Ctx
 from ibid.gateway import GatewayError
 from ibid.models import Family
 from ibid.pipeline import chapter as chapter_md
-from ibid.pipeline import publishing
+from ibid.pipeline import publishing, reviews
 from ibid.pipeline.chapter import CHAPTERS_FOLDER, HELD_FOLDER
 from ibid.pipeline.rows import load_family
 from tests.conftest import JUNE_FLOOD
@@ -674,3 +674,232 @@ async def test_pinecone_outage_does_not_block_family_files(
         await boxsync.sync(ctx, family(ctx))
     assert ctx.conn.execute("SELECT COUNT(*) FROM narrators WHERE name='Ruth'").fetchone()[0] == 1
     assert db.kv_get(ctx.conn, "memory.reupsert:1") == "[5]"
+
+
+async def edit_family_md(ctx: Ctx, extra: str) -> boxsync.SyncReport:
+    fam = root_file(ctx.box, "family.md")
+    family_edit(fam, familyfile.family_template("Halloran") + extra)
+    return await boxsync.sync(ctx, family(ctx))
+
+
+def narrators(conn: sqlite3.Connection) -> list[tuple[Any, ...]]:
+    rows = conn.execute("SELECT id, family_id, name, relation, phone_e164 FROM narrators ORDER BY id").fetchall()
+    return [tuple(r) for r in rows]
+
+
+async def test_family_md_rejects_phone_of_other_family(ctx: Ctx, halloran: dict[str, int]) -> None:
+    ctx.conn.execute("INSERT INTO families(id, slug, name) VALUES(2, 'other', 'Other')")
+    ctx.conn.execute("INSERT INTO narrators(id, family_id, name, phone_e164) VALUES(5, 2, 'Otto', '+1 570 555 0177')")
+    await boxsync.sync(ctx, family(ctx))
+    before = narrators(ctx.conn)
+    mallory = "- Mallory (cousin) 570-555-0177 — calls Sunday 16:00 America/New_York"
+    walt = "- Walt (grandfather) +1 570 555 0177"
+
+    report = await edit_family_md(ctx, f"{mallory}\n{walt}\n- Ruth (aunt) 570 555 0123\n")
+
+    assert narrators(ctx.conn) == [*before, (6, 1, "Ruth", "aunt", "+15705550123")]
+    assert report.unparsed_lines == [
+        f"family.md: {mallory} (number already belongs to another family)",
+        f"family.md: {walt} (number already belongs to another family)",
+    ]
+    assert report.narrators_upserted == 1
+
+
+async def test_family_md_allows_shared_phone_in_family(ctx: Ctx, halloran: dict[str, int]) -> None:
+    await boxsync.sync(ctx, family(ctx))
+    report = await edit_family_md(
+        ctx, "- Walt (grandfather) +1 570 555 0101\n- June (grandmother) +1 570 555 0101\n"
+    )
+    assert narrators(ctx.conn) == [
+        (1, 1, "Walt", "grandfather", "+15705550101"),
+        (2, 1, "June", "grandmother", "+15705550101"),
+    ]
+    assert report.unparsed_lines == [] and report.narrators_upserted == 1
+
+
+async def test_family_md_same_phone_new_name_is_rename(ctx: Ctx, halloran: dict[str, int]) -> None:
+    await boxsync.sync(ctx, family(ctx))
+    await edit_family_md(ctx, "- Walter (grandfather) +1 570 555 0101\n- June (grandmother)\n")
+    assert narrators(ctx.conn) == [
+        (1, 1, "Walter", "grandfather", "+15705550101"),
+        (2, 1, "June", "grandmother", "+15705550102"),
+    ]
+    await edit_family_md(ctx, "- Walter (grandfather) +1 570 555 0101\n- Walt (uncle) +1 570 555 0101\n- June\n")
+    assert narrators(ctx.conn)[-1] == (3, 1, "Walt", "uncle", "+15705550101")
+    assert len(narrators(ctx.conn)) == 3
+
+
+async def test_family_md_rejects_reserved_relations(ctx: Ctx, halloran: dict[str, int]) -> None:
+    await boxsync.sync(ctx, family(ctx))
+    before = narrators(ctx.conn)
+    report = await edit_family_md(ctx, "- Gus (guest)\n- Home (Household) +1 570 555 0199\n")
+    assert narrators(ctx.conn) == before
+    assert report.unparsed_lines == ["family.md: - Gus (guest)", "family.md: - Home (Household) +1 570 555 0199"]
+
+
+def add_open_privacy(conn: sqlite3.Connection, review_id: int, story_id: int, p: float, title: str) -> int:
+    dec = int(
+        conn.execute(
+            "INSERT INTO decisions(kind, subject_type, subject_id, p, action) VALUES('privacy', 'story', ?, ?, 'hold')",
+            (story_id, p),
+        ).lastrowid
+        or 0
+    )
+    conn.execute(
+        "INSERT INTO reviews(id, decision_id, prompt, box_line_key, status, candidate_story_id) VALUES(?,?,?,?,'open',?)",
+        (review_id, dec, f'Keep "{title}" out of the family book? (p={p:.2f})', f"privacy-{dec}", story_id),
+    )
+    return dec
+
+
+def add_duplicate_privacy(conn: sqlite3.Connection) -> None:
+    conn.execute(
+        "INSERT INTO reviews(id, prompt, box_line_key, status, candidate_story_id) VALUES(4, ?, 'privacy-story-10', 'open', 10)",
+        ('Keep "The \'55 flood" out of the family book? (p=1.00)',),
+    )
+
+
+def privacy_items(md: str) -> list[str]:
+    return [line for line in md.split("\n") if line.startswith("Keep ")]
+
+
+@pytest.mark.parametrize(("p_provisional", "kept"), [(0.7, 2), (0.9, 3), (0.8, 2)])
+async def test_merge_folds_privacy_reviews_to_one(
+    ctx: Ctx, halloran: dict[str, int], p_provisional: float, kept: int
+) -> None:
+    add_retell_review(ctx.conn)
+    add_privacy_review(ctx.conn)
+    ctx.conn.execute("UPDATE stories SET status='private' WHERE id=11")
+    add_open_privacy(ctx.conn, 3, 11, p_provisional, "The flood again")
+    await boxsync.sync(ctx, family(ctx))
+    tick(ctx.box, 1, "yes")
+
+    await boxsync.sync(ctx, family(ctx))
+
+    rows = ctx.conn.execute(
+        "SELECT id, candidate_story_id, status, prompt FROM reviews WHERE box_line_key LIKE 'privacy-%'"
+    ).fetchall()
+    assert [(r["id"], r["candidate_story_id"], r["status"]) for r in rows] == [(kept, 10, "open")]
+    p = 0.8 if kept == 2 else p_provisional
+    assert rows[0]["prompt"] == f'Keep "The \'55 flood" out of the family book? (p={p:.2f})'
+    assert ctx.conn.execute("SELECT status FROM stories WHERE id=10").fetchone()[0] == "private"
+    assert privacy_items(text_of(root_file(ctx.box, "review.md"))) == [rows[0]["prompt"]]
+
+
+async def test_release_blocked_while_other_privacy_review_open(ctx: Ctx, halloran: dict[str, int]) -> None:
+    add_privacy_review(ctx.conn)
+    add_duplicate_privacy(ctx.conn)
+    ctx.conn.execute("INSERT INTO claims(id, story_id, text, status) VALUES(1, 10, 'x', 'skipped_private')")
+    await boxsync.sync(ctx, family(ctx))
+    assert len(privacy_items(text_of(root_file(ctx.box, "review.md")))) == 1
+    ctx.conn.execute("DELETE FROM jobs")
+
+    assert await reviews.resolve_review(ctx, family(ctx), 2, "no")
+
+    assert ctx.conn.execute("SELECT status FROM stories WHERE id=10").fetchone()[0] == "private"
+    statuses = ctx.conn.execute("SELECT id, status FROM reviews ORDER BY id").fetchall()
+    assert [tuple(r) for r in statuses] == [(2, "no"), (4, "open")]
+    assert ctx.conn.execute("SELECT status FROM claims WHERE id=1").fetchone()[0] == "skipped_private"
+    assert queued(ctx.conn) == []
+
+
+async def test_privacy_yes_beats_no_in_same_read(ctx: Ctx, halloran: dict[str, int]) -> None:
+    dec = add_privacy_review(ctx.conn)
+    add_duplicate_privacy(ctx.conn)
+    await boxsync.sync(ctx, family(ctx))
+    f = root_file(ctx.box, "review.md")
+    family_edit(
+        f,
+        familyfile.REVIEW_HEADER
+        + "\n<!-- ibid:review=2 -->\nKeep it?\n- [ ] yes\n- [x] no\n"
+        + "\n<!-- ibid:review=4 -->\nKeep it?\n- [x] yes\n- [ ] no\n",
+    )
+    ctx.conn.execute("DELETE FROM jobs")
+
+    report = await boxsync.sync(ctx, family(ctx))
+
+    assert report.reviews_resolved == 2
+    statuses = ctx.conn.execute("SELECT id, status FROM reviews ORDER BY id").fetchall()
+    assert [tuple(r) for r in statuses] == [(2, "yes"), (4, "yes")]
+    assert ctx.conn.execute("SELECT status FROM stories WHERE id=10").fetchone()[0] == "private"
+    assert ctx.conn.execute("SELECT action FROM decisions WHERE id=?", (dec,)).fetchone()[0] == "hold"
+    assert queued(ctx.conn) == []
+
+
+async def test_released_story_with_edited_placeholder_returns_to_book(
+    ctx: Ctx, halloran: dict[str, int], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    built: list[list[str]] = []
+
+    def build(name: str, chapters: list[str]) -> bytes:
+        built.append(list(chapters))
+        return b"%PDF"
+
+    monkeypatch.setattr(publishing.typeset, "build", build)
+    ctx.ollama.queue(JUNE_FLOOD)
+    await publishing.chapter(ctx, 10)
+    add_privacy_review(ctx.conn)
+    await publishing.chapter(ctx, 10)
+    f = chapter_file(ctx.box, "010-the-55-flood.md")
+    assert "<!-- ibid:story=10 held -->" in text_of(f)
+    family_edit(f, text_of(f).replace("*This chapter is held for family review.*", "June wants this one back."))
+    await boxsync.sync(ctx, family(ctx))
+    assert db.kv_get(ctx.conn, "chapter.family_owned:10") == "1"
+    tick(ctx.box, 2, "no")
+    await boxsync.sync(ctx, family(ctx))
+    assert ctx.conn.execute("SELECT status FROM stories WHERE id=10").fetchone()[0] == "active"
+
+    await publishing.chapter(ctx, 10)
+
+    text = text_of(f)
+    assert "June wants this one back." in text and JUNE_FLOOD in text
+    assert "held -->" not in text and text.rstrip().endswith("<!-- ibid:story=10 -->")
+    await publishing.book(ctx, 1)
+    assert built and any("June wants this one back." in c for c in built[-1])
+
+
+async def test_removed_question_is_withdrawn(ctx: Ctx, halloran: dict[str, int]) -> None:
+    await boxsync.sync(ctx, family(ctx))
+    q = root_file(ctx.box, "questions.md")
+    family_edit(
+        q,
+        familyfile.QUESTIONS_TEMPLATE
+        + "- [ ] @Walt Who built the bridge?\n- [ ] What was your first car?\n- [ ] @June Who taught you to dance?\n"
+        "- [ ] @June Where did you meet Walt?\n",
+    )
+    await boxsync.sync(ctx, family(ctx))
+    ctx.conn.execute("INSERT INTO calls(id, narrator_id, direction, status) VALUES(7, 1, 'outbound', 'ingested')")
+    ctx.conn.execute("UPDATE questions SET asked_call_id=7 WHERE narrator_id=1 AND text='Who built the bridge?'")
+    ctx.conn.execute("INSERT INTO questions(narrator_id, text, source) VALUES(1, 'What did you do in the war?', 'agent')")
+    family_edit(
+        q,
+        familyfile.QUESTIONS_TEMPLATE + "- [ ] @Walt Who taught you to dance?\n- [x] @June Where did you meet Walt?\n",
+    )
+
+    report = await boxsync.sync(ctx, family(ctx))
+
+    rows = ctx.conn.execute("SELECT narrator_id, text, source, asked_call_id FROM questions ORDER BY id").fetchall()
+    assert [tuple(r) for r in rows] == [
+        (1, "Who built the bridge?", "family", 7),
+        (1, "What did you do in the war?", "agent", None),
+        (1, "Who taught you to dance?", "family", None),
+    ]
+    assert report.questions_withdrawn == 4 and report.questions_added == 1
+
+
+async def test_phoneless_narrator_not_required_for_asked_mark(ctx: Ctx, halloran: dict[str, int]) -> None:
+    await boxsync.sync(ctx, family(ctx))
+    await edit_family_md(ctx, "- Ruth (aunt)\n")
+    q = root_file(ctx.box, "questions.md")
+    family_edit(q, familyfile.QUESTIONS_TEMPLATE + "- [ ] What was your first car?\n")
+    await boxsync.sync(ctx, family(ctx))
+    assert ctx.conn.execute("SELECT COUNT(*) FROM questions").fetchone()[0] == 3
+    ctx.conn.execute("INSERT INTO calls(id, narrator_id, direction, status) VALUES(7, 1, 'outbound', 'ingested')")
+    ctx.conn.execute("UPDATE questions SET asked_call_id=7 WHERE narrator_id IN (1, 2)")
+
+    await boxsync.sync(ctx, family(ctx))
+
+    assert "- [x] What was your first car? (asked 2026-11-26)" in text_of(q)
+    ctx.box.downloads.clear()
+    await boxsync.sync(ctx, family(ctx))
+    assert ctx.box.downloads == []

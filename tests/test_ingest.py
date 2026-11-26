@@ -569,3 +569,48 @@ def test_survivor_follows_chain_and_guards_cycles(conn: sqlite3.Connection, hall
     conn.execute("UPDATE stories SET status='merged', merged_into=21 WHERE id=20")
     conn.execute("UPDATE stories SET status='merged', merged_into=20 WHERE id=21")
     assert (survivor(conn, 10), survivor(conn, 12), survivor(conn, 20), survivor(conn, 99)) == (12, 12, None, None)
+
+
+async def test_ingest_shared_phone_goes_to_household(ctx: Ctx, halloran: dict[str, int]) -> None:
+    ctx.conn.execute("UPDATE narrators SET phone_e164='+1 570 555 0101' WHERE id=2")
+    ctx.jev.answers["privacy"] = 0.1
+    for conv_id in ("conv_hh1", "conv_hh2"):
+        ctx.elevenlabs.add(conversation(conv_id, [BARN], caller="+15705550101"))
+        ctx.ollama.queue(units(("The barn dance", 5)), [])
+    first = await ingest.ingest_conversation(ctx, "conv_hh1")
+    second = await ingest.ingest_conversation(ctx, "conv_hh2")
+    household = ctx.conn.execute("SELECT * FROM narrators WHERE relation='household'").fetchall()
+    assert len(household) == 1
+    h = household[0]
+    assert (h["name"], h["family_id"], h["phone_e164"]) == ("Halloran household", 1, None)
+    narrators = [ctx.conn.execute("SELECT narrator_id FROM calls WHERE id=?", (c,)).fetchone()[0] for c in (first, second)]
+    assert narrators == [h["id"], h["id"]]
+    assert count(ctx.conn, "narrators", "relation='guest'") == 0
+
+
+async def test_ingest_cross_family_duplicate_parks_call(ctx: Ctx, halloran: dict[str, int]) -> None:
+    ctx.conn.execute(
+        "INSERT INTO families(id, slug, name, box_folder_id, pinecone_ns, public) "
+        "VALUES(2, 'guestbook', 'Guestbook', '0', 'guestbook', 1)"
+    )
+    ctx.conn.execute("INSERT INTO families(id, slug, name) VALUES(3, 'other', 'Other')")
+    ctx.conn.execute("INSERT INTO narrators(id, family_id, name, phone_e164) VALUES(9, 3, 'Otto', '+15705550101')")
+    ctx.elevenlabs.add(conversation("conv_pk", [BARN], caller="+1 570 555 0101"))
+    before = snapshot(ctx.conn)
+
+    call_id = await ingest.ingest_conversation(ctx, "conv_pk")
+
+    call = ctx.conn.execute("SELECT * FROM calls WHERE id=?", (call_id,)).fetchone()
+    assert (call["status"], call["narrator_id"], call["el_conversation_id"]) == ("parked", None, "conv_pk")
+    note = db.kv_get(ctx.conn, "call.parked:conv_pk")
+    assert note is not None and "2 families" in note
+    after = snapshot(ctx.conn)
+    assert after["calls"] == before["calls"] + 1
+    assert {k: v for k, v in after.items() if k != "calls"} == {k: v for k, v in before.items() if k != "calls"}
+    assert ctx.ollama.calls == [] and ctx.pinecone.upserts == []
+
+    assert await ingest.ingest_conversation(ctx, "conv_pk") == call_id
+    assert ctx.elevenlabs.fetched == ["conv_pk"]
+    db.kv_set(ctx.conn, "elevenlabs.agent_id", "agent_1")
+    ctx.elevenlabs.summaries = [ConvSummary("conv_pk", "done", 1100)]
+    assert await ingest.poll(ctx) == []

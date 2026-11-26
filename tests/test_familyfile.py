@@ -122,3 +122,28 @@ def test_mark_asked_line_with_trailing_comment() -> None:
     lines, _ = familyfile.parse_questions(text, [])
     assert [q.text for q in lines] == ["One?"]
     assert familyfile.mark_asked(text, {0: "2026-11-29"}) == "- [x] One? <!-- from June --> (asked 2026-11-29)\n"
+
+
+
+def test_family_md_prose_bullet_not_a_narrator() -> None:
+    text = (
+        "- Grandma loves the blue armchair by the window\n"
+        "- Bartholomew Montgomery-Fitzgerald Smythe-Worthington (uncle)\n"
+        "- Al (the one who always brings the potato salad)\n"
+        "- Mary Ann Van Dyke (aunt)\n"
+        "- Ruth (aunt)\n"
+    )
+    parsed = familyfile.parse_family(text)
+    assert [n.name for n in parsed.narrators] == ["Mary Ann Van Dyke", "Ruth"]
+    assert len(parsed.unparsed) == 3
+
+
+def test_family_md_reserved_relations_unparsed() -> None:
+    parsed = familyfile.parse_family("- Gus (Guest)\n- Home (household) +1 570 555 0199\n- Ruth (aunt)\n")
+    assert [n.name for n in parsed.narrators] == ["Ruth"]
+    assert parsed.unparsed == ["- Gus (Guest)", "- Home (household) +1 570 555 0199"]
+
+
+def test_narrator_line_keeps_its_source_line() -> None:
+    parsed = familyfile.parse_family("  - Ruth (aunt)  \n")
+    assert parsed.narrators[0].line == "- Ruth (aunt)"

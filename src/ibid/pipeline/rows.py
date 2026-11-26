@@ -1,3 +1,4 @@
+import re
 import sqlite3
 from dataclasses import fields
 from typing import Any
@@ -32,6 +33,11 @@ def load_story(conn: sqlite3.Connection, story_id: int) -> Story:
 
 def load_claim(conn: sqlite3.Connection, claim_id: int) -> Claim:
     return Claim(**_known(Claim, _row(conn, "claims", claim_id)))
+
+
+def phone_key(number: str | None) -> str:
+    """A phone number reduced to digits and '+', the form caller-ID matching compares."""
+    return re.sub(r"[^\d+]", "", number or "")
 
 
 def survivor(conn: sqlite3.Connection, story_id: int) -> int | None:
