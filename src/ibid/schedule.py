@@ -20,6 +20,9 @@ PLACED_PREFIX = "outbound.placed:"
 MIN_GAP = timedelta(days=6)
 
 
+WAKE_KEY = "wake.last_unix"
+
+
 def placed_key(narrator_id: int) -> str:
     """kv: when Ibid last placed an outbound call to this narrator, and its conversation id."""
     return f"{PLACED_PREFIX}{narrator_id}"

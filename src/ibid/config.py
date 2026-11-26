@@ -5,7 +5,7 @@ from dataclasses import dataclass, field, fields
 from functools import lru_cache
 from pathlib import Path
 
-from pydantic import BaseModel
+from pydantic import AliasChoices, BaseModel, Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -38,9 +38,9 @@ def _default_data_dir() -> Path:
 
 
 class Settings(BaseSettings):
-    model_config = SettingsConfigDict(env_prefix="IBID_", env_nested_delimiter="__")
+    model_config = SettingsConfigDict(env_prefix="IBID_", env_nested_delimiter="__", populate_by_name=True)
 
-    data_dir: Path = _default_data_dir()
+    data_dir: Path = Field(default_factory=_default_data_dir, validation_alias=AliasChoices("IBID_DATA", "IBID_DATA_DIR", "data_dir"))
     sprite_url: str = ""
     models: Models = Models()
     thresholds: Thresholds = Thresholds()

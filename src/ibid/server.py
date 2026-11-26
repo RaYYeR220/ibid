@@ -2,10 +2,11 @@ import asyncio
 import logging
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
+from pathlib import Path
 
 import httpx
 from fastapi import FastAPI, Request
-from fastapi.responses import JSONResponse, Response, StreamingResponse
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Response, StreamingResponse
 from pydantic import ValidationError
 
 from ibid import db
@@ -15,7 +16,7 @@ from ibid.dbwriter import Writer
 from ibid.gateway import GatewayClient, GatewayError, LogRow, write_log
 from ibid.routes import bearer_ok
 from ibid.routes import calls as call_routes
-from ibid.routes import hooks, setup
+from ibid.routes import computer, debug, families, hooks, ledger, live, setup
 from ibid.voice import brain
 from ibid.voice.calls import SessionLimiter
 
@@ -24,10 +25,18 @@ log = logging.getLogger(__name__)
 HTTP_TIMEOUT_S = 30.0
 READ_BUSY_MS = 200
 SHUTDOWN_DRAIN_S = 3.0
+WEB_DIST = Path(__file__).resolve().parents[2] / "web" / "dist"
+PLACEHOLDER = (
+    "<!doctype html><meta charset=utf-8><title>Ibid</title>"
+    "<body style=\"font-family:system-ui;max-width:36rem;margin:4rem auto;padding:0 1rem\">"
+    "<h1>Ibid</h1><p>A voice agent that interviews family elders and writes their book. The web app is not built yet; "
+    "the API is at <code>/api</code>.</p>"
+)
+RESERVED = frozenset({"api", "hooks", "llm", "healthz"})
 SSE_HEADERS = {"Cache-Control": "no-cache", "X-Accel-Buffering": "no"}
 
 
-__all__ = ["app", "bearer_ok", "create_app", "live_ctx", "prepare", "shutdown"]
+__all__ = ["WEB_DIST", "app", "bearer_ok", "create_app", "live_ctx", "prepare", "shutdown"]
 
 
 def prepare(ctx: Ctx, writer: Writer | None = None) -> Ctx:
@@ -104,6 +113,8 @@ def create_app(ctx: Ctx | None = None) -> FastAPI:
     app.include_router(hooks.router)
     app.include_router(setup.router)
     app.include_router(call_routes.router)
+    for router in (families.router, ledger.router, computer.router, live.router, debug.router):
+        app.include_router(router)
 
     @app.get("/healthz")
     async def healthz() -> dict[str, bool]:
@@ -120,7 +131,28 @@ def create_app(ctx: Ctx | None = None) -> FastAPI:
             return JSONResponse({"error": "invalid chat completions request"}, status_code=400)
         return StreamingResponse(brain.reply(current, req), media_type="text/event-stream", headers=SSE_HEADERS)
 
+    mount_ui(app, WEB_DIST)
     return app
+
+
+def mount_ui(app: FastAPI, dist: Path) -> None:
+    """The built web app at / (unknown GET paths outside the API fall back to index.html); a placeholder page
+    until it exists. Hooked on 404 so known routes keep their own 405s."""
+    index = dist / "index.html"
+    root = dist.resolve()
+
+    async def ui(request: Request, exc: Exception) -> Response:
+        path = request.url.path.lstrip("/")
+        if request.method != "GET" or path.split("/", 1)[0] in RESERVED:
+            return JSONResponse({"error": "not found"}, status_code=404)
+        if not index.is_file():
+            return HTMLResponse(PLACEHOLDER)
+        target = (dist / path).resolve()
+        if path and target.is_file() and target.is_relative_to(root):
+            return FileResponse(target)
+        return FileResponse(index)
+
+    app.add_exception_handler(404, ui)
 
 
 app = create_app()

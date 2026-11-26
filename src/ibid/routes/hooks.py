@@ -1,9 +1,11 @@
 """Calls from outside into Ibid: the hourly waker and ElevenLabs' conversation-initiation webhook."""
 
+import sqlite3
+
 from fastapi import APIRouter, Request, Response
 from fastapi.responses import JSONResponse
 
-from ibid import calltoken, dbwriter, schedule
+from ibid import calltoken, db, dbwriter, schedule
 from ibid.routes import NO_STORE, authorized, ctx_of, error, json_object, unauthorized
 from ibid.voice import calls
 
@@ -22,7 +24,12 @@ async def wake(request: Request) -> Response:
     if not authorized(request, ctx.secrets.wake):
         return unauthorized()
     now = ctx.clock()
-    report = await dbwriter.write(ctx.writer, ctx.conn, lambda conn: schedule.wake(conn, now))
+
+    def run(conn: sqlite3.Connection) -> schedule.WakeReport:
+        db.kv_set(conn, schedule.WAKE_KEY, str(int(now.timestamp())))
+        return schedule.wake(conn, now)
+
+    report = await dbwriter.write(ctx.writer, ctx.conn, run)
     body = {"outbound": len(report.outbound), "boxsync": len(report.boxsync), "poll": report.poll}
     return JSONResponse(body, status_code=202, headers=NO_STORE)
 

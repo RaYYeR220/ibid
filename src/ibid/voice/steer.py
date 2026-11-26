@@ -8,6 +8,7 @@ from pydantic import BaseModel
 
 from ibid import db, dbwriter, familyfile, jobs
 from ibid.context import Ctx
+from ibid.voice.broadcast import broadcaster
 from ibid.providers.jev import ChoiceResult, NoulResult
 from ibid.voice.context import Caller, Queued, Recalled, asked_ids, spoken_turns, steer_key, user_turns
 
@@ -157,4 +158,16 @@ async def _run(
         db.kv_set(conn, steer_key(ref), json.dumps(note))
 
     await dbwriter.write(ctx.writer, ctx.conn, record)
+    if caller.mode == "guest" and caller.family is not None and caller.family.public:
+        broadcaster.publish(
+            ref,
+            {
+                "type": "steer",
+                "next_question": note["next_question"],
+                "choice": note["choice"],
+                "choice_p": note["choice_p"],
+                "wrap_up_p": note["wrap_up_p"],
+                "decisions": note["decisions"],
+            },
+        )
     return note

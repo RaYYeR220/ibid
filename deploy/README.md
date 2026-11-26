@@ -1,0 +1,101 @@
+# Ibid operator runbook
+
+Ibid runs on one Fly.io Sprite: a web app (uvicorn on 8080, the Sprite URL), a worker, and a SQLite file
+under `/data/ibid`. Every provider is reached through the Sprites gateway, so no provider key is ever
+stored on the Sprite. Nothing in this directory contains a secret.
+
+## 1. Accounts
+
+- Fly.io with Sprites enabled, and the `sprite` CLI logged in (`sprite login`, or `sprite auth setup --token ...` in CI).
+  CLI reference: https://docs.fly.io/sprites/cli/commands.md
+- ElevenLabs (Conversational AI), Twilio (a voice number), Ollama Cloud, Typesafe (Jev), Pinecone, Box, Apify.
+- A Fly org slug for the hourly waker Machine (`IBID_FLY_ORG`).
+
+## 2. Connectors (Fly dashboard, Sprites, Connectors)
+
+Create one connector per provider and attach each to the Sprite. The slug must match exactly:
+
+| connector | slug |
+|---|---|
+| Ollama Cloud | `ollama` |
+| Typesafe | `typesafe` |
+| Pinecone | `pinecone` |
+| Box | `box` |
+| Apify | `apify` |
+| ElevenLabs | `elevenlabs` |
+| Fly Machines | `flymachines` |
+
+Connection ids are discovered from `GET https://api.sprites.dev/v1/gateway/list` at boot and cached; to pin
+one, set `IBID_CONNECTION_IDS__<provider>=<id>` in `/data/ibid/ibid.env`.
+
+## 3. Create and deploy the Sprite
+
+```
+deploy/setup_sprite.sh ibid-dev          # org-only URL
+deploy/setup_sprite.sh ibid              # production: URL auth public
+```
+
+It creates the Sprite if missing, sets `sprite url update --auth public` for `ibid`, installs uv, creates
+`/data/ibid`, uploads HEAD, runs `uv sync --frozen`, writes `/data/ibid/ibid.env` (`IBID_DATA`,
+`IBID_SPRITE_URL`, `IBID_VERSION`), runs `python -m ibid.cli init` once (creates the database and
+`secrets.json` before the services start; prints the operator steps with the derived el-init bearer),
+and creates the `web` and `worker` services.
+
+Later releases: `deploy/deploy.sh <name>` (push HEAD, sync, re-create services). Services only:
+`deploy/services.sh <name>`. Services docs: https://docs.fly.io/sprites/concepts/services.md.
+
+Reading the admin secret (needed for every `/api/setup/*` call below), on the Sprite:
+
+```
+sprite exec -s <name> -- python3 -c "import json;print(json.load(open('/data/ibid/secrets.json'))['admin'])"
+```
+
+Keep it in your shell only; never paste it into a ticket or chat.
+
+## 4. Set the connectors up and prove them
+
+```
+sprite exec -s ibid-dev --dir /home/sprite/ibid -- sh -c 'export IBID_DATA=/data/ibid IBID_FLY_ORG=<org>; ~/.local/bin/uv run --no-dev python scripts/smoke.py'
+```
+
+Add `--write` to also exercise Pinecone upsert and Box upload/version. Every required row must read `ok`.
+Also run (admin only) `GET /api/debug/headers` through the public URL and look for `fly-client-ip` /
+`x-forwarded-for`: if the proxy sets `Fly-Client-IP`, put `IBID_TRUST_PROXY_IP=true` in `ibid.env`, otherwise
+every browser caller shares one address and the per-IP session limit becomes a global one.
+
+## 5. ElevenLabs
+
+1. Import the Twilio number in ElevenLabs (Phone numbers, Import from Twilio) and note its phone number id.
+2. Create a workspace secret holding Ibid's LLM bearer: its value is the `llm` entry of `secrets.json`
+   (read it the same way as the admin secret). Note the secret id.
+3. Create the agent and assign the number:
+   ```
+   curl -X POST $URL/api/setup/agent -H "Authorization: Bearer <admin>" -H 'Content-Type: application/json' \
+        -d '{"voice_id":"<voice>","llm_secret_id":"<secret id>","phone_number_id":"<number id>"}'
+   ```
+4. Conversation initiation webhook: in the agent's security settings set the URL to `$URL/hooks/el-init` and
+   add a workspace-secret header `Authorization` whose value is the el-init bearer printed by `ibid.cli init`
+   (or `GET $URL/api/setup/el-init-secret` with the admin bearer). The bearer is a derived key: the init
+   secret itself never leaves the Sprite.
+
+## 6. Waker
+
+An hourly Fly Machine calls `POST /hooks/wake`, which only queues work:
+
+```
+curl -X POST $URL/api/setup/waker -H "Authorization: Bearer <admin>" -H 'Content-Type: application/json' \
+     -d '{"org_slug":"<fly org>"}'
+```
+
+## 7. Box folder for the demo family
+
+1. In Box, create `Ibid - Guestbook` (any parent) and share it with the Box connector's account as editor.
+2. Put its folder id in the family's `box_folder_id` (SQLite: `UPDATE families SET box_folder_id='<id>' WHERE slug='guestbook'`),
+   or start it from a `family.md` in that folder. The public demo family is the row with `public = 1`.
+3. The first wake queues a Box sync; chapters, `review.md` and `Book.pdf` appear in the folder.
+
+## 8. Checks after a deploy
+
+- `GET $URL/healthz` returns `{"ok": true}`.
+- `GET $URL/api/computer` lists the connectors by name, job counts, checkpoints, last wake.
+- `GET $URL/api/families/guestbook` returns the public demo family; any other family is a 404 without the admin bearer.

@@ -1,0 +1,286 @@
+import json
+import sqlite3
+from collections.abc import AsyncIterator
+from pathlib import Path
+
+import httpx
+import pytest
+
+from ibid import db, server
+from ibid.context import Ctx
+from tests.fakes import TEST_SECRETS
+
+ADMIN = {"Authorization": f"Bearer {TEST_SECRETS.admin}"}
+GUEST_PHONE = "+15705559999"
+HALLORAN_PHONE = "+15705550101"
+
+
+@pytest.fixture
+async def client(ctx: Ctx, halloran: dict[str, int]) -> AsyncIterator[httpx.AsyncClient]:
+    seed_public(ctx.conn)
+    app = server.create_app(ctx)
+    try:
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://ibid.test") as c:
+            yield c
+    finally:
+        if ctx.writer is not None:
+            ctx.writer.close()
+
+
+def seed_public(conn: sqlite3.Connection) -> None:
+    conn.execute(
+        "INSERT INTO families(id, slug, name, box_folder_id, pinecone_ns, public) "
+        "VALUES(2, 'guestbook', 'Guestbook', NULL, 'guestbook', 1)"
+    )
+    conn.execute(
+        "INSERT INTO narrators(id, family_id, name, relation, phone_e164, tz, call_day, call_hour) "
+        f"VALUES(5, 2, 'Pat', 'guest', '{GUEST_PHONE}', 'America/New_York', 6, 11)"
+    )
+    conn.execute(
+        "INSERT INTO calls(id, narrator_id, el_conversation_id, direction, status, started_at) VALUES"
+        "(2, NULL, 'conv_guest', 'inbound', 'ingested', '2026-11-20T15:00:00Z'),"
+        "(3, NULL, 'conv_parked', 'inbound', 'parked', '2026-11-21T15:00:00Z')"
+    )
+    conn.execute(
+        "INSERT INTO stories(id, family_id, title, summary, status, created_call_id) VALUES"
+        "(20, 2, 'Pie at the lake', 'a pie', 'active', 2),(21, 2, 'Secret tale', 's', 'private', 2)"
+    )
+    conn.execute(
+        "INSERT INTO tellings(id, story_id, call_id, narrator_id, text) VALUES"
+        "(6, 20, 2, NULL, 'We ate pie by the lake in August 1955.'),(7, 21, 2, NULL, 'Private words.')"
+    )
+    conn.execute("INSERT INTO details(id, story_id, telling_id, text, source) VALUES(1, 20, 6, 'It was warm', 'agent')")
+    conn.execute(
+        "INSERT INTO claims(id, story_id, telling_id, text, kind, route, route_p, status) VALUES"
+        "(1, 20, 6, 'It rained 80 mm', 'weather', 'weather', 0.9, 'done'),"
+        "(2, 21, 7, 'Private claim', 'web', 'web', 0.7, 'done'),"
+        "(3, 10, 5, 'Halloran claim', 'weather', 'weather', 0.9, 'done')"
+    )
+    conn.execute(
+        "INSERT INTO evidence(id, claim_id, source, url, title, published, excerpt, raw_json) "
+        "VALUES(1, 1, 'open-meteo', 'https://example.org/e', 'ERA5', '1955-08-18', '80.1 mm', '{\"hidden\": 1}')"
+    )
+    conn.execute(
+        "INSERT INTO footnotes(id, claim_id, evidence_id, verdict, p, text) "
+        "VALUES(1, 1, 1, 'supports', 0.9, 'Open-Meteo reports 80 mm.')"
+    )
+    conn.execute(
+        "INSERT INTO disagreements(id, story_a, field, version_a, version_b, p) VALUES(1, 20, 'count', 'two', 'three', 0.8)"
+    )
+    conn.execute(
+        "INSERT INTO decisions(id, kind, subject_type, subject_id, request_json, response_json, p, confidence, action) VALUES"
+        "(1, 'route', 'claim', 1, '{}', '{}', 0.9, NULL, 'auto'),"
+        "(2, 'route', 'claim', 3, '{}', '{}', 0.8, NULL, 'auto'),"
+        "(3, 'privacy', 'call', 2, '{}', '{}', 0.1, NULL, 'skip'),"
+        "(4, 'privacy', 'call', 1, '{}', '{}', 0.2, NULL, 'skip'),"
+        "(5, 'route', 'claim', 2, '{}', '{}', 0.7, NULL, 'auto'),"
+        "(6, 'identity', 'call', 3, '{}', '{}', 0.7, NULL, 'hold')"
+    )
+    conn.execute(
+        "INSERT INTO reviews(id, decision_id, prompt, status, telling_id) VALUES"
+        "(1, 1, 'Same pie story? [ ] yes [ ] no', 'open', 6),(2, 2, 'Halloran review', 'open', 5),"
+        "(3, NULL, 'Keep Secret tale out?', 'open', 7)"
+    )
+    conn.execute(
+        "INSERT INTO gateway_log(provider, method, path, status, ms) VALUES"
+        "('ollama', 'POST', '/v1/chat/completions?key=SECRETKEY', 200, 40),"
+        "('box', 'GET', '/2.0/folders/0/items', 200, 20),"
+        "('pinecone', 'POST', '/indexes/i/records/namespaces/halloran/search', 200, 20),"
+        "('pinecone', 'POST', '/indexes/i/records/namespaces/guestbook/search', 200, 20),"
+        "('elevenlabs', 'GET', '/v1/convai/conversations/conv_old', 200, 20)"
+    )
+    db.kv_set(conn, "gateway.connection_ids", json.dumps({"ollama": "conn_abcdef123456", "box": "conn_zzzz999999"}))
+    db.kv_set(conn, "wake.last_unix", "1700000000")
+    db.kv_set(conn, "brain.last_activity_unix", "1700000100")
+    conn.execute(
+        "INSERT INTO jobs(kind, status, error) VALUES('ingest','done',NULL),('ingest','failed','secret boom'),"
+        "('chapter','queued',NULL)"
+    )
+    conn.execute("INSERT INTO box_files(path, box_id) VALUES('family-2/Book.pdf', '777')")
+
+
+async def get(client: httpx.AsyncClient, path: str, admin: bool = False) -> httpx.Response:
+    return await client.get(path, headers=ADMIN if admin else {})
+
+
+async def test_private_family_404_for_anonymous(client: httpx.AsyncClient) -> None:
+    for path in ("/api/families/halloran", "/api/families/halloran/stories", "/api/families/nope"):
+        assert (await get(client, path)).status_code == 404
+    assert (await get(client, "/api/stories/10")).status_code == 404
+    assert (await client.get("/api/families/halloran", headers={"Authorization": "Bearer wrong"})).status_code == 404
+    assert (await get(client, "/api/reviews?family=halloran")).status_code == 404
+    assert (await get(client, "/api/ledger/decisions?family=halloran")).status_code == 404
+
+
+async def test_admin_sees_private_family(client: httpx.AsyncClient) -> None:
+    resp = await get(client, "/api/families/halloran", admin=True)
+    assert resp.status_code == 200
+    assert resp.json()["family"]["slug"] == "halloran"
+    stories = (await get(client, "/api/families/halloran/stories", admin=True)).json()
+    assert [s["id"] for s in stories] == [10]
+    assert (await get(client, "/api/stories/10", admin=True)).status_code == 200
+    assert (await get(client, "/api/stories/21", admin=True)).status_code == 200
+
+
+async def test_family_overview_shape(client: httpx.AsyncClient) -> None:
+    body = (await get(client, "/api/families/guestbook")).json()
+    assert body["family"] == {"slug": "guestbook", "name": "Guestbook", "public": True}
+    assert body["narrators"] == [
+        {"id": 5, "name": "Pat", "relation": "guest", "call_day": 6, "call_hour": 11, "tz": "America/New_York"}
+    ]
+    assert body["counts"] == {"stories": 1, "tellings": 1, "footnotes": 1, "open_reviews": 1}
+    assert body["book"]["url"].endswith("/777")
+    stories = (await get(client, "/api/families/guestbook/stories")).json()
+    assert [s["id"] for s in stories] == [20]
+    assert stories[0]["tellings"] == 1 and stories[0]["footnotes"] == 1
+    assert stories[0]["last_told"] == "2026-11-20T15:00:00Z"
+    assert stories[0]["narrators"] == ["Guest"]
+
+
+async def test_story_detail_shape(client: httpx.AsyncClient) -> None:
+    body = (await get(client, "/api/stories/20")).json()
+    assert body["title"] == "Pie at the lake" and body["status"] == "active"
+    assert body["tellings"] == [
+        {
+            "id": 6,
+            "narrator": "Guest",
+            "call_date": "2026-11-20T15:00:00Z",
+            "text": "We ate pie by the lake in August 1955.",
+        }
+    ]
+    assert body["details"] == [{"id": 1, "text": "It was warm", "source": "agent"}]
+    claim = body["claims"][0]
+    assert (claim["text"], claim["kind"], claim["route"], claim["route_p"], claim["status"]) == (
+        "It rained 80 mm",
+        "weather",
+        "weather",
+        0.9,
+        "done",
+    )
+    assert claim["evidence"] == [
+        {
+            "id": 1,
+            "source": "open-meteo",
+            "title": "ERA5",
+            "url": "https://example.org/e",
+            "published": "1955-08-18",
+            "excerpt": "80.1 mm",
+        }
+    ]
+    assert body["footnotes"] == [
+        {"id": 1, "claim_id": 1, "verdict": "supports", "p": 0.9, "text": "Open-Meteo reports 80 mm."}
+    ]
+    assert body["disagreements"][0]["field"] == "count"
+    kinds = {(d["kind"], d["p"], d["action"]) for d in body["decisions"]}
+    assert ("route", 0.9, "auto") in kinds and ("privacy", 0.1, "skip") in kinds
+    assert all(d["id"] != 2 for d in body["decisions"])
+    assert "hidden" not in json.dumps(body)
+
+
+async def test_private_story_404_for_anonymous(client: httpx.AsyncClient) -> None:
+    assert (await get(client, "/api/stories/21")).status_code == 404
+    assert (await get(client, "/api/stories/999")).status_code == 404
+    listing = (await get(client, "/api/families/guestbook/stories")).json()
+    assert 21 not in [s["id"] for s in listing]
+    assert (await get(client, "/api/stories/21", admin=True)).json()["tellings"][0]["text"] == "Private words."
+
+
+async def test_reviews(client: httpx.AsyncClient) -> None:
+    anon = (await get(client, "/api/reviews?family=guestbook")).json()
+    assert [r["id"] for r in anon] == [1]
+    assert anon[0]["prompt"].startswith("Same pie") and anon[0]["p"] == 0.9
+    assert [r["id"] for r in (await get(client, "/api/reviews")).json()] == [1]
+    full = (await get(client, "/api/reviews?family=halloran", admin=True)).json()
+    assert [r["id"] for r in full] == [2]
+
+
+async def test_ledgers_filtered_to_public_family(client: httpx.AsyncClient) -> None:
+    anon = (await get(client, "/api/ledger/decisions")).json()
+    assert sorted(d["id"] for d in anon) == [1, 3]
+    admin = (await get(client, "/api/ledger/decisions", admin=True)).json()
+    assert sorted(d["id"] for d in admin) == [1, 2, 3, 4, 5, 6]
+    assert [d["id"] for d in (await get(client, "/api/ledger/decisions?limit=1", admin=True)).json()] == [6]
+    gw = (await get(client, "/api/ledger/gateway")).json()
+    paths = {r["path"] for r in gw}
+    assert "/2.0/folders/0/items" not in paths
+    assert "/indexes/i/records/namespaces/halloran/search" not in paths
+    assert "/indexes/i/records/namespaces/guestbook/search" in paths
+    assert "/v1/convai/conversations/conv_old" not in paths
+    assert len((await get(client, "/api/ledger/gateway", admin=True)).json()) == 5
+
+
+async def test_ledger_hides_query_strings(client: httpx.AsyncClient) -> None:
+    for admin in (False, True):
+        resp = await get(client, "/api/ledger/gateway", admin=admin)
+        assert "SECRETKEY" not in resp.text and "?" not in resp.text
+        row = next(r for r in resp.json() if r["provider"] == "ollama")
+        assert row["path"] == "/v1/chat/completions"
+        assert set(row) == {"provider", "method", "path", "status", "ms", "created_at"}
+
+
+async def test_computer_endpoint_without_socket(client: httpx.AsyncClient) -> None:
+    body = (await get(client, "/api/computer")).json()
+    assert body["checkpoints"] == []
+    assert body["sprite"]["url"] is None
+    assert body["jobs"]["by_status"] == {"done": 1, "failed": 1, "queued": 1}
+    assert body["jobs"]["by_kind"]["ingest"] == {"done": 1, "failed": 1}
+    assert body["last_wake_unix"] == 1700000000 and body["last_brain_activity_unix"] == 1700000100
+    assert body["providers"] == ["box", "ollama"]
+    assert "version" in body
+    assert "conn_abcdef" not in json.dumps(body) and "boom" not in json.dumps(body)
+
+
+async def test_no_phone_or_token_in_any_response(client: httpx.AsyncClient) -> None:
+    paths = [
+        "/api/families/guestbook",
+        "/api/families/guestbook/stories",
+        "/api/stories/20",
+        "/api/reviews?family=guestbook",
+        "/api/ledger/decisions",
+        "/api/ledger/gateway",
+        "/api/computer",
+        "/api/families/halloran",
+        "/api/stories/10",
+        "/api/stories/21",
+        "/api/debug/headers",
+        "/api/ledger/decisions?family=halloran",
+    ]
+    secrets = [TEST_SECRETS.llm, TEST_SECRETS.wake, TEST_SECRETS.admin, TEST_SECRETS.init]
+    for path in paths:
+        resp = await get(client, path)
+        for needle in (GUEST_PHONE, HALLORAN_PHONE, "+1570", "ibid_call", "phone_e164", "conn_abcdef", *secrets):
+            assert needle not in resp.text, (path, needle)
+
+
+async def test_debug_headers_admin_only(client: httpx.AsyncClient) -> None:
+    assert (await get(client, "/api/debug/headers")).status_code == 404
+    resp = await client.get("/api/debug/headers", headers={**ADMIN, "Fly-Client-IP": "203.0.113.9"})
+    body = resp.json()
+    assert body["headers"]["fly-client-ip"] == "203.0.113.9"
+    assert "authorization" not in body["headers"]
+    assert "client_host" in body and "trust_proxy_ip" in body
+
+
+async def test_spa_fallback_and_placeholder(ctx: Ctx, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    async def fetch(app: object, path: str) -> httpx.Response:
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://t") as c:  # type: ignore[arg-type]
+            return await c.get(path)
+
+    monkeypatch.setattr(server, "WEB_DIST", tmp_path / "missing")
+    app = server.create_app(ctx)
+    root = await fetch(app, "/")
+    assert root.status_code == 200 and "Ibid" in root.text and "text/html" in root.headers["content-type"]
+    dist = tmp_path / "dist"
+    (dist / "assets").mkdir(parents=True)
+    (dist / "index.html").write_text("<html>SPA</html>", encoding="utf-8")
+    (dist / "assets" / "a.js").write_text("console.log(1)", encoding="utf-8")
+    monkeypatch.setattr(server, "WEB_DIST", dist)
+    app = server.create_app(ctx)
+    assert "SPA" in (await fetch(app, "/")).text
+    assert "SPA" in (await fetch(app, "/family/halloran")).text
+    assert (await fetch(app, "/assets/a.js")).text == "console.log(1)"
+    assert (await fetch(app, "/api/nope")).status_code == 404
+    assert (await fetch(app, "/healthz")).json() == {"ok": True}
+    assert "root:" not in (await fetch(app, "/..%2f..%2fetc/passwd")).text
+    if ctx.writer is not None:
+        ctx.writer.close()

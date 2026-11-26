@@ -13,6 +13,7 @@ from pydantic import BaseModel, ConfigDict
 from ibid import db, jobs
 from ibid.context import Ctx
 from ibid.voice import context, steer
+from ibid.voice.broadcast import broadcaster
 from ibid.voice.context import Caller, Queued, Recalled, TurnContext
 from ibid.worker import ACTIVITY_KEY as ACTIVITY_KEY
 
@@ -89,6 +90,16 @@ def forwarded(messages: list[dict[str, Any]], note: str) -> list[dict[str, Any]]
     if out and out[0].get("role") == "system":
         return [out[0], ours, *out[1:]]
     return [ours, *out]
+
+
+def is_public_guest(caller: Caller) -> bool:
+    """Only guests of the public demo family are ever shown on the live call view."""
+    return caller.mode == "guest" and caller.ref is not None and caller.family is not None and caller.family.public
+
+
+def _publish_turn(caller: Caller, role: str, text: str) -> None:
+    if caller.ref is not None and text.strip() and is_public_guest(caller):
+        broadcaster.publish(caller.ref, {"type": "turn", "role": role, "text": text.strip()})
 
 
 def _mark_activity(ctx: Ctx) -> None:
@@ -183,6 +194,9 @@ async def reply(ctx: Ctx, req: ChatRequest) -> AsyncIterator[str]:
     try:
         _mark_activity(ctx)
         caller = context.resolve(ctx, parse_markers(req.messages).token)
+        heard = context.spoken_turns(req.messages)
+        if heard and heard[-1][0] == "user":
+            _publish_turn(caller, "user", heard[-1][1])
         started = time.perf_counter()
         building = asyncio.ensure_future(context.build(ctx, caller, req.messages))
         buffered = False
@@ -212,6 +226,8 @@ async def reply(ctx: Ctx, req: ChatRequest) -> AsyncIterator[str]:
     except Exception:
         log.exception("brain reply failed")
         yield sse(text_chunk(APOLOGY, model, created, "stop"))
+    if turn is not None:
+        _publish_turn(turn.caller, "assistant", "".join(reply_text))
     try:
         yield DONE
     finally:
