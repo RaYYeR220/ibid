@@ -1,4 +1,5 @@
 import json
+import os
 import sqlite3
 from pathlib import Path
 
@@ -77,3 +78,14 @@ def test_load_secrets_fills_missing_key(tmp_path: Path) -> None:
     assert second.llm == first.llm and second.admin == first.admin and second.init == first.init
     assert second.wake and second.wake != first.wake
     assert json.loads(path.read_text())["wake"] == second.wake
+
+
+def test_load_secrets_atomic_no_temp_left(tmp_path: Path) -> None:
+    config.load_secrets(tmp_path)
+    assert [p.name for p in tmp_path.iterdir()] == ["secrets.json"]
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX modes only")
+def test_load_secrets_mode_0600(tmp_path: Path) -> None:
+    config.load_secrets(tmp_path)
+    assert (tmp_path / "secrets.json").stat().st_mode & 0o777 == 0o600

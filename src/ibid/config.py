@@ -1,4 +1,5 @@
 import json
+import os
 import secrets
 from dataclasses import dataclass, fields
 from functools import lru_cache
@@ -62,10 +63,27 @@ def load_secrets(data_dir: Path) -> Secrets:
     names = [f.name for f in fields(Secrets)]
     values = {n: stored.get(n) or secrets.token_urlsafe(32) for n in names}
     if values != {n: stored.get(n) for n in names}:
-        data_dir.mkdir(parents=True, exist_ok=True)
-        path.write_text(json.dumps(values), encoding="utf-8")
-        try:
-            path.chmod(0o600)
-        except OSError:
-            pass
+        _write_private(path, json.dumps(values))
     return Secrets(**values)
+
+
+def _write_private(path: Path, content: str) -> None:
+    data_dir = path.parent
+    data_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+    try:
+        data_dir.chmod(0o700)
+    except OSError:
+        pass
+    tmp = data_dir / f".{path.name}.{secrets.token_hex(4)}.tmp"
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(content)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, path)
+    except BaseException:
+        tmp.unlink(missing_ok=True)
+        raise
+    if os.name == "posix" and path.stat().st_mode & 0o777 != 0o600:
+        raise RuntimeError(f"{path} must have mode 0600")
