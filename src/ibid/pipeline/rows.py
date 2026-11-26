@@ -42,11 +42,23 @@ def phone_key(number: str | None) -> str:
 
 
 DENIED_PREFIX = "phone.denied:"
+PAUSED_PREFIX = "phone.paused:"
+UNCONFIRMED_PREFIX = "phone.unconfirmed:"
 
 
 def denied_key(narrator_id: int) -> str:
     """kv note: the person who answered Ibid's call to this narrator's number said they were someone else."""
     return f"{DENIED_PREFIX}{narrator_id}"
+
+
+def paused_key(narrator_id: int) -> str:
+    """kv: Ibid stopped calling this narrator after identity calls that never confirmed the number."""
+    return f"{PAUSED_PREFIX}{narrator_id}"
+
+
+def unconfirmed_key(narrator_id: int) -> str:
+    """kv: the identity calls in a row to this narrator's number that ended neither confirmed nor denied."""
+    return f"{UNCONFIRMED_PREFIX}{narrator_id}"
 
 
 @dataclass(frozen=True)

@@ -12,7 +12,7 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 from ibid import db, jobs
 from ibid.familyfile import RESERVED_RELATIONS
 from ibid.models import Narrator
-from ibid.pipeline.rows import load_narrator
+from ibid.pipeline.rows import load_narrator, paused_key
 
 log = logging.getLogger(__name__)
 
@@ -80,9 +80,14 @@ def local_time(now_utc: datetime, tz: str | None) -> datetime | None:
         return None
 
 
+def paused(conn: sqlite3.Connection, narrator_id: int) -> bool:
+    return db.kv_get(conn, paused_key(narrator_id)) is not None
+
+
 def due(conn: sqlite3.Connection, now_utc: datetime) -> list[Narrator]:
     """Narrators whose call hour it is now on their call day, in their time zone, who have a number, are a
-    real family member (not the guest or household stand-ins) and were not called in the last six days."""
+    real family member (not the guest or household stand-ins), were not called in the last six days and
+    are not paused after unconfirmed identity calls."""
     rows = conn.execute(
         "SELECT id, relation, tz, call_day, call_hour FROM narrators "
         "WHERE phone_e164 IS NOT NULL AND phone_e164 != '' AND call_day IS NOT NULL AND call_hour IS NOT NULL "
@@ -95,7 +100,7 @@ def due(conn: sqlite3.Connection, now_utc: datetime) -> list[Narrator]:
         local = local_time(now_utc, r["tz"])
         if local is None or local.weekday() != int(r["call_day"]) or local.hour != int(r["call_hour"]):
             continue
-        if recently_called(conn, int(r["id"]), now_utc):
+        if recently_called(conn, int(r["id"]), now_utc) or paused(conn, int(r["id"])):
             continue
         out.append(load_narrator(conn, int(r["id"])))
     return out

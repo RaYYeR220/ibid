@@ -2,8 +2,10 @@
 
 Phone numbers in family.md start unverified (and a changed or re-entered number starts over): Ibid routes
 inbound calls by a number only after the narrator confirmed their name on a call Ibid placed to it (see
-pipeline.ingest). A number another family already holds is refused. When a call reached a wrong number,
-Ibid drops it and says so in the sync report; the family may re-enter it if they are sure.
+pipeline.ingest). A number another family already holds is refused. When a call reached a wrong number, or
+identity calls kept ending without a result, Ibid stops calling that narrator and says so in the sync
+report. Only an edit to that narrator's own line in family.md (compared with the text Ibid last synced)
+re-enters the number or lifts the pause; an edit elsewhere in the file does not.
 """
 
 import hashlib
@@ -25,7 +27,7 @@ from ibid.pipeline import chapter as chapter_md
 from ibid.pipeline import memory, reviews
 from ibid.pipeline.book import is_held
 from ibid.pipeline.publishing import baselines, blocked_key, book_key
-from ibid.pipeline.rows import denied_key, load_story, phone_key, survivor
+from ibid.pipeline.rows import denied_key, load_story, paused_key, phone_key, survivor, unconfirmed_key
 from ibid.providers.box import BoxConflict, BoxItem
 
 log = logging.getLogger(__name__)
@@ -36,6 +38,11 @@ DENIED_NUMBER = (
     "stopped calling it. Please check {name}'s number in family.md; if you're sure it is right, re-enter it "
     "(edit {name}'s line) and Ibid will try it again."
 )
+PAUSED_NOTE = (
+    "Ibid tried {name}'s number {tries} in a row and could not confirm it reaches {name}, so Ibid has stopped "
+    "calling it for now. Edit {name}'s line in family.md to try again."
+)
+DAY_NAMES = {number: day.capitalize() for day, number in familyfile.DAYS.items()}
 NARRATOR_FIELDS = ("relation", "phone_e164", "tz", "call_day", "call_hour")
 _CHAPTER_PATH = re.compile(rf"^{re.escape(chapter_md.CHAPTERS_FOLDER)}/(\d+)-")
 _RENDER_TRAILER = re.compile(r"<!--\s*ibid:story=(\d+)\s+sha=([0-9a-f]{64})\s*-->\s*$")
@@ -85,6 +92,11 @@ class _Read:
 
 def report_key(family_id: int) -> str:
     return f"boxsync.report:{family_id}"
+
+
+def family_text_key(family_id: int) -> str:
+    """kv: the family.md text Ibid last synced, to tell which narrator lines the family edited."""
+    return f"boxsync.family_text:{family_id}"
 
 
 def marked_key(family_id: int) -> str:
@@ -155,6 +167,8 @@ async def ensure_family_folder(ctx: Ctx, family: Family) -> FamilyFolder:
                 raise
             continue
         _track(ctx, book_key(family.id, name), item.id, item.etag, _sha1(data), text)
+        if name == familyfile.FAMILY_FILE:
+            db.kv_set(ctx.conn, family_text_key(family.id), text)
         files[name] = item
     return FamilyFolder(root, chapters, held, files)
 
@@ -163,7 +177,7 @@ async def sync(ctx: Ctx, family: Family) -> SyncReport:
     folder = await ensure_family_folder(ctx, family)
     report = SyncReport()
     await _sync_family(ctx, family, folder, report)
-    report.notes = denied_notes(ctx.conn, family)
+    report.notes = [*denied_notes(ctx.conn, family), *paused_notes(ctx.conn, family)]
     await _sync_questions(ctx, family, folder, report)
     await _sync_reviews(ctx, family, folder, report)
     await _sync_chapters(ctx, family, folder, report)
@@ -187,8 +201,10 @@ async def _sync_family(ctx: Ctx, family: Family, folder: FamilyFolder, report: S
         return
     parsed = familyfile.parse_family(got.text)
     with transaction(ctx.conn):
-        changed, rejected = _upsert_narrators(ctx.conn, family, parsed.narrators)
+        edited = _edited_lines(ctx.conn, family, parsed.narrators)
+        changed, rejected = _upsert_narrators(ctx.conn, family, parsed.narrators, edited)
         _track(ctx, path, item.id, item.etag, got.sha1, got.text)
+        db.kv_set(ctx.conn, family_text_key(family.id), got.text)
     report.narrators_upserted += changed
     report.changed_files.append(name)
     report.unparsed_lines.extend(f"{name}: {line}" for line in [*parsed.unparsed, *rejected])
@@ -200,18 +216,51 @@ def _family_rows(conn: sqlite3.Connection, family: Family) -> list[sqlite3.Row]:
     return [r for r in rows if str(r["relation"] or "").casefold() not in familyfile.RESERVED_RELATIONS]
 
 
+def _edited_lines(conn: sqlite3.Connection, family: Family, lines: list[NarratorLine]) -> set[str]:
+    """Names (casefolded) whose line differs from the family.md text Ibid last synced; none when Ibid has
+    no record of that text."""
+    before_text = db.kv_get(conn, family_text_key(family.id))
+    if before_text is None:
+        return set()
+    before = {n.name.casefold(): n.line for n in familyfile.parse_family(before_text).narrators}
+    return {n.name.casefold() for n in lines if before.get(n.name.casefold()) != n.line}
+
+
+def _note(conn: sqlite3.Connection, key: str) -> dict[str, object] | None:
+    raw = db.kv_get(conn, key)
+    if raw is None:
+        return None
+    try:
+        note = json.loads(raw)
+    except ValueError:
+        return {}
+    return note if isinstance(note, dict) else {}
+
+
+def paused_notes(conn: sqlite3.Connection, family: Family) -> list[str]:
+    """One line per narrator Ibid stopped calling after identity calls without a result."""
+    out: list[str] = []
+    rows = conn.execute("SELECT id, name, call_day FROM narrators WHERE family_id=? ORDER BY id", (family.id,))
+    for r in rows.fetchall():
+        note = _note(conn, paused_key(int(r["id"])))
+        if note is None:
+            continue
+        count = note.get("count")
+        count = count if isinstance(count, int) and not isinstance(count, bool) else 3
+        day = DAY_NAMES.get(r["call_day"]) if r["call_day"] is not None else None
+        tries = f"on {count} {day}s" if day else f"{count} times"
+        out.append(PAUSED_NOTE.format(name=flat(str(r["name"])), tries=tries))
+    return out
+
+
 def denied_notes(conn: sqlite3.Connection, family: Family) -> list[str]:
     """One line per narrator whose number turned out to be a wrong number, until the family enters one again."""
     out: list[str] = []
     for r in conn.execute("SELECT id, name FROM narrators WHERE family_id=? ORDER BY id", (family.id,)).fetchall():
-        raw = db.kv_get(conn, denied_key(int(r["id"])))
-        if raw is None:
+        note = _note(conn, denied_key(int(r["id"])))
+        if note is None:
             continue
-        try:
-            note = json.loads(raw)
-        except ValueError:
-            note = {}
-        day = str(note.get("at") or "")[:10] if isinstance(note, dict) else ""
+        day = str(note.get("at") or "")[:10]
         out.append(DENIED_NUMBER.format(name=flat(str(r["name"])), when=f" on {day}" if day else ""))
     return out
 
@@ -224,13 +273,15 @@ def _claimed_elsewhere(conn: sqlite3.Connection, family: Family, phone: str) -> 
 
 
 def _upsert_narrators(
-    conn: sqlite3.Connection, family: Family, lines: list[NarratorLine]
+    conn: sqlite3.Connection, family: Family, lines: list[NarratorLine], edited: set[str]
 ) -> tuple[int, list[str]]:
     """Insert or update by name (case-insensitive); only fields the line gives are written, none removed.
 
     A number another family already holds is refused. A line whose number belongs to a narrator of this
     family whose name is no longer in the file renames that narrator. A new or re-entered number starts
-    unverified and clears a wrong-number note. Returns (rows changed, refused lines).
+    unverified and clears a wrong-number note. A narrator whose number was a wrong number keeps no number
+    until their line is edited (edited: casefolded names); editing the line also lifts a pause. Returns
+    (rows changed, refused lines).
     """
     changed = 0
     refused: list[str] = []
@@ -262,10 +313,18 @@ def _upsert_narrators(
             )
             changed += 1
             continue
+        rid = int(row["id"])
+        touched = line.name.casefold() in edited
+        if not touched and db.kv_get(conn, denied_key(rid)) is not None:
+            given.pop("phone_e164", None)
+        if touched:
+            db.kv_delete(conn, paused_key(rid))
+            db.kv_delete(conn, unconfirmed_key(rid))
         diff: dict[str, object] = {k: v for k, v in given.items() if row[k] != v}
-        if phone and phone_key(row["phone_e164"]) != phone:
+        if "phone_e164" in given and phone_key(row["phone_e164"]) != phone:
             diff["phone_verified_at"] = None
-            db.kv_delete(conn, denied_key(int(row["id"])))
+            for key in (denied_key(rid), paused_key(rid), unconfirmed_key(rid)):
+                db.kv_delete(conn, key)
         if diff:
             conn.execute(
                 f"UPDATE narrators SET {', '.join(f'{k}=?' for k in diff)} WHERE id=?", (*diff.values(), row["id"])

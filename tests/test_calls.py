@@ -264,7 +264,7 @@ async def test_confirm_identity_verifies_phone(wired: Ctx) -> None:
     assert ingest.IDENTITY_INSTRUCTIONS == (
         "Did the person who answered confirm that they are the person named in state.expected_name?"
     )
-    assert ingest.WRONG_NUMBER_INSTRUCTIONS == (
+    assert ingest.WRONG_NUMBER_INSTRUCTIONS.startswith(
         "Did someone on the call say that the person named in state.expected_name does not live at or "
         "cannot be reached at this number (a wrong number)?"
     )
@@ -273,6 +273,76 @@ async def test_confirm_identity_verifies_phone(wired: Ctx) -> None:
     assert asked["subject"] == ("call", call_id)
     assert decision_actions(ctx)[ingest.IDENTITY_QUESTION] == "auto"
     assert ctx.conn.execute("SELECT COUNT(*) FROM stories WHERE created_call_id=?", (call_id,)).fetchone()[0] == 1
+
+
+async def test_wrong_number_instruction_excludes_unavailable(wired: Ctx) -> None:
+    ctx = wired
+    outbound_conv(ctx, "conv_hosp", "Walt can't come to the phone, he's in hospital this week.")
+    judge(ctx, 0.1, 0.1)
+    ctx.ollama.queue(units(), [])
+
+    await ingest.ingest_conversation(ctx, "conv_hosp")
+
+    sent = ctx.jev.calls[0]["questions"][ingest.WRONG_NUMBER_QUESTION]["instructions"]
+    assert sent.endswith(
+        "Being out, busy, asleep, ill or unavailable right now, someone else answering for them, a voicemail "
+        "greeting, or not knowing who is calling does NOT count."
+    )
+    assert "(a wrong number)?" in sent
+
+
+async def unconfirmed_call(ctx: Ctx, conv_id: str, confirm: float = 0.3) -> None:
+    outbound_conv(ctx, conv_id, "Hello? Who is this?")
+    judge(ctx, confirm, 0.1)
+    ctx.ollama.queue(units(), [])
+    await ingest.ingest_conversation(ctx, conv_id)
+
+
+def kv_json(ctx: Ctx, key: str) -> dict[str, Any] | None:
+    raw = db.kv_get(ctx.conn, key)
+    return None if raw is None else json.loads(raw)
+
+
+async def test_three_unconfirmed_identity_calls_pause_narrator(wired: Ctx, clock: FakeClock) -> None:
+    ctx = wired
+    for i in range(2):
+        await unconfirmed_call(ctx, f"conv_u{i}")
+        assert kv_json(ctx, ingest.paused_key(1)) is None
+    assert kv_json(ctx, ingest.unconfirmed_key(1)) == {"phone": WALT, "calls": ["conv_u0", "conv_u1"]}
+
+    await unconfirmed_call(ctx, "conv_u2")
+
+    paused = kv_json(ctx, ingest.paused_key(1))
+    assert paused == {"phone": WALT, "count": 3, "at": "2026-11-29T16:00:00Z"}
+    assert kv_json(ctx, ingest.unconfirmed_key(1)) is None
+    assert ctx.thresholds.identity_attempts == 3
+    next_week = SUNDAY_16Z + timedelta(days=7)
+    assert schedule.due(ctx.conn, next_week) == []
+    clock.now = next_week
+    assert await calls.place_outbound(ctx, 1, int(next_week.timestamp())) is None
+    assert ctx.elevenlabs.outbound == []
+    report = await boxsync.sync(ctx, load_family(ctx.conn, 1))
+    [note] = report.notes
+    assert "Walt" in note and "3 Sundays in a row" in note and "family.md" in note and WALT not in note
+
+    db.kv_delete(ctx.conn, ingest.paused_key(1))
+    assert [n.id for n in schedule.due(ctx.conn, next_week)] == [1]
+
+
+async def test_unconfirmed_count_is_per_call_and_reset_by_a_result(wired: Ctx) -> None:
+    ctx = wired
+    await unconfirmed_call(ctx, "conv_a")
+    row = ctx.conn.execute("SELECT id FROM calls WHERE el_conversation_id='conv_a'").fetchone()
+    ctx.conn.execute("UPDATE calls SET status='ingesting' WHERE id=?", (row[0],))
+    db.kv_delete(ctx.conn, f"ingest.units:{row[0]}")
+    ctx.ollama.queue(units(), [])
+    await ingest.ingest_conversation(ctx, "conv_a")
+    assert kv_json(ctx, ingest.unconfirmed_key(1)) == {"phone": WALT, "calls": ["conv_a"]}
+
+    await unconfirmed_call(ctx, "conv_b", confirm=0.95)
+
+    assert kv_json(ctx, ingest.unconfirmed_key(1)) is None
+    assert phone_row(ctx)["phone_verified_at"] is not None
 
 
 async def test_identity_judged_on_whole_transcript_capped(wired: Ctx) -> None:

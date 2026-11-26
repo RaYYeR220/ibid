@@ -132,6 +132,9 @@ async def place_outbound(ctx: Ctx, narrator_id: int, due_unix: int | None = None
     if schedule.recently_called(conn, narrator_id, now):
         log.info("outbound call to narrator %s skipped: called in the last six days", narrator_id)
         return None
+    if schedule.paused(conn, narrator_id):
+        log.info("outbound call to narrator %s skipped: paused until the family edits their line", narrator_id)
+        return None
     agent_id = db.kv_get(conn, AGENT_KEY)
     number_id = db.kv_get(conn, PHONE_NUMBER_KEY)
     if not agent_id or not number_id:

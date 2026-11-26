@@ -11,6 +11,8 @@ never ingested) and the family gets a note. A spouse or carer answering, voicema
 not a wrong number. Everything else leaves the number unverified and the call is ingested normally: Ibid
 itself dialled that number for that narrator at the family's request, so what was said belongs to that
 family's archive. An inbound call from an unverified number is parked, never filed in the public guestbook.
+After identity_attempts such calls in a row to the same number with no result (voicemail every week), Ibid
+pauses that narrator until the family edits their line in family.md.
 
 Honest limit: verification confirms the name, not the family. Someone who answers "yes, this is Walt" at
 the number the family gave proves they answer to that name there, not that they are the family's Walt.
@@ -39,9 +41,11 @@ from ibid.pipeline.rows import (
     load_narrator,
     load_story,
     match_phone,
+    paused_key,
     phone_key,
     survivor,
     teller_name,
+    unconfirmed_key,
 )
 from ibid.pipeline.segment import StoryUnit
 from ibid.providers.elevenlabs import Conversation
@@ -69,7 +73,8 @@ IDENTITY_INSTRUCTIONS = "Did the person who answered confirm that they are the p
 WRONG_NUMBER_QUESTION = "wrong_number"
 WRONG_NUMBER_INSTRUCTIONS = (
     "Did someone on the call say that the person named in state.expected_name does not live at or cannot be "
-    "reached at this number (a wrong number)?"
+    "reached at this number (a wrong number)? Being out, busy, asleep, ill or unavailable right now, someone "
+    "else answering for them, a voicemail greeting, or not knowing who is calling does NOT count."
 )
 IDENTITY_TURNS = 40
 IDENTITY_TURN_CHARS = 500
@@ -359,6 +364,43 @@ def _deny(ctx: Ctx, conv_id: str, call_id: int, narrator: Narrator, caller: str,
         db.kv_set(conn, parked_key(conv_id), DENIED_NOTE)
 
 
+def _load_json(conn: sqlite3.Connection, key: str) -> dict[str, Any]:
+    try:
+        data = json.loads(db.kv_get(conn, key) or "{}")
+    except ValueError:
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def _identity_settled(conn: sqlite3.Connection, narrator_id: int) -> None:
+    """A result (confirmed or wrong number) ends the run of unconfirmed identity calls."""
+    db.kv_delete(conn, unconfirmed_key(narrator_id))
+    db.kv_delete(conn, paused_key(narrator_id))
+
+
+def _identity_unsettled(ctx: Ctx, conv_id: str, narrator: Narrator, caller: str) -> None:
+    """One more identity call to this number that ended without a result; counted once per call. After
+    identity_attempts in a row the narrator is paused (no more calls) until the family edits their line."""
+    phone = phone_key(caller)
+    if phone != phone_key(narrator.phone_e164):
+        return
+    conn = ctx.conn
+    seen = _load_json(conn, unconfirmed_key(narrator.id))
+    prior = seen.get("calls") if seen.get("phone") == phone else None
+    tried = [str(c) for c in prior] if isinstance(prior, list) else []
+    if conv_id in tried:
+        return
+    tried.append(conv_id)
+    with transaction(conn):
+        if len(tried) >= ctx.thresholds.identity_attempts:
+            paused = {"phone": phone, "count": len(tried), "at": _stamp(ctx)}
+            db.kv_set(conn, paused_key(narrator.id), json.dumps(paused))
+            db.kv_delete(conn, unconfirmed_key(narrator.id))
+            log.warning("narrator %s paused: %d identity calls without a result", narrator.id, len(tried))
+        else:
+            db.kv_set(conn, unconfirmed_key(narrator.id), json.dumps({"phone": phone, "calls": tried}))
+
+
 async def _confirm_identity(ctx: Ctx, conv_id: str, conv: Conversation, call_id: int) -> bool:
     """On a call Ibid placed to an unverified number: verify it, or park the call on a clear wrong number.
     True when the call was parked."""
@@ -368,11 +410,13 @@ async def _confirm_identity(ctx: Ctx, conv_id: str, conv: Conversation, call_id:
     judged = await _identity_ps(ctx, call_id, narrator, conv)
     if judged is None:
         log.info("call %s: nobody answered the identity question; the number stays unverified", conv_id)
+        _identity_unsettled(ctx, conv_id, narrator, conv.caller or "")
         return False
     (confirm, confirm_id), (wrong, wrong_id) = judged[IDENTITY_QUESTION], judged[WRONG_NUMBER_QUESTION]
     t = ctx.thresholds
     if wrong >= t.identity_wrong_number and confirm < t.identity_deny_max_confirm:
         _deny(ctx, conv_id, call_id, narrator, conv.caller or "", [confirm_id, wrong_id])
+        _identity_settled(ctx.conn, narrator.id)
         return True
     ctx.jev.record_action(wrong_id, "skip")
     if confirm >= t.identity_confirm:
@@ -382,8 +426,10 @@ async def _confirm_identity(ctx: Ctx, conv_id: str, conv: Conversation, call_id:
                 "UPDATE narrators SET phone_verified_at=? WHERE id=? AND phone_verified_at IS NULL",
                 (_stamp(ctx), narrator.id),
             )
+        _identity_settled(ctx.conn, narrator.id)
         return False
     ctx.jev.record_action(confirm_id, "skip")
+    _identity_unsettled(ctx, conv_id, narrator, conv.caller or "")
     return False
 
 

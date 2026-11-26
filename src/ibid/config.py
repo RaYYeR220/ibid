@@ -29,6 +29,7 @@ class Thresholds(BaseModel):
     identity_confirm: float = 0.85
     identity_wrong_number: float = 0.85
     identity_deny_max_confirm: float = 0.50
+    identity_attempts: int = 3
 
 
 def _default_data_dir() -> Path:

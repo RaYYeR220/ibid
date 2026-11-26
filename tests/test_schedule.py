@@ -3,6 +3,7 @@ import sqlite3
 from datetime import UTC, datetime, timedelta
 
 from ibid import db, jobs, schedule
+from ibid.pipeline.rows import paused_key
 
 SUNDAY_16Z = datetime(2026, 11, 29, 16, 0, tzinfo=UTC)
 
@@ -85,6 +86,14 @@ def test_not_due_within_6_days(conn: sqlite3.Connection) -> None:
     assert schedule.recently_called(conn, 2, SUNDAY_16Z)
     assert not schedule.recently_called(conn, 3, SUNDAY_16Z)
     assert due_ids(conn, SUNDAY_16Z + timedelta(days=7)) == [1, 2, 3]
+
+
+def test_due_skips_paused_narrators(conn: sqlite3.Connection) -> None:
+    add_family(conn)
+    add_narrator(conn, 1, "Walt")
+    add_narrator(conn, 2, "June", phone="+15705550102")
+    db.kv_set(conn, paused_key(1), json.dumps({"phone": "+15705550101", "count": 3, "at": "2026-11-22T16:30:00Z"}))
+    assert due_ids(conn, SUNDAY_16Z) == [2]
 
 
 def test_wake_enqueues_only_and_dedupes_per_day(conn: sqlite3.Connection) -> None:

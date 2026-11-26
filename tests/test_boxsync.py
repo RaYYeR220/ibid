@@ -753,6 +753,67 @@ async def test_family_md_phone_change_resets_verification(ctx: Ctx, halloran: di
     assert verified(ctx.conn)[-1] == ("Ruth", "+15705550123", None)
 
 
+WALT_LINE = "- Walt (grandfather) +1 570 555 0101 — calls Sunday 11:00 America/New_York"
+JUNE_LINE = "- June (grandmother) +1 570 555 0102"
+
+
+async def synced_walt_and_june(ctx: Ctx) -> None:
+    await boxsync.sync(ctx, family(ctx))
+    await edit_family_md(ctx, f"{WALT_LINE}\n{JUNE_LINE}\n")
+    assert verified(ctx.conn)[0][1] == "+15705550101"
+
+
+def wrong_number(ctx: Ctx) -> None:
+    ctx.conn.execute("UPDATE narrators SET phone_e164=NULL, phone_verified_at=NULL WHERE id=1")
+    db.kv_set(ctx.conn, ingest.denied_key(1), json.dumps({"phone": "+15705550101", "at": "2026-11-29T16:10:00Z"}))
+
+
+async def test_unrelated_family_md_edit_keeps_denied_number_cleared(ctx: Ctx, halloran: dict[str, int]) -> None:
+    await synced_walt_and_june(ctx)
+    wrong_number(ctx)
+
+    report = await edit_family_md(ctx, f"{WALT_LINE}\n{JUNE_LINE} — calls Saturday 15:00 America/New_York\n")
+
+    assert verified(ctx.conn)[0] == ("Walt", None, None)
+    assert db.kv_get(ctx.conn, ingest.denied_key(1)) is not None
+    assert len(report.notes) == 1 and "wrong number" in report.notes[0]
+    june = ctx.conn.execute("SELECT call_day, call_hour FROM narrators WHERE id=2").fetchone()
+    assert tuple(june) == (5, 15)
+    walt = ctx.conn.execute("SELECT call_day, call_hour, tz FROM narrators WHERE id=1").fetchone()
+    assert tuple(walt) == (6, 11, "America/New_York")
+
+
+async def test_editing_the_narrator_line_reenters_number(ctx: Ctx, halloran: dict[str, int]) -> None:
+    await synced_walt_and_june(ctx)
+    wrong_number(ctx)
+    retyped = "- Walt (grandfather) +1 (570) 555-0101 — calls Sunday 11:00 America/New_York"
+
+    report = await edit_family_md(ctx, f"{retyped}\n{JUNE_LINE}\n")
+
+    assert verified(ctx.conn)[0] == ("Walt", "+15705550101", None)
+    assert db.kv_get(ctx.conn, ingest.denied_key(1)) is None
+    assert report.notes == []
+
+
+async def test_editing_line_clears_pause(ctx: Ctx, halloran: dict[str, int]) -> None:
+    await synced_walt_and_june(ctx)
+    paused = {"phone": "+15705550101", "count": 3, "at": "2026-12-13T16:30:00Z"}
+    db.kv_set(ctx.conn, ingest.paused_key(1), json.dumps(paused))
+
+    unrelated = await edit_family_md(ctx, f"{WALT_LINE}\n- June (grandma) +1 570 555 0102\n")
+
+    assert db.kv_get(ctx.conn, ingest.paused_key(1)) is not None
+    [note] = unrelated.notes
+    assert "Walt" in note and "3 Sundays in a row" in note and "family.md" in note
+    assert verified(ctx.conn)[0] == ("Walt", "+15705550101", None)
+
+    retyped = "- Walt (grandfather) +1 (570) 555-0101 — calls Sunday 11:00 America/New_York"
+    edited = await edit_family_md(ctx, f"{retyped}\n- June (grandma) +1 570 555 0102\n")
+
+    assert db.kv_get(ctx.conn, ingest.paused_key(1)) is None
+    assert edited.notes == []
+
+
 async def test_family_can_reenter_denied_number(ctx: Ctx, halloran: dict[str, int]) -> None:
     await boxsync.sync(ctx, family(ctx))
     ctx.conn.execute("UPDATE narrators SET phone_e164=NULL WHERE id=1")
