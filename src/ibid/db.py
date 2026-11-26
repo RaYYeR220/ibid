@@ -114,7 +114,9 @@ CREATE TABLE IF NOT EXISTS reviews (
     prompt TEXT NOT NULL,
     box_line_key TEXT,
     status TEXT NOT NULL DEFAULT 'open' CHECK (status IN ('open','yes','no')),
-    resolved_at TEXT
+    resolved_at TEXT,
+    telling_id INTEGER REFERENCES tellings(id),
+    candidate_story_id INTEGER REFERENCES stories(id)
 );
 CREATE TABLE IF NOT EXISTS questions (
     id INTEGER PRIMARY KEY,
@@ -166,5 +168,15 @@ def connect(path: Path) -> sqlite3.Connection:
     return conn
 
 
+REVIEW_LINK_COLUMNS = {
+    "telling_id": "INTEGER REFERENCES tellings(id)",
+    "candidate_story_id": "INTEGER REFERENCES stories(id)",
+}
+
+
 def migrate(conn: sqlite3.Connection) -> None:
     conn.executescript(SCHEMA)
+    have = {r[1] for r in conn.execute("PRAGMA table_info(reviews)")}
+    for name, decl in REVIEW_LINK_COLUMNS.items():
+        if name not in have:
+            conn.execute(f"ALTER TABLE reviews ADD COLUMN {name} {decl}")

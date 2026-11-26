@@ -1,10 +1,10 @@
 from dataclasses import dataclass
 
+from ibid.config import Thresholds
 from ibid.models import Family
 from ibid.providers.pinecone import Pinecone
 
-TOP_K = 5
-MIN_SCORE = 0.35
+FETCH_TELLINGS = 15
 
 
 @dataclass(frozen=True)
@@ -39,16 +39,21 @@ async def remember(
 
 
 async def candidates(
-    pinecone: Pinecone, family: Family, text: str, exclude_story: int | None = None
+    pinecone: Pinecone,
+    family: Family,
+    text: str,
+    thresholds: Thresholds,
+    exclude_story: int | None = None,
 ) -> list[Candidate]:
-    hits = await pinecone.search(_ns(family), text, top_k=TOP_K, rerank=True)
+    hits = await pinecone.search(_ns(family), text, top_k=FETCH_TELLINGS, rerank=True)
     best: dict[int, float] = {}
     for h in hits:
         raw = h.fields.get("story_id")
-        if raw is None or h.score < MIN_SCORE:
+        if raw is None or h.score < thresholds.retell_candidate_min_score:
             continue
         sid = int(raw)
         if sid == exclude_story:
             continue
         best[sid] = max(best.get(sid, h.score), h.score)
-    return [Candidate(s, sc) for s, sc in sorted(best.items(), key=lambda kv: -kv[1])]
+    ranked = sorted(best.items(), key=lambda kv: -kv[1])
+    return [Candidate(s, sc) for s, sc in ranked[: thresholds.retell_candidate_stories]]

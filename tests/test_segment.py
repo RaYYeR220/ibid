@@ -15,7 +15,7 @@ def transcript() -> list[Turn]:
     ]
 
 
-async def test_segment_drops_interviewer_turns() -> None:
+async def test_segment_drops_short_units_and_labels_roles() -> None:
     ollama = FakeOllama(
         [
             [
@@ -36,3 +36,17 @@ async def test_segment_no_narrator_speech_makes_no_call() -> None:
     ollama = FakeOllama()
     assert await segment.split(ollama, "m", [Turn("agent", "Hello?", 0.0)], NARRATOR) == []
     assert ollama.calls == []
+
+
+async def test_segment_unit_text_rebuilt_from_narrator_turns() -> None:
+    ollama = FakeOllama(
+        [[{"title": "The farm", "text": "INVENTED interviewer words " + LONG, "start_s": 0.0, "end_s": 45.0}]]
+    )
+    units = await segment.split(ollama, "m", transcript(), NARRATOR)
+    assert units[0].title == "The farm"
+    assert units[0].text == LONG
+
+
+async def test_segment_range_without_narrator_turn_drops_unit() -> None:
+    ollama = FakeOllama([[{"title": "Ghost", "text": LONG, "start_s": 100.0, "end_s": 120.0}]])
+    assert await segment.split(ollama, "m", transcript(), NARRATOR) == []

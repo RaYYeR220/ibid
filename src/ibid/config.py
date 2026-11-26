@@ -24,6 +24,8 @@ class Thresholds(BaseModel):
     verdict_contradicts: float = 0.85
     privacy_hold: float = 0.50
     wrap_up: float = 0.75
+    retell_candidate_min_score: float = 0.35
+    retell_candidate_stories: int = 5
 
 
 def _default_data_dir() -> Path:

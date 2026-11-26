@@ -89,3 +89,24 @@ def test_load_secrets_atomic_no_temp_left(tmp_path: Path) -> None:
 def test_load_secrets_mode_0600(tmp_path: Path) -> None:
     config.load_secrets(tmp_path)
     assert (tmp_path / "secrets.json").stat().st_mode & 0o777 == 0o600
+
+
+def test_reviews_link_columns_on_fresh_and_old_db(conn: sqlite3.Connection, tmp_path: Path) -> None:
+    cols = {r["name"] for r in conn.execute("PRAGMA table_info(reviews)")}
+    assert {"telling_id", "candidate_story_id"} <= cols
+    old = db.connect(tmp_path / "old.db")
+    old.execute(
+        "CREATE TABLE reviews (id INTEGER PRIMARY KEY, decision_id INTEGER, prompt TEXT NOT NULL, "
+        "box_line_key TEXT, status TEXT NOT NULL DEFAULT 'open', resolved_at TEXT)"
+    )
+    db.migrate(old)
+    db.migrate(old)
+    cols = {r["name"] for r in old.execute("PRAGMA table_info(reviews)")}
+    assert {"telling_id", "candidate_story_id"} <= cols
+    old.close()
+
+
+def test_candidate_threshold_defaults() -> None:
+    t = config.Thresholds()
+    assert t.retell_candidate_min_score == 0.35
+    assert t.retell_candidate_stories == 5

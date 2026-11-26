@@ -33,10 +33,14 @@ class StoryUnit:
     end_s: float
 
 
+def _is_narrator(turn: Turn) -> bool:
+    return turn.role == "user"
+
+
 def _render(transcript: list[Turn], narrator: Narrator) -> str:
     lines = []
     for t in transcript:
-        who = "INTERVIEWER" if t.role == "agent" else f"NARRATOR ({narrator.name})"
+        who = f"NARRATOR ({narrator.name})" if _is_narrator(t) else "INTERVIEWER"
         lines.append(f"[{t.t_s:.1f}s] {who}: {t.text}")
     return "\n".join(lines)
 
@@ -44,15 +48,21 @@ def _render(transcript: list[Turn], narrator: Narrator) -> str:
 async def split(
     ollama: Ollama, model: str, transcript: list[Turn], narrator: Narrator
 ) -> list[StoryUnit]:
-    if not any(t.role == "user" and t.text.strip() for t in transcript):
+    if not any(_is_narrator(t) and t.text.strip() for t in transcript):
         return []
     messages = [
         {"role": "system", "content": INSTRUCTION},
         {"role": "user", "content": _render(transcript, narrator)},
     ]
     out = await ollama.chat_json(messages, model, list[StoryUnitOut])
-    return [
-        StoryUnit(u.title.strip(), u.text.strip(), u.start_s, u.end_s)
-        for u in out
-        if len(u.text.split()) >= MIN_WORDS
-    ]
+    units: list[StoryUnit] = []
+    for u in out:
+        spoken = [
+            t.text.strip()
+            for t in transcript
+            if _is_narrator(t) and t.text.strip() and u.start_s <= t.t_s <= u.end_s
+        ]
+        text = " ".join(spoken)
+        if len(text.split()) >= MIN_WORDS:
+            units.append(StoryUnit(u.title.strip(), text, u.start_s, u.end_s))
+    return units

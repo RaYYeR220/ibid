@@ -21,6 +21,18 @@ class RetellDecision:
     story_id: int | None
     p: float
     decision_id: int | None
+    candidate_story_id: int | None = None
+    review_id: int | None = None
+
+    def __post_init__(self) -> None:
+        if self.kind == "merge" and self.story_id is None:
+            raise ValueError("a merge decision needs story_id")
+        if self.kind != "merge" and self.story_id is not None:
+            raise ValueError("story_id is set only for merge")
+        if self.kind == "ask" and self.review_id is None:
+            raise ValueError("an ask decision needs review_id")
+        if self.kind != "ask" and self.review_id is not None:
+            raise ValueError("review_id is set only for ask")
 
 
 @dataclass(frozen=True)
@@ -87,22 +99,30 @@ async def decide(
             jev.record_action(res.decision_id, "skip")
     if best.p >= thresholds.retell_auto:
         jev.record_action(best.decision_id, "auto")
-        return RetellDecision("merge", best_id, best.p, best.decision_id)
+        return RetellDecision("merge", best_id, best.p, best.decision_id, candidate_story_id=best_id)
     if best.p >= thresholds.retell_ask:
         title = states[f"s{best_id}"]["title"]
-        conn.execute(
-            "INSERT INTO reviews(decision_id, prompt, box_line_key, status) VALUES(?,?,?,?)",
+        cur = conn.execute(
+            "INSERT INTO reviews(decision_id, prompt, box_line_key, status, candidate_story_id) "
+            "VALUES(?,?,?,?,?)",
             (
                 best.decision_id,
                 f'Is this the same story as "{title}"? (p={best.p:.2f})',
                 f"review-{best.decision_id}",
                 "open",
+                best_id,
             ),
         )
         jev.record_action(best.decision_id, "ask")
-        return RetellDecision("ask", best_id, best.p, best.decision_id)
+        return RetellDecision(
+            "ask", None, best.p, best.decision_id, candidate_story_id=best_id, review_id=int(cur.lastrowid or 0)
+        )
     jev.record_action(best.decision_id, "skip")
     return RetellDecision("new", None, best.p, best.decision_id)
+
+
+def link_review(conn: sqlite3.Connection, review_id: int, telling_id: int) -> None:
+    conn.execute("UPDATE reviews SET telling_id=? WHERE id=?", (telling_id, review_id))
 
 
 async def new_details(
@@ -153,14 +173,17 @@ async def two_versions(
     questions = {
         f"two_versions_{i}": {
             "type": "noul",
-            "instructions": f"Do these two tellings genuinely disagree about {c.field}: "
-            f"A says {c.version_a}, B says {c.version_b}?",
+            "instructions": f"Do telling_a and telling_b genuinely disagree about conflicts.c{i}?",
         }
         for i, c in enumerate(found)
     }
     state = {
         "telling_a": {"narrator": narrator_a.name, "text": telling_a},
         "telling_b": {"narrator": narrator_b.name, "text": telling_b},
+        "conflicts": {
+            f"c{i}": {"field": c.field, "version_a": c.version_a, "version_b": c.version_b}
+            for i, c in enumerate(found)
+        },
     }
     results = await jev.ask_many(questions, state, ("call", call_id))
     kept: list[Disagreement] = []

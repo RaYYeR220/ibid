@@ -4,10 +4,12 @@ import sqlite3
 from collections.abc import AsyncIterator
 from typing import Any
 
-from pydantic import BaseModel, TypeAdapter
+from pydantic import BaseModel, TypeAdapter, ValidationError
 
+from ibid.gateway import GatewayError
 from ibid.providers.box import BoxConflict, BoxItem
 from ibid.providers.jev import ACTIONS, ChoiceResult, NoulResult
+from ibid.providers.ollama import LLMFormatError, _json_candidates
 from ibid.providers.pinecone import Hit
 
 Answer = float | tuple[str, float]
@@ -48,7 +50,13 @@ class FakeOllama:
         item = self._pop()
         adapter: TypeAdapter[T] = TypeAdapter(schema)
         if isinstance(item, str):
-            return adapter.validate_json(item)
+            error = "no JSON object or array found in reply"
+            for candidate in _json_candidates(item):
+                try:
+                    return adapter.validate_python(candidate)
+                except ValidationError as exc:
+                    error = str(exc)
+            raise LLMFormatError(f"model reply did not match schema: {error}", item)
         if isinstance(item, BaseModel):
             item = item.model_dump()
         elif isinstance(item, list):
@@ -97,6 +105,7 @@ class FakeJev:
     ) -> dict[str, NoulResult | ChoiceResult]:
         self.calls.append({"questions": questions, "state": state, "subject": subject})
         results: dict[str, NoulResult | ChoiceResult] = {}
+        request_json = json.dumps({"model": "jev-latest", "state": state, "questions": questions})
         for name, question in questions.items():
             answer = self._lookup(name)
             if question["type"] == "noul":
@@ -115,7 +124,7 @@ class FakeJev:
             cur = self.conn.execute(
                 "INSERT INTO decisions(kind, subject_type, subject_id, request_json, response_json, p, confidence) "
                 "VALUES(?,?,?,?,?,?,?)",
-                (name, subject[0], subject[1], json.dumps(questions), json.dumps(response), p, confidence),
+                (name, subject[0], subject[1], request_json, json.dumps(response), p, confidence),
             )
             decision_id = int(cur.lastrowid or 0)
             if question["type"] == "noul":
@@ -138,9 +147,15 @@ class FakeJev:
 class FakePinecone:
     """Records upserts; returns configured hits (all queries, or per query text via by_query)."""
 
-    def __init__(self, hits: list[Hit] | None = None, by_query: dict[str, list[Hit]] | None = None) -> None:
+    def __init__(
+        self,
+        hits: list[Hit] | None = None,
+        by_query: dict[str, list[Hit]] | None = None,
+        by_ns: dict[str, list[Hit]] | None = None,
+    ) -> None:
         self.hits = list(hits or [])
         self.by_query = dict(by_query or {})
+        self.by_ns = dict(by_ns or {})
         self.upserts: list[tuple[str, list[dict[str, Any]]]] = []
         self.searches: list[dict[str, Any]] = []
 
@@ -160,7 +175,8 @@ class FakePinecone:
         rerank: bool = True,
     ) -> list[Hit]:
         self.searches.append({"ns": ns, "text": text, "top_k": top_k, "filter": filter, "rerank": rerank})
-        return list(self.by_query.get(text, self.hits))[:top_k]
+        pool = self.by_query.get(text, self.by_ns.get(ns, self.hits))
+        return list(pool)[:top_k]
 
 
 class FakeBox:
@@ -207,6 +223,8 @@ class FakeBox:
         return self.files[file_id]["data"]
 
     async def upload(self, folder_id: str, name: str, data: bytes) -> BoxItem:
+        if any(f["folder"] == folder_id and f["name"] == name for f in self.files.values()):
+            raise GatewayError("box", 409, f"item with name '{name}' already exists")
         fid = self._new_id()
         self.files[fid] = {"folder": folder_id, "name": name, "data": data, "version": 1}
         return self._item(fid)
@@ -215,7 +233,7 @@ class FakeBox:
         self, file_id: str, data: bytes, if_match_etag: str | None = None, name: str | None = None
     ) -> BoxItem:
         f = self.files[file_id]
-        if if_match_etag is not None and if_match_etag != str(f["version"]):
+        if if_match_etag and if_match_etag != str(f["version"]):
             raise BoxConflict(f"file {file_id} changed since etag {if_match_etag}")
         f["data"] = data
         f["version"] += 1
