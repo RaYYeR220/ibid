@@ -5,7 +5,7 @@ import pytest
 import respx
 
 from ibid.gateway import GATEWAY_BASE, GatewayClient
-from ibid.providers.box import Box, BoxConflict
+from ibid.providers.box import Box, BoxConflict, BoxDownloadError
 
 B = f"{GATEWAY_BASE}/box/bx1"
 ENTRY = {"entries": [{"id": "9", "name": "c.md", "type": "file", "sha1": "abc", "etag": "3"}]}
@@ -106,3 +106,36 @@ async def test_box_ensure_folder_409_relists(box: Box) -> None:
     respx.get(f"{B}/2.0/folders/0/items").mock(side_effect=listing)
     respx.post(f"{B}/2.0/folders").respond(409, json={"message": "conflict"})
     assert await box.ensure_folder("0", "Ibid") == "7"
+
+
+@respx.mock
+@pytest.mark.parametrize("loc", ["http://dl.boxcloud.com/signed", "ftp://x/y"])
+async def test_box_download_rejects_non_https_redirect(box: Box, loc: str) -> None:
+    respx.get(f"{B}/2.0/files/9/content").respond(302, headers={"Location": loc})
+    with pytest.raises(BoxDownloadError):
+        await box.download("9")
+
+
+@respx.mock
+async def test_box_download_rejects_relative_redirect(box: Box) -> None:
+    respx.get(f"{B}/2.0/files/9/content").respond(302, headers={"Location": "/signed?x=1"})
+    with pytest.raises(BoxDownloadError):
+        await box.download("9")
+
+
+@respx.mock
+async def test_box_download_wraps_signed_fetch_errors(box: Box) -> None:
+    respx.get(f"{B}/2.0/files/9/content").respond(302, headers={"Location": "https://dl.boxcloud.com/s"})
+    respx.get("https://dl.boxcloud.com/s").mock(side_effect=httpx.ConnectError("boom"))
+    with pytest.raises(BoxDownloadError):
+        await box.download("9")
+
+
+@respx.mock
+async def test_box_upload_version_without_name_does_not_rename(box: Box) -> None:
+    route = respx.post(f"{B}/upload/files/9/content").respond(201, json=ENTRY)
+    await box.upload_version("9", b"new")
+    body = route.calls[0].request.content
+    CRLF = b"\r\n"
+    _, _, rest = body.partition(b'name="attributes"' + CRLF + CRLF)
+    assert rest.split(CRLF, 1)[0] == b"{}"

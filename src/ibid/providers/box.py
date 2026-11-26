@@ -1,5 +1,6 @@
 import json
 import uuid
+from urllib.parse import urlsplit
 from dataclasses import dataclass
 from typing import Any
 
@@ -22,6 +23,10 @@ class BoxConflict(Exception):
     pass
 
 
+class BoxDownloadError(Exception):
+    pass
+
+
 @dataclass(frozen=True)
 class BoxItem:
     id: str
@@ -41,10 +46,10 @@ def _item(raw: dict[str, Any]) -> BoxItem:
     )
 
 
-def build_multipart(attributes: dict[str, Any], name: str, data: bytes) -> tuple[bytes, str]:
+def build_multipart(attributes: dict[str, Any], name: str | None, data: bytes) -> tuple[bytes, str]:
     boundary = f"ibid{uuid.uuid4().hex}"
     attrs = json.dumps(attributes).encode("utf-8")
-    quoted = name.replace("\\", "\\\\").replace('"', '\\"')
+    quoted = (name or "file").replace("\\", "\\\\").replace('"', '\\"')
     parts = [
         f"--{boundary}".encode(),
         b'Content-Disposition: form-data; name="attributes"',
@@ -110,9 +115,18 @@ class Box:
         resp = await self.gw.request(PROVIDER, "GET", FILE_CONTENT_PATH.format(id=file_id))
         location = resp.headers.get("location")
         if resp.status_code in REDIRECTS and location:
-            async with httpx.AsyncClient(timeout=60.0) as plain:
-                got = await plain.get(location)
-            got.raise_for_status()
+            if urlsplit(location).scheme != "https" or not urlsplit(location).netloc:
+                raise BoxDownloadError(
+                    f"refusing non-https or relative download redirect for file {file_id}"
+                )
+            try:
+                async with httpx.AsyncClient(timeout=60.0) as plain:
+                    got = await plain.get(location)
+                got.raise_for_status()
+            except httpx.HTTPError as exc:
+                raise BoxDownloadError(
+                    f"signed download for file {file_id} failed: {type(exc).__name__}"
+                ) from exc
             return got.content
         return resp.content
 
@@ -124,9 +138,9 @@ class Box:
         return _item(resp.json()["entries"][0])
 
     async def upload_version(
-        self, file_id: str, data: bytes, if_match_etag: str | None = None, name: str = "chapter.md"
+        self, file_id: str, data: bytes, if_match_etag: str | None = None, name: str | None = None
     ) -> BoxItem:
-        body, ctype = build_multipart({"name": name}, name, data)
+        body, ctype = build_multipart({"name": name} if name else {}, name, data)
         headers = {"Content-Type": ctype}
         if if_match_etag:
             headers["If-Match"] = if_match_etag
