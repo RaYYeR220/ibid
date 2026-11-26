@@ -43,3 +43,12 @@ def test_escape() -> None:
 @pytest.mark.parametrize("bad", ["= x", "- x", "+ x", "/ x", "1. x", "// x"])
 def test_line_start_markers_are_neutralised(bad: str) -> None:
     assert book.build("Fox", [f"# T\n\n{bad}\n"]).startswith(b"%PDF")
+
+
+def test_book_skips_held_placeholder() -> None:
+    placeholder = "# Secret\n\n*This chapter is held for family review.*\n\n<!-- ibid:story=3 held -->\n"
+    assert book.chapter_to_typst(placeholder) == ""
+    with_ph = book.build("Fox", [CH, placeholder])
+    without = book.build("Fox", [CH])
+    assert with_ph.startswith(b"%PDF")
+    assert book.is_held(placeholder) and not book.is_held(CH)

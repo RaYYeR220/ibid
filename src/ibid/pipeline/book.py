@@ -7,6 +7,7 @@ import typst
 TEMPLATE = Path(__file__).resolve().parent.parent / "book" / "template.typ"
 _SPECIAL = set("\\#$*_@<>[]`~/")
 _TRAILER = re.compile(r"^<!--\s*ibid:.*-->\s*$")
+_HELD = re.compile(r"<!--\s*ibid:story=\S+\s+held\s*-->")
 _DEF = re.compile(r"^\[\^(\d+)\]:\s?(.*)$")
 _INLINE = re.compile(
     r"\[\^(?P<ref>\d+)\]"
@@ -50,7 +51,13 @@ def _inline(text: str, defs: dict[str, str], in_footnote: bool = False) -> str:
     return "".join(out)
 
 
+def is_held(md: str) -> bool:
+    return _HELD.search(md) is not None
+
+
 def chapter_to_typst(md: str) -> str:
+    if is_held(md):
+        return ""
     defs: dict[str, str] = {}
     lines: list[str] = []
     for line in md.splitlines():

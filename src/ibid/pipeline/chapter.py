@@ -1,3 +1,4 @@
+import difflib
 import hashlib
 import re
 import sqlite3
@@ -12,9 +13,7 @@ from ibid.providers.ollama import Ollama
 
 CHAPTERS_FOLDER = "chapters"
 HELD_FOLDER = "Held for review"
-PRESERVED_MIN = 0.95
 _FILLER = re.compile(r"\b(?:um+|uh+|erm|er)\b[,.]?\s*", re.IGNORECASE)
-_TOKEN = re.compile(r"[a-z']+|\d+")
 _SENTENCE_END = re.compile(r"[.!?]+[\"'”)]*(?=\s|$)")
 _CAP = re.compile(r"(^|[.!?]\s+)([a-z])")
 
@@ -32,21 +31,86 @@ class HumanEditPending(Exception):
         self.path = path
 
 
+FILLERS = {"um", "uh", "er", "erm", "hmm", "ah", "oh", "like", "well"}
+FILLER_BIGRAMS = {("you", "know"), ("i", "mean")}
+NUMBER_WORDS = {
+    "zero", "one", "two", "three", "four", "five", "six", "seven", "eight", "nine", "ten",
+    "eleven", "twelve", "thirteen", "fourteen", "fifteen", "sixteen", "seventeen", "eighteen",
+    "nineteen", "twenty", "thirty", "forty", "fifty", "sixty", "seventy", "eighty", "ninety",
+    "hundred", "thousand",
+}
+NEGATIONS = {"not", "no", "never", "nothing", "nobody", "none", "nor"}
+MAX_FALSE_START = 4
+COVERAGE_FLOOR = 0.90
+_WORD = re.compile(r"[\w']+", re.UNICODE)
+
+
+class HumanRemoved(HumanEditPending):
+    pass
+
+
 def _tokens(text: str) -> list[str]:
-    out: list[str] = []
-    for raw in _TOKEN.findall(text.lower()):
-        word = raw.strip("'")
-        if word.isdigit() or len(word) >= 4:
-            out.append(word)
-    return out
+    return [t.strip("'") for t in _WORD.findall(text.lower().replace("’", "'")) if t.strip("'")]
+
+
+def _protected(token: str) -> bool:
+    return (
+        any(c.isdigit() for c in token)
+        or token in NUMBER_WORDS
+        or token in NEGATIONS
+        or token.endswith("n't")
+    )
+
+
+def _filler_mask(tokens: list[str]) -> list[bool]:
+    mask = [t in FILLERS for t in tokens]
+    for i in range(len(tokens) - 1):
+        if (tokens[i], tokens[i + 1]) in FILLER_BIGRAMS:
+            mask[i] = mask[i + 1] = True
+    return mask
+
+
+def _deletion_ok(src: list[str], mask: list[bool], i1: int, i2: int) -> tuple[bool, int]:
+    """Whether src[i1:i2] may be dropped; second value counts non-filler tokens dropped."""
+    rest = [src[k] for k in range(i1, i2) if not mask[k]]
+    if not rest:
+        return True, 0
+    if any(_protected(t) for t in rest):
+        return False, 0
+    neighbours = {src[i1 - 1]} if i1 > 0 else set()
+    if i2 < len(src):
+        neighbours.add(src[i2])
+    if all(t in neighbours for t in rest):
+        return True, len(rest)
+    if len(rest) <= MAX_FALSE_START and i2 < len(src) and src[i2] == rest[0]:
+        return True, len(rest)
+    return False, 0
 
 
 def words_preserved(edited: str, source: str) -> bool:
-    mine = _tokens(edited)
-    if not mine:
-        return True
-    known = set(_tokens(source))
-    return sum(1 for t in mine if t in known) / len(mine) >= PRESERVED_MIN
+    src, ed = _tokens(source), _tokens(edited)
+    if not src:
+        return not ed
+    mask = _filler_mask(src)
+    substantive = [i for i, f in enumerate(mask) if not f]
+    if not substantive:
+        return not ed
+    if not ed:
+        return False
+    matcher = difflib.SequenceMatcher(None, src, ed, autojunk=False)
+    kept = 0
+    explained = 0
+    for tag, i1, i2, _, _ in matcher.get_opcodes():
+        if tag in ("insert", "replace"):
+            return False
+        if tag == "delete":
+            ok, dropped = _deletion_ok(src, mask, i1, i2)
+            if not ok:
+                return False
+            explained += dropped
+        elif tag == "equal":
+            kept += sum(1 for i in range(i1, i2) if not mask[i])
+    return kept >= COVERAGE_FLOOR * (len(substantive) - explained)
 
 
 def clean_words(source: str) -> str:
@@ -102,6 +166,10 @@ def _place_markers(body: str, claims: list[str]) -> str:
     return out
 
 
+def _flat(text: str) -> str:
+    return " ".join(text.split())
+
+
 def render(
     story: Story,
     narrator_name: str,
@@ -111,11 +179,13 @@ def render(
     disagreements: list[tuple[Disagreement, str, str]],
 ) -> str:
     n = len(body_by_telling)
+    title = _flat(story.title)
+    details = [_flat(d) for d in details]
     body = ""
     if body_by_telling:
         body = max(body_by_telling, key=lambda tb: tb[0].id)[1].strip()
     body = _place_markers(body, [claim for claim, _, _, _ in footnotes])
-    parts = [f"# {story.title}", f"*{narrator_name} · told {n} {'time' if n == 1 else 'times'}*", body]
+    parts = [f"# {title}", f"*{narrator_name} · told {n} {'time' if n == 1 else 'times'}*", body]
     if details:
         parts.append("### Told again\n\n" + "\n".join(f"- {d}" for d in details))
     for d, name_a, name_b in disagreements:
@@ -125,9 +195,9 @@ def render(
         )
     defs: list[str] = []
     for i, (_, draft, source, url) in enumerate(footnotes, start=1):
-        line = f"[^{i}]: {draft.text}"
+        line = f"[^{i}]: {_flat(draft.text)}"
         if url:
-            line += f" [{source or url}]({url})"
+            line += f" [{_flat(source or url)}]({url})"
         defs.append(line)
     if defs:
         parts.append("\n".join(defs))
@@ -158,21 +228,54 @@ def _upsert_row(conn: sqlite3.Connection, path: str, item: BoxItem, md: str, dat
     )
 
 
+def placeholder(story: Story) -> str:
+    return (
+        f"# {_flat(story.title)}\n\n*This chapter is held for family review.*\n\n"
+        f"<!-- ibid:story={story.id} held -->\n"
+    )
+
+
+async def _replace_public_copy(
+    box: Box, conn: sqlite3.Connection, family_folder: str, story: Story, name: str
+) -> None:
+    path = f"{CHAPTERS_FOLDER}/{name}"
+    row = conn.execute("SELECT box_id, etag, sha1 FROM box_files WHERE path=?", (path,)).fetchone()
+    if row is None:
+        return
+    folder_id = await box.ensure_folder(family_folder, CHAPTERS_FOLDER)
+    remote = next((i for i in await box.list_folder(folder_id) if i.id == row["box_id"]), None)
+    if remote is None:
+        return
+    if remote.sha1 != row["sha1"] or not row["etag"]:
+        raise HumanEditPending(path)
+    md = placeholder(story)
+    data = md.encode("utf-8")
+    try:
+        item = await box.upload_version(remote.id, data, if_match_etag=row["etag"])
+    except BoxConflict as exc:
+        raise HumanEditPending(path) from exc
+    _upsert_row(conn, path, item, md, data)
+
+
 async def publish(
     box: Box, conn: sqlite3.Connection, family: Family, story: Story, md: str, held: bool
 ) -> BoxItem:
     if not family.box_folder_id:
         raise ValueError("family has no Box folder")
+    name = f"{story.id:03d}-{slug(story.title)}.md"
+    if held:
+        await _replace_public_copy(box, conn, family.box_folder_id, story, name)
     folder_name = HELD_FOLDER if held else CHAPTERS_FOLDER
     folder_id = await box.ensure_folder(family.box_folder_id, folder_name)
-    name = f"{story.id:03d}-{slug(story.title)}.md"
     path = f"{folder_name}/{name}"
     data = md.encode("utf-8")
     existing = await box.list_folder(folder_id)
     row = conn.execute("SELECT box_id, etag, sha1 FROM box_files WHERE path=?", (path,)).fetchone()
-    remote = next((i for i in existing if row and i.id == row["box_id"]), None)
-    if remote is not None and row is not None:
-        if remote.sha1 != row["sha1"]:
+    if row is not None:
+        remote = next((i for i in existing if i.id == row["box_id"]), None)
+        if remote is None:
+            raise HumanRemoved(path)
+        if remote.sha1 != row["sha1"] or not row["etag"]:
             raise HumanEditPending(path)
         try:
             item = await box.upload_version(remote.id, data, if_match_etag=row["etag"])

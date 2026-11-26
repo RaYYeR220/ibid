@@ -193,3 +193,126 @@ async def test_publish_maps_etag_conflict_to_pending(conn: sqlite3.Connection) -
     conn.execute("UPDATE box_files SET etag='stale' WHERE box_id=?", (first.id,))
     with pytest.raises(HumanEditPending):
         await chapter.publish(box, conn, FAMILY, STORY, "v2\n", held=False)
+
+
+SRC_LONG = (
+    "We had two brothers and a dog called Biscuit. We never went to the lake in winter. "
+    "Dad drove us to the river every Sunday and we ate sandwiches on the bank."
+)
+
+
+@pytest.mark.parametrize(
+    "edited",
+    [
+        SRC_LONG.replace("two brothers", "six brothers"),
+        SRC_LONG + " Ed and May came too.",
+        SRC_LONG.replace("never went", "went"),
+        "We had two brothers and a dog called Biscuit. Dad drove us to the lake in winter. "
+        "We never went to the river every Sunday and we ate sandwiches on the bank.",
+        "Here is the edited text: " + SRC_LONG,
+    ],
+    ids=["number", "appended", "negation", "recombination", "preamble"],
+)
+def test_guard_rejects(edited: str) -> None:
+    assert not chapter.words_preserved(edited, SRC_LONG)
+
+
+def test_guard_rejects_number_change() -> None:
+    assert not chapter.words_preserved("We had six brothers.", "We had two brothers.")
+    assert not chapter.words_preserved("We had 2 brothers.", "We had two brothers.")
+
+
+def test_guard_rejects_appended_sentence() -> None:
+    assert not chapter.words_preserved("We swam. Ed and May came too.", "We swam.")
+
+
+def test_guard_rejects_dropped_negation() -> None:
+    assert not chapter.words_preserved("We went to the lake.", "We never went to the lake.")
+    assert not chapter.words_preserved("We did go.", "We didn't go.")
+
+
+def test_guard_rejects_recombination() -> None:
+    assert not chapter.words_preserved("Dad cried. We left.", "We left. Dad cried.")
+
+
+def test_guard_rejects_preamble() -> None:
+    assert not chapter.words_preserved("Here is the edited text: We swam.", "We swam.")
+
+
+def test_guard_rejects_non_ascii_invention() -> None:
+    src = "Мы поехали на озеро летом."
+    assert chapter.words_preserved(src, src)
+    assert not chapter.words_preserved(src + " Дедушка купил лодку.", src)
+
+
+def test_guard_rejects_truncated_summary() -> None:
+    assert not chapter.words_preserved("We had two brothers and a dog.", SRC_LONG)
+    assert not chapter.words_preserved("Ok.", SRC_LONG)
+    assert not chapter.words_preserved("", SRC_LONG)
+
+
+def test_guard_empty_source() -> None:
+    assert chapter.words_preserved("", "")
+    assert not chapter.words_preserved("Something.", "")
+
+
+def test_guard_accepts_filler_and_false_start_removal() -> None:
+    assert chapter.words_preserved(
+        "We drove to the lake.", "We went um we went we drove to the the lake."
+    )
+    assert chapter.words_preserved("It was fine.", "Well, it was, I mean, fine.")
+
+
+async def test_publish_refuses_when_family_removed_file(conn: sqlite3.Connection) -> None:
+    box = FakeBox()
+    first = await chapter.publish(box, conn, FAMILY, STORY, "v1\n", held=False)
+    del box.files[first.id]
+    with pytest.raises(chapter.HumanRemoved) as ei:
+        await chapter.publish(box, conn, FAMILY, STORY, "v2\n", held=False)
+    assert isinstance(ei.value, HumanEditPending) and ei.value.path == PATH
+    assert box.files == {}
+
+
+async def test_publish_refuses_without_stored_etag(conn: sqlite3.Connection) -> None:
+    box = FakeBox()
+    first = await chapter.publish(box, conn, FAMILY, STORY, "v1\n", held=False)
+    conn.execute("UPDATE box_files SET etag='' WHERE box_id=?", (first.id,))
+    with pytest.raises(HumanEditPending):
+        await chapter.publish(box, conn, FAMILY, STORY, "v2\n", held=False)
+    assert box.files[first.id]["data"] == b"v1\n"
+
+
+async def test_publish_held_replaces_public_copy_with_placeholder(conn: sqlite3.Connection) -> None:
+    box = FakeBox()
+    public = await chapter.publish(box, conn, FAMILY, STORY, "# public secret\n", held=False)
+    held = await chapter.publish(box, conn, FAMILY, STORY, "# full chapter\n", held=True)
+    text = box.files[public.id]["data"].decode()
+    assert "secret" not in text
+    assert text == "# The Flood of '52\n\n*This chapter is held for family review.*\n\n<!-- ibid:story=3 held -->\n"
+    assert box.files[held.id]["data"] == b"# full chapter\n"
+    r = row(conn, PATH)
+    assert r["sha1"] == hashlib.sha1(text.encode()).hexdigest()
+    again = await chapter.publish(box, conn, FAMILY, STORY, "# back\n", held=False)
+    assert again.id == public.id and box.files[public.id]["data"] == b"# back\n"
+
+
+async def test_publish_held_refuses_when_public_copy_edited(conn: sqlite3.Connection) -> None:
+    box = FakeBox()
+    public = await chapter.publish(box, conn, FAMILY, STORY, "v1\n", held=False)
+    await box.upload_version(public.id, b"family edit\n")
+    with pytest.raises(HumanEditPending):
+        await chapter.publish(box, conn, FAMILY, STORY, "full\n", held=True)
+    assert box.files[public.id]["data"] == b"family edit\n"
+    assert all(f["name"] != "003-the-flood-of-52.md" or f["data"] == b"family edit\n" for f in box.files.values())
+
+
+def test_multiline_footnote_stays_in_footnote() -> None:
+    story = Story(id=3, family_id=1, title="Two\nlines", summary=None)
+    md = render(
+        story=story,
+        details=["first\nsecond"],
+        footnotes=[("river", draft("note one\n\nnote two"), "Star\npaper", "https://x.org")],
+    )
+    assert "# Two lines\n" in md
+    assert "- first second\n" in md
+    assert "[^1]: note one note two [Star paper](https://x.org)\n" in md
