@@ -12,7 +12,7 @@ from ibid.providers.jev import ACTIONS, ChoiceResult, NoulResult
 from ibid.providers.ollama import LLMFormatError, _json_candidates
 from ibid.providers.pinecone import Hit
 
-Answer = float | tuple[str, float]
+Answer = float | tuple[str, float] | dict[str, float]
 
 
 class FakeOllama:
@@ -109,16 +109,21 @@ class FakeJev:
         for name, question in questions.items():
             answer = self._lookup(name)
             if question["type"] == "noul":
-                p = float(answer if not isinstance(answer, tuple) else answer[1])
+                p = float(answer[1] if isinstance(answer, tuple) else answer)  # type: ignore[arg-type]
                 response: dict[str, Any] = {"type": "noul", "noul": p}
                 confidence = None
             else:
-                if not isinstance(answer, tuple):
+                if isinstance(answer, dict):
+                    probs = dict(answer)
+                    label = max(probs, key=lambda k: probs[k])
+                    p = probs[label]
+                elif isinstance(answer, tuple):
+                    label, p = answer
+                    others = [c for c in question.get("criteria", {}) if c != label]
+                    rest = (1.0 - p) / len(others) if others else 0.0
+                    probs = {label: p, **{c: rest for c in others}}
+                else:
                     raise AssertionError(f"FakeJev: choice '{name}' needs a (label, p) answer")
-                label, p = answer
-                others = [c for c in question.get("criteria", {}) if c != label]
-                rest = (1.0 - p) / len(others) if others else 0.0
-                probs = {label: p, **{c: rest for c in others}}
                 confidence = p
                 response = {"type": "choice", "choice": label, "probabilities": probs, "confidence": p}
             cur = self.conn.execute(
