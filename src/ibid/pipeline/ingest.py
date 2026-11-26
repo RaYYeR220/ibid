@@ -22,6 +22,7 @@ from ibid.pipeline.rows import (
 )
 from ibid.pipeline.segment import StoryUnit
 from ibid.providers.elevenlabs import Conversation
+from ibid.voice import context as voice_context
 
 log = logging.getLogger(__name__)
 
@@ -181,7 +182,34 @@ def _open_call(
                 (narrator_id, INGESTING, transcript_path, audio_path, existing["id"]),
             )
             call_id = int(existing["id"])
+        _link_asked(conn, conv, call_id, narrator_id, key, started)
         return call_id, False
+
+
+def _link_asked(
+    conn: sqlite3.Connection, conv: Conversation, call_id: int, narrator_id: int, key: str, started: int
+) -> None:
+    """Questions the live brain asked on this call (kv brain.asked:<ref>) are marked asked by it.
+
+    Only for a token that was valid when the call started, and only questions of the call's family."""
+    token = conv.dynamic_vars.get(CALL_TOKEN_VAR)
+    if not isinstance(token, str):
+        return
+    signed = calltoken.read(key, token)
+    if signed is None or started >= signed.expires:
+        return
+    ref = calltoken.ref(token)
+    ids = sorted(voice_context.asked_ids(conn, ref))
+    if ids:
+        marks = ",".join("?" * len(ids))
+        conn.execute(
+            f"UPDATE questions SET asked_call_id=? WHERE asked_call_id IS NULL AND id IN ({marks}) "
+            "AND narrator_id IN (SELECT id FROM narrators WHERE family_id = "
+            "(SELECT family_id FROM narrators WHERE id=?))",
+            (call_id, *ids, narrator_id),
+        )
+    db.kv_delete(conn, voice_context.asked_key(ref))
+    db.kv_delete(conn, voice_context.steer_key(ref))
 
 
 def _park(
