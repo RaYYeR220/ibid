@@ -1,5 +1,4 @@
 import asyncio
-import contextlib
 import json
 import logging
 import os
@@ -115,8 +114,10 @@ class KeepAwake:
         self.name = name
         self.expire_s = expire_s
         self.renew_s = renew_s
+        self._socket_path = socket_path
+        self._transport = transport
         self._sleep = sleep
-        self._client = _client(socket_path, transport)
+        self._client: httpx.AsyncClient | None = None
         self._renewer: asyncio.Task[None] | None = None
 
     async def _call(self, method: str, path: str, body: dict[str, Any] | None = None) -> None:
@@ -131,21 +132,34 @@ class KeepAwake:
         path = TASK_PATH.format(name=self.name)
         while True:
             await self._sleep(self.renew_s)
-            await self._call("PUT", path, {"expire": self.expire_s})
+            try:
+                await self._call("PUT", path, {"expire": self.expire_s})
+            except Exception as exc:
+                log.warning("sprite keep-awake renew failed: %s", type(exc).__name__)
 
     async def __aenter__(self) -> "KeepAwake":
+        self._client = _client(self._socket_path, self._transport)
         if self._client is None:
             return self
-        await self._call("POST", TASKS_PATH, {"name": self.name, "expire": self.expire_s})
-        self._renewer = asyncio.create_task(self._renew_loop())
+        try:
+            await self._call("POST", TASKS_PATH, {"name": self.name, "expire": self.expire_s})
+            self._renewer = asyncio.create_task(self._renew_loop())
+        except BaseException:
+            await self._client.aclose()
+            raise
         return self
 
     async def __aexit__(self, *exc: object) -> None:
         if self._client is None:
             return
-        if self._renewer is not None:
-            self._renewer.cancel()
-            with contextlib.suppress(asyncio.CancelledError):
-                await self._renewer
-        await self._call("DELETE", TASK_PATH.format(name=self.name))
-        await self._client.aclose()
+        try:
+            if self._renewer is not None:
+                self._renewer.cancel()
+                try:
+                    await self._renewer
+                except asyncio.CancelledError:
+                    if not self._renewer.cancelled():
+                        raise
+            await self._call("DELETE", TASK_PATH.format(name=self.name))
+        finally:
+            await self._client.aclose()

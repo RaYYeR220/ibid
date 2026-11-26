@@ -80,3 +80,17 @@ async def test_app_other_errors_propagate(fly: FlyMachines) -> None:
     respx.post(f"{F}/v1/apps").respond(422, json={"error": "invalid org"})
     with pytest.raises(GatewayError):
         await fly.ensure_waker("ibid-app", "nope", URL, "s3cret")
+
+
+@respx.mock
+async def test_waker_error_message_redacts_secret(fly: FlyMachines) -> None:
+    respx.post(f"{F}/v1/apps").respond(201, json={})
+    respx.get(f"{F}/v1/apps/ibid-app/machines").respond(200, json=[])
+    respx.post(f"{F}/v1/apps/ibid-app/machines").respond(
+        422, json={"error": f"bad config: {CMD}"}
+    )
+    with pytest.raises(GatewayError) as info:
+        await fly.ensure_waker("ibid-app", "personal", URL, "s3cret")
+    assert "s3cret" not in str(info.value) and "s3cret" not in info.value.message
+    assert "***" in info.value.message and info.value.status == 422
+    assert info.value.provider == "flymachines"

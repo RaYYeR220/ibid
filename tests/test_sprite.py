@@ -80,3 +80,48 @@ async def test_keepawake_swallows_socket_errors() -> None:
 
     async with KeepAwake("x", transport=httpx.MockTransport(handler), sleep=fake_sleep):
         await asyncio.sleep(0)
+
+
+async def test_keepawake_body_exception_still_deletes_and_stops_renewer() -> None:
+    calls: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls.append(request.method)
+        return httpx.Response(200, json={})
+
+    async def fake_sleep(seconds: float) -> None:
+        await asyncio.sleep(0)
+
+    ka = KeepAwake("job", transport=httpx.MockTransport(handler), sleep=fake_sleep)
+    try:
+        async with ka:
+            await asyncio.sleep(0)
+            raise RuntimeError("body failed")
+    except RuntimeError as exc:
+        assert str(exc) == "body failed"
+    else:
+        raise AssertionError("exception was swallowed")
+    assert calls[-1] == "DELETE"
+    assert ka._renewer is not None and ka._renewer.done()
+    assert ka._client is not None and ka._client.is_closed
+
+
+async def test_keepawake_renewer_survives_unexpected_error() -> None:
+    puts = 0
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal puts
+        if request.method == "PUT":
+            puts += 1
+            if puts == 1:
+                raise ValueError("not an http error")
+        return httpx.Response(200, json={})
+
+    async def fake_sleep(seconds: float) -> None:
+        await asyncio.sleep(0)
+
+    async with KeepAwake("job", transport=httpx.MockTransport(handler), sleep=fake_sleep) as ka:
+        for _ in range(20):
+            await asyncio.sleep(0)
+        assert ka._renewer is not None and not ka._renewer.done()
+    assert puts >= 2

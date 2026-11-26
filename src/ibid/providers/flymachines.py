@@ -1,5 +1,7 @@
 from typing import Any
 
+import httpx
+
 from ibid.gateway import GatewayClient, GatewayError
 
 FLY_PROVIDER = "flymachines"
@@ -40,6 +42,16 @@ class FlyMachines:
                 return
             raise
 
+    async def _write(
+        self, secret: str, method: str, path: str, body: dict[str, Any]
+    ) -> httpx.Response:
+        try:
+            return await self.gw.request(FLY_PROVIDER, method, path, json=body)
+        except GatewayError as exc:
+            if not secret or secret not in exc.message:
+                raise
+            raise type(exc)(exc.provider, exc.status, exc.message.replace(secret, "***")) from None
+
     async def ensure_waker(
         self, app: str, org_slug: str, url: str, secret: str, schedule: str = "hourly"
     ) -> str:
@@ -54,17 +66,14 @@ class FlyMachines:
                 "schedule"
             ) == schedule
             if not same:
-                await self.gw.request(
-                    FLY_PROVIDER,
-                    "POST",
-                    MACHINE_PATH.format(app=app, id=m["id"]),
-                    json={"config": config},
+                await self._write(
+                    secret, "POST", MACHINE_PATH.format(app=app, id=m["id"]), {"config": config}
                 )
             return str(m["id"])
-        created = await self.gw.request(
-            FLY_PROVIDER,
+        created = await self._write(
+            secret,
             "POST",
             MACHINES_PATH.format(app=app),
-            json={"name": WAKER_NAME, "config": config},
+            {"name": WAKER_NAME, "config": config},
         )
         return str(created.json()["id"])
