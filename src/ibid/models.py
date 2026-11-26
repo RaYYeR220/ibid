@@ -23,6 +23,7 @@ class Narrator:
     call_day: int | None = None
     call_hour: int | None = None
     voice_hint: str | None = None
+    phone_verified_at: str | None = None
 
 
 @dataclass

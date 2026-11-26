@@ -1,7 +1,7 @@
 import json
 import os
 import secrets
-from dataclasses import dataclass, fields
+from dataclasses import dataclass, field, fields
 from functools import lru_cache
 from pathlib import Path
 
@@ -26,6 +26,8 @@ class Thresholds(BaseModel):
     wrap_up: float = 0.75
     retell_candidate_min_score: float = 0.35
     retell_candidate_stories: int = 5
+    identity_confirm: float = 0.85
+    identity_deny: float = 0.20
 
 
 def _default_data_dir() -> Path:
@@ -42,6 +44,8 @@ class Settings(BaseSettings):
     thresholds: Thresholds = Thresholds()
     pinecone_index: str = "ibid-stories"
     connection_ids: dict[str, str] = {}
+    voice_id: str = ""
+    fly_org: str = ""
 
 
 @lru_cache
@@ -51,25 +55,42 @@ def get_settings() -> Settings:
 
 @dataclass(frozen=True)
 class Secrets:
-    llm: str
-    wake: str
-    admin: str
-    init: str
+    llm: str = field(repr=False)
+    wake: str = field(repr=False)
+    admin: str = field(repr=False)
+    init: str = field(repr=False)
+
+
+def _read_stored(path: Path) -> dict[str, str] | None:
+    try:
+        stored: dict[str, str] = json.loads(path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return None
+    return stored
 
 
 def load_secrets(data_dir: Path) -> Secrets:
+    """Ibid's own secrets, created on first use.
+
+    The web process and the worker start together on first boot; the first one to create the file
+    wins and the other reads the winner's values back, so both hold the same secrets."""
     path = data_dir / "secrets.json"
-    stored: dict[str, str] = {}
-    if path.exists():
-        stored = json.loads(path.read_text(encoding="utf-8"))
     names = [f.name for f in fields(Secrets)]
+    stored = _read_stored(path)
+    if stored is None:
+        fresh = {n: secrets.token_urlsafe(32) for n in names}
+        if _write_private(path, json.dumps(fresh), replace=False):
+            return Secrets(**fresh)
+        stored = _read_stored(path) or {}
     values = {n: stored.get(n) or secrets.token_urlsafe(32) for n in names}
     if values != {n: stored.get(n) for n in names}:
         _write_private(path, json.dumps(values))
     return Secrets(**values)
 
 
-def _write_private(path: Path, content: str) -> None:
+def _write_private(path: Path, content: str, replace: bool = True) -> bool:
+    """Write content to path with mode 0600, atomically. With replace=False the file is only created:
+    False when it already exists (nothing written)."""
     data_dir = path.parent
     data_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
     try:
@@ -83,9 +104,18 @@ def _write_private(path: Path, content: str) -> None:
             f.write(content)
             f.flush()
             os.fsync(f.fileno())
-        os.replace(tmp, path)
+        if replace:
+            os.replace(tmp, path)
+        else:
+            try:
+                os.link(tmp, path)
+            except FileExistsError:
+                return False
+            finally:
+                tmp.unlink(missing_ok=True)
     except BaseException:
         tmp.unlink(missing_ok=True)
         raise
     if os.name == "posix" and path.stat().st_mode & 0o777 != 0o600:
         raise RuntimeError(f"{path} must have mode 0600")
+    return True

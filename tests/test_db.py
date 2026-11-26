@@ -1,6 +1,7 @@
 import json
 import os
 import sqlite3
+from datetime import UTC, datetime
 from pathlib import Path
 
 import pytest
@@ -78,6 +79,47 @@ def test_load_secrets_fills_missing_key(tmp_path: Path) -> None:
     assert second.llm == first.llm and second.admin == first.admin and second.init == first.init
     assert second.wake and second.wake != first.wake
     assert json.loads(path.read_text())["wake"] == second.wake
+
+
+def test_load_secrets_first_boot_race_reads_the_winner(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    winner = config.load_secrets(tmp_path)
+    real = config._read_stored
+    seen: list[Path] = []
+
+    def racing(path: Path) -> dict[str, str] | None:
+        seen.append(path)
+        return None if len(seen) == 1 else real(path)
+
+    monkeypatch.setattr(config, "_read_stored", racing)
+    assert config.load_secrets(tmp_path) == winner
+    assert len(seen) == 2
+    assert [p.name for p in tmp_path.iterdir()] == ["secrets.json"]
+
+
+def test_identity_thresholds_defaults() -> None:
+    t = config.Thresholds()
+    assert (t.identity_confirm, t.identity_deny) == (0.85, 0.20)
+
+
+def test_narrator_phone_verified_column_on_old_db(tmp_path: Path) -> None:
+    old = db.connect(tmp_path / "old.db")
+    old.execute(
+        "CREATE TABLE narrators (id INTEGER PRIMARY KEY, family_id INTEGER NOT NULL, name TEXT NOT NULL, "
+        "relation TEXT, phone_e164 TEXT, tz TEXT, call_day INTEGER, call_hour INTEGER, voice_hint TEXT)"
+    )
+    old.execute("INSERT INTO narrators(id, family_id, name, phone_e164) VALUES(1, 1, 'Walt', '+15705550101')")
+    db.migrate(old)
+    db.migrate(old)
+    row = old.execute("SELECT phone_e164, phone_verified_at FROM narrators WHERE id=1").fetchone()
+    assert tuple(row) == ("+15705550101", None)
+    old.close()
+
+
+def test_kv_stamp_matches_sqlite_format(conn: sqlite3.Connection) -> None:
+    db.kv_set(conn, "k", "v")
+    stored = conn.execute("SELECT updated_at FROM kv WHERE key='k'").fetchone()[0]
+    stamp = db.kv_stamp(datetime(2026, 11, 26, 12, 0, 5, 123456, tzinfo=UTC))
+    assert stamp == "2026-11-26T12:00:05.123Z" and len(stamp) == len(stored)
 
 
 def test_load_secrets_atomic_no_temp_left(tmp_path: Path) -> None:

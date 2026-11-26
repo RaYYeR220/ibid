@@ -1,6 +1,7 @@
 import sqlite3
 from collections.abc import Iterator
 from contextlib import contextmanager
+from datetime import UTC, datetime
 from pathlib import Path
 
 SCHEMA = """
@@ -21,7 +22,8 @@ CREATE TABLE IF NOT EXISTS narrators (
     tz TEXT,
     call_day INTEGER,
     call_hour INTEGER,
-    voice_hint TEXT
+    voice_hint TEXT,
+    phone_verified_at TEXT
 );
 CREATE TABLE IF NOT EXISTS calls (
     id INTEGER PRIMARY KEY,
@@ -190,6 +192,7 @@ ADDED_COLUMNS: dict[str, dict[str, str]] = {
     "claims": {"error": "TEXT"},
     "details": {"source": "TEXT NOT NULL DEFAULT 'agent' CHECK (source IN ('agent','family'))"},
     "jobs": {"dedupe_key": "TEXT"},
+    "narrators": {"phone_verified_at": "TEXT"},
 }
 INDEXES = """
 CREATE INDEX IF NOT EXISTS jobs_ready ON jobs(status, run_after);
@@ -220,6 +223,12 @@ def transaction(conn: sqlite3.Connection) -> Iterator[sqlite3.Connection]:
         conn.execute("ROLLBACK")
         raise
     conn.execute("COMMIT")
+
+
+def kv_stamp(when: datetime) -> str:
+    """A time in the form kv.updated_at is stored in (strftime('%Y-%m-%dT%H:%M:%fZ')), so the two compare as text."""
+    utc = when.astimezone(UTC)
+    return utc.strftime("%Y-%m-%dT%H:%M:%S.") + f"{utc.microsecond // 1000:03d}Z"
 
 
 def kv_get(conn: sqlite3.Connection, key: str) -> str | None:
