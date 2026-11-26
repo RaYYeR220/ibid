@@ -72,7 +72,7 @@ def test_target_not_met_and_text_outside_markers_kept(tmp_path: Path) -> None:
     bad = json.loads(json.dumps(RETELL))
     bad["methods"]["ibid"]["false_merge"] = 0.12
     (results / "retell.json").write_text(json.dumps(bad), encoding="utf-8")
-    readme.write_text(f"# Ibid\n\nintro\n\n{render.START}\nold\n{render.END}\n\noutro\n", encoding="utf-8")
+    readme.write_text(f"# Ibid\n\nintro\n\n{render.START}\nOLDBLOCK\n{render.END}\n\noutro\n", encoding="utf-8")
     run(results, readme)
     text = readme.read_text(encoding="utf-8")
     assert "Retell target: not met" in text and "OLDBLOCK" not in text
