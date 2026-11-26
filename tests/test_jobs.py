@@ -178,7 +178,10 @@ async def test_worker_finishes_successful_job(ctx: Ctx) -> None:
 
 
 def test_handlers_cover_every_job_kind() -> None:
-    assert set(worker.HANDLERS) == {"ingest", "research", "chapter", "book", "boxsync", "poll_conversations"}
+    assert set(worker.HANDLERS) == {
+        "ingest", "research", "chapter", "book", "boxsync", "poll_conversations", "outbound_call",
+    }
+    assert set(worker.HANDLERS) == set(jobs.KINDS)
 
 
 def test_poll_scheduled_at_start_and_while_brain_active(ctx: Ctx, clock: FakeClock) -> None:

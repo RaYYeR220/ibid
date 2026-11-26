@@ -82,6 +82,11 @@ QUEUE_NOTE = (
     "them, warmly, keeping its key words so the family can tell it was asked."
 )
 STEER_NOTE = "When the narrator has finished their current thought, steer gently toward \"suggested_next_question\"."
+IDENTITY_NOTE = (
+    "Ibid has not yet confirmed that this phone number reaches the narrator named in the data. Until the "
+    "person on the line has said they are that narrator, do not mention any story, question or other family "
+    "member. If they say they are someone else, follow the identity rule in your instructions."
+)
 WRAP_UP_NOTE = (
     "The narrator may be getting tired. Gently offer to stop for today. If they agree, thank them warmly "
     "and use the end_call tool."
@@ -302,6 +307,12 @@ def read_steer(
     return SteerNote(question, ids, wrap)
 
 
+def identity_pending(caller: Caller) -> bool:
+    """A narrator call to a number nobody has confirmed yet (Ibid's first call to it)."""
+    n = caller.narrator
+    return caller.mode == "narrator" and n is not None and bool(n.phone_e164) and not n.phone_verified_at
+
+
 def _caller_data(caller: Caller) -> dict[str, Any]:
     if caller.mode == "guest" or caller.narrator is None:
         return {"guest": True}
@@ -318,6 +329,8 @@ def _quoted(data: dict[str, Any]) -> str:
 def render(caller: Caller, found: list[Recalled], queued: list[Queued], steer: SteerNote | None) -> str:
     notes = [HEAD, DATA_RULE]
     notes.append({"narrator": NARRATOR_NOTE, "household": HOUSEHOLD_NOTE, "guest": GUEST_NOTE}[caller.mode])
+    if identity_pending(caller):
+        notes.append(IDENTITY_NOTE)
     data: dict[str, Any] = {"caller": _caller_data(caller)}
     if caller.family is not None:
         data["family"] = caller.family.name

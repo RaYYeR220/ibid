@@ -1,6 +1,6 @@
 import sqlite3
 from collections.abc import Awaitable, Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -13,6 +13,7 @@ from ibid.gateway import GatewayClient
 from ibid.providers.apify import Apify
 from ibid.providers.box import Box
 from ibid.providers.elevenlabs import ElevenLabs
+from ibid.providers.flymachines import FlyMachines
 from ibid.providers.jev import Jev
 from ibid.providers.ollama import Ollama
 from ibid.providers.pinecone import Pinecone
@@ -41,10 +42,11 @@ class Ctx:
     source_deps: SourceDeps
     thresholds: Thresholds
     data_dir: Path
-    secrets: Secrets
+    secrets: Secrets = field(repr=False)
     clock: Callable[[], datetime] = utcnow
     checkpoint: Callable[[str], Awaitable[str | None]] = take_checkpoint
     writer: Writer | None = None
+    fly: FlyMachines | None = None
 
 
 def build_ctx(
@@ -69,4 +71,5 @@ def build_ctx(
         thresholds=settings.thresholds,
         data_dir=settings.data_dir,
         secrets=secrets,
+        fly=FlyMachines(gw),
     )

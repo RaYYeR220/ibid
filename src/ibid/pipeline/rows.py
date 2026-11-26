@@ -1,8 +1,9 @@
 import re
 import sqlite3
-from dataclasses import fields
-from typing import Any
+from dataclasses import dataclass, fields
+from typing import Any, Literal
 
+from ibid.familyfile import HOUSEHOLD_RELATION
 from ibid.models import Claim, Family, Narrator, Story
 
 
@@ -38,6 +39,55 @@ def load_claim(conn: sqlite3.Connection, claim_id: int) -> Claim:
 def phone_key(number: str | None) -> str:
     """A phone number reduced to digits and '+', the form caller-ID matching compares."""
     return re.sub(r"[^\d+]", "", number or "")
+
+
+DENIED_PREFIX = "phone.denied:"
+
+
+def denied_key(narrator_id: int) -> str:
+    """kv note: the person who answered Ibid's call to this narrator's number said they were someone else."""
+    return f"{DENIED_PREFIX}{narrator_id}"
+
+
+@dataclass(frozen=True)
+class PhoneMatch:
+    """Whose number a caller has. narrator: one narrator with a verified number; shared: several narrators
+    of one family share it (verified); unverified: nobody has confirmed the number on a call Ibid placed;
+    families: narrators in more than one family hold it; none: nobody holds it."""
+
+    kind: Literal["none", "narrator", "shared", "unverified", "families"]
+    narrator_id: int | None = None
+    family_id: int | None = None
+    families: int = 0
+
+
+def match_phone(conn: sqlite3.Connection, number: str | None) -> PhoneMatch:
+    phone = phone_key(number)
+    if not phone:
+        return PhoneMatch("none")
+    rows = conn.execute(
+        "SELECT id, family_id, phone_e164, phone_verified_at FROM narrators WHERE phone_e164 IS NOT NULL ORDER BY id"
+    ).fetchall()
+    matches = [r for r in rows if phone_key(r["phone_e164"]) == phone]
+    if not matches:
+        return PhoneMatch("none")
+    families = {int(r["family_id"]) for r in matches}
+    if len(families) > 1:
+        return PhoneMatch("families", families=len(families))
+    family_id = families.pop()
+    if not any(r["phone_verified_at"] for r in matches):
+        return PhoneMatch("unverified", family_id=family_id)
+    if len(matches) == 1:
+        return PhoneMatch("narrator", narrator_id=int(matches[0]["id"]), family_id=family_id)
+    return PhoneMatch("shared", family_id=family_id)
+
+
+def household_id(conn: sqlite3.Connection, family_id: int) -> int | None:
+    """The narrator standing for a family's shared line, if Ibid has created it."""
+    row = conn.execute(
+        "SELECT id FROM narrators WHERE family_id=? AND relation=? ORDER BY id LIMIT 1", (family_id, HOUSEHOLD_RELATION)
+    ).fetchone()
+    return None if row is None else int(row[0])
 
 
 def survivor(conn: sqlite3.Connection, story_id: int) -> int | None:

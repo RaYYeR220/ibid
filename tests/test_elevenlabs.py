@@ -114,7 +114,7 @@ async def test_get_conversation_maps_transcript(el: ElevenLabs) -> None:
             ],
             "metadata": {
                 "start_time_unix_secs": 1790000000,
-                "phone_call": {"type": "twilio", "external_number": "+15550001"},
+                "phone_call": {"type": "twilio", "external_number": "+15550001", "direction": "outbound"},
             },
             "conversation_initiation_client_data": {"dynamic_variables": {"name": "Nana"}},
         },
@@ -124,6 +124,7 @@ async def test_get_conversation_maps_transcript(el: ElevenLabs) -> None:
     assert conv.dynamic_vars == {"name": "Nana"}
     assert conv.caller == "+15550001" and conv.status == "done" and conv.id == "c1"
     assert conv.start_unix == 1790000000
+    assert conv.direction == "outbound"
 
 
 @respx.mock
@@ -133,7 +134,7 @@ async def test_get_conversation_without_phone(el: ElevenLabs) -> None:
     )
     conv = await el.get_conversation("c2")
     assert conv.caller is None and conv.transcript == [] and conv.dynamic_vars == {}
-    assert conv.start_unix is None
+    assert conv.start_unix is None and conv.direction is None
 
 
 @respx.mock

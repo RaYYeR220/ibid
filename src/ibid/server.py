@@ -1,5 +1,4 @@
 import asyncio
-import hmac
 import logging
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
@@ -14,7 +13,11 @@ from ibid.config import get_settings, load_secrets
 from ibid.context import Ctx, build_ctx
 from ibid.dbwriter import Writer
 from ibid.gateway import GatewayClient, GatewayError, LogRow, write_log
+from ibid.routes import bearer_ok
+from ibid.routes import calls as call_routes
+from ibid.routes import hooks, setup
 from ibid.voice import brain
+from ibid.voice.calls import SessionLimiter
 
 log = logging.getLogger(__name__)
 
@@ -24,11 +27,7 @@ SHUTDOWN_DRAIN_S = 3.0
 SSE_HEADERS = {"Cache-Control": "no-cache", "X-Accel-Buffering": "no"}
 
 
-def bearer_ok(header: str | None, secret: str) -> bool:
-    scheme, _, value = (header or "").partition(" ")
-    if scheme.lower() != "bearer" or not secret:
-        return False
-    return hmac.compare_digest(value.strip().encode("utf-8"), secret.encode("utf-8"))
+__all__ = ["app", "bearer_ok", "create_app", "live_ctx", "prepare", "shutdown"]
 
 
 def prepare(ctx: Ctx, writer: Writer | None = None) -> Ctx:
@@ -101,6 +100,10 @@ def create_app(ctx: Ctx | None = None) -> FastAPI:
     )
     if ctx is not None:
         app.state.ctx = prepare(ctx)
+    app.state.session_limiter = SessionLimiter()
+    app.include_router(hooks.router)
+    app.include_router(setup.router)
+    app.include_router(call_routes.router)
 
     @app.get("/healthz")
     async def healthz() -> dict[str, bool]:

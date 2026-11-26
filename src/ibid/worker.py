@@ -4,7 +4,7 @@ import sqlite3
 from collections.abc import Awaitable, Callable
 from contextlib import AbstractAsyncContextManager
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import Any
 
 import httpx
@@ -16,6 +16,7 @@ from ibid.gateway import GatewayClient, GatewayError
 from ibid.pipeline import ingest, publishing
 from ibid.pipeline.rows import load_family
 from ibid.sprite import KeepAwake
+from ibid.voice import calls
 
 log = logging.getLogger(__name__)
 
@@ -29,6 +30,12 @@ BRAIN_ACTIVE_S = 15 * 60
 ACTIVITY_KEY = "brain.last_activity_unix"
 IDLE_S = 1.0
 HTTP_TIMEOUT_S = 60.0
+PRUNE_EVERY_S = 3600
+PRUNE_AGES = {
+    "brain.steer:": timedelta(days=2),
+    "brain.asked:": timedelta(days=2),
+    "outbound.placed:": timedelta(days=30),
+}
 
 
 async def _ingest(ctx: Ctx, payload: dict[str, Any]) -> None:
@@ -55,6 +62,11 @@ async def _poll(ctx: Ctx, payload: dict[str, Any]) -> None:
     await ingest.poll(ctx)
 
 
+async def _outbound(ctx: Ctx, payload: dict[str, Any]) -> None:
+    due = payload.get("due_unix")
+    await calls.place_outbound(ctx, int(payload["narrator_id"]), int(due) if due is not None else None)
+
+
 HANDLERS: dict[str, Handler] = {
     jobs.INGEST: _ingest,
     jobs.RESEARCH: _research,
@@ -62,6 +74,7 @@ HANDLERS: dict[str, Handler] = {
     jobs.BOOK: _book,
     jobs.BOXSYNC: _boxsync,
     jobs.POLL: _poll,
+    jobs.OUTBOUND: _outbound,
 }
 
 
@@ -118,6 +131,30 @@ def brain_active(ctx: Ctx, now: datetime) -> bool:
     return last is not None and now.timestamp() - last <= BRAIN_ACTIVE_S
 
 
+def prune_kv(conn: sqlite3.Connection, now: datetime) -> int:
+    """Drop per-call brain state left by calls that were never ingested (parked, abandoned, guests without
+    a transcript) and old records of placed calls. Returns the number of rows removed."""
+    removed = 0
+    for prefix, age in PRUNE_AGES.items():
+        cur = conn.execute(
+            "DELETE FROM kv WHERE key LIKE ? AND updated_at IS NOT NULL AND updated_at < ?",
+            (f"{prefix}%", db.kv_stamp(now - age)),
+        )
+        removed += cur.rowcount
+    return removed
+
+
+def maybe_prune(ctx: Ctx, last: datetime | None) -> datetime | None:
+    """Prune kv once at start, then once per hour the worker runs."""
+    now = ctx.clock()
+    if last is not None and (now - last).total_seconds() < PRUNE_EVERY_S:
+        return last
+    removed = prune_kv(ctx.conn, now)
+    if removed:
+        log.info("pruned %d stale kv rows", removed)
+    return now
+
+
 def schedule_poll(ctx: Ctx, last: datetime | None) -> datetime | None:
     """Queue a conversation poll at start, then every POLL_EVERY_S while the brain was recently active."""
     now = ctx.clock()
@@ -146,6 +183,7 @@ async def run(
     recovered = False
     unsettled: Outcome | None = None
     last_poll: datetime | None = None
+    last_prune: datetime | None = None
     awake: AbstractAsyncContextManager[Any] | None = None
     try:
         while not stop.is_set():
@@ -157,6 +195,7 @@ async def run(
                     settle(ctx, unsettled)
                     unsettled = None
                 last_poll = schedule_poll(ctx, last_poll)
+                last_prune = maybe_prune(ctx, last_prune)
                 if awake is None and jobs.pending(ctx.conn, ctx.clock()):
                     holder = keep_awake(KEEP_AWAKE_NAME)
                     await holder.__aenter__()

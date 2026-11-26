@@ -223,6 +223,7 @@ async def test_guest_call_goes_to_public_family(ctx: Ctx, halloran: dict[str, in
 
 
 async def test_caller_phone_matches_narrator(ctx: Ctx, halloran: dict[str, int]) -> None:
+    ctx.conn.execute("UPDATE narrators SET phone_verified_at='2026-11-01T16:00:00Z' WHERE id=1")
     ctx.elevenlabs.add(conversation("conv_w", [BARN], caller="+1 570-555-0101"))
     ctx.jev.answers["privacy"] = 0.1
     ctx.ollama.queue(units(("The barn dance", 5)), [])
@@ -640,6 +641,7 @@ def test_survivor_follows_chain_and_guards_cycles(conn: sqlite3.Connection, hall
 
 async def test_ingest_shared_phone_goes_to_household(ctx: Ctx, halloran: dict[str, int]) -> None:
     ctx.conn.execute("UPDATE narrators SET phone_e164='+1 570 555 0101' WHERE id=2")
+    ctx.conn.execute("UPDATE narrators SET phone_verified_at='2026-11-01T16:00:00Z' WHERE id=1")
     ctx.jev.answers["privacy"] = 0.1
     for conv_id in ("conv_hh1", "conv_hh2"):
         ctx.elevenlabs.add(conversation(conv_id, [BARN], caller="+15705550101"))

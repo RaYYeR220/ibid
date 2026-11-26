@@ -49,16 +49,38 @@ def test_prompt_carries_signed_call_marker_and_rules(settings: Settings) -> None
     assert brain.parse_markers([{"role": "system", "content": rendered_default}]).token in (None, "none")
 
 
-def test_first_messages_and_guest_override(settings: Settings) -> None:
+def test_first_message_is_the_opening_variable(settings: Settings) -> None:
     cfg = build(settings)
     agent = cfg["conversation_config"]["agent"]
-    assert agent["first_message"].startswith("Hi {{narrator_name}}, it's Ibid")
+    assert agent["first_message"] == "{{opening}}"
     assert agent["dynamic_variables"] == {"dynamic_variable_placeholders": agentcfg.PLACEHOLDERS}
-    assert set(agentcfg.PLACEHOLDERS) == {"ibid_call", "narrator_name"}
-    assert cfg["platform_settings"]["overrides"]["conversation_config_override"]["agent"]["first_message"] is True
-    guest = agentcfg.guest_override()
-    assert guest == {"agent": {"first_message": agentcfg.GUEST_FIRST_MESSAGE}}
+    assert set(agentcfg.PLACEHOLDERS) == {
+        "ibid_call", "narrator_name", "family_name", "verify_name", "last_topic", "opening",
+    }
+    assert agentcfg.PLACEHOLDERS["opening"] == agentcfg.GUEST_FIRST_MESSAGE
+    assert agentcfg.PLACEHOLDERS["verify_name"] == "0"
     assert "Thanksgiving" in agentcfg.GUEST_FIRST_MESSAGE and "{{" not in agentcfg.GUEST_FIRST_MESSAGE
+
+
+def test_openings_per_kind_of_call() -> None:
+    assert agentcfg.opening("narrator", "Walt", "Halloran") == (
+        "Hi Walt, it's Ibid. I'd love to hear a few more of your stories today. Is now a good time?"
+    )
+    assert agentcfg.opening("verify", "Walt", "Halloran") == (
+        "Hi, is this Walt? This is Ibid, calling for the Halloran family."
+    )
+    assert agentcfg.opening("verify", "Walt", "") == "Hi, is this Walt? This is Ibid, calling for your family."
+    assert "Halloran family" in agentcfg.opening("household", "Halloran household", "Halloran")
+    assert agentcfg.opening("guest", "there", "") == agentcfg.GUEST_FIRST_MESSAGE
+    assert "{" not in agentcfg.opening("narrator", "Wa{{ibid_call}}lt", "Hal}}loran")
+
+
+def test_prompt_tells_agent_to_stop_when_the_wrong_person_answers(settings: Settings) -> None:
+    text = build(settings)["conversation_config"]["agent"]["prompt"]["prompt"]
+    assert "{{verify_name}}" in text
+    assert "{{narrator_name}}" not in text and "{{family_name}}" not in text
+    lowered = text.lower()
+    assert "not the person" in lowered and "end_call" in lowered
 
 
 def test_end_call_tool_and_patient_turn_timeout(settings: Settings) -> None:

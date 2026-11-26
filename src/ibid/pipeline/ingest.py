@@ -1,8 +1,23 @@
+"""Post-call ingest: who was on the call, then stories, details, claims and reviews from the transcript.
+
+Who was on the call comes from a token Ibid signed, else from caller ID, else the caller is a guest of the
+public demo family. Caller ID only counts for numbers a narrator confirmed: a number in family.md starts
+unverified, and becomes verified only when Ibid placed a call to it for that narrator and Jev judges, from
+the first turns, that the person who answered confirmed being that narrator (p >= identity_confirm). A clear
+denial (p < identity_deny) clears the number, parks the call and keeps nothing of it, and leaves a note for
+the family. In between, the number stays unverified and the call is ingested normally: Ibid itself dialled
+that number for that narrator at the family's request, so what was said belongs to that family's archive.
+An inbound call from an unverified number is parked, never filed in the public guestbook.
+"""
+
 import json
 import logging
 import re
 import sqlite3
 from dataclasses import asdict
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import Any
 
 from ibid import calltoken, db, familyfile, jobs
 from ibid.context import Ctx
@@ -12,10 +27,13 @@ from ibid.models import Family, Narrator
 from ibid.pipeline import claims, memory, privacy, retell, route, segment, verify
 from ibid.pipeline.memory import Candidate
 from ibid.pipeline.rows import (
+    denied_key,
+    household_id,
     load_claim,
     load_family,
     load_narrator,
     load_story,
+    match_phone,
     phone_key,
     survivor,
     teller_name,
@@ -39,6 +57,14 @@ PHONE_DIRECTIONS = ("inbound", "outbound")
 CALL_TOKEN_VAR = "ibid_call"
 AGENT_KEY = "elevenlabs.agent_id"
 POLL_MARK_KEY = "poll.since_unix"
+VERIFY_VAR = "verify_name"
+IDENTITY_QUESTION = "confirm_identity"
+IDENTITY_INSTRUCTIONS = "Did the person who answered confirm that they are the person named in state.expected_name?"
+IDENTITY_TURNS = 6
+IDENTITY_TURN_CHARS = 500
+DENIED_NOTE = "the person who answered said they were not the narrator Ibid called"
+UNVERIFIED_NOTE = "the caller's number is not verified: no narrator has confirmed it on a call Ibid placed"
+REDACTED = "removed: the person who answered was not the narrator Ibid called"
 _SAFE_ID = re.compile(r"^[A-Za-z0-9_-]{1,128}$")
 
 
@@ -65,17 +91,23 @@ def _unit_key(call_id: int, index: int) -> str:
 def _direction(conv: Conversation) -> str:
     if not conv.caller:
         return "browser"
+    if conv.direction in PHONE_DIRECTIONS:
+        return conv.direction
     given = conv.dynamic_vars.get("direction")
     return given if isinstance(given, str) and given in PHONE_DIRECTIONS else "inbound"
 
 
+def _started_at(conv: Conversation) -> str | None:
+    if conv.start_unix is None:
+        return None
+    return datetime.fromtimestamp(conv.start_unix, UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
 def _household(conn: sqlite3.Connection, family_id: int) -> int:
     """The narrator standing for a family's shared line (several narrators, one number)."""
-    row = conn.execute(
-        "SELECT id FROM narrators WHERE family_id=? AND relation=? ORDER BY id LIMIT 1", (family_id, HOUSEHOLD_RELATION)
-    ).fetchone()
-    if row is not None:
-        return int(row[0])
+    found = household_id(conn, family_id)
+    if found is not None:
+        return found
     name = conn.execute("SELECT name FROM families WHERE id=?", (family_id,)).fetchone()[0]
     cur = conn.execute(
         "INSERT INTO narrators(family_id, name, relation) VALUES(?,?,?)",
@@ -94,9 +126,9 @@ def _resolve_narrator(conn: sqlite3.Connection, conv: Conversation, key: str, st
 
     Plain dynamic variables are client-controlled on browser calls, so only a token Ibid signed counts.
     A token Ibid signed that had expired when the call started, or names a narrator that is gone,
-    parks the call: it belongs to some family, never to the public guestbook. A number shared inside
-    one family maps to that family's household narrator; a number held in several families raises
-    CallParked.
+    parks the call: it belongs to some family, never to the public guestbook. Caller ID counts only for
+    verified numbers: a number shared inside one family maps to that family's household narrator; an
+    unverified number, or one held in several families, raises CallParked.
     """
     token = conv.dynamic_vars.get(CALL_TOKEN_VAR)
     signed = calltoken.read(key, token) if isinstance(token, str) else None
@@ -108,19 +140,15 @@ def _resolve_narrator(conn: sqlite3.Connection, conv: Conversation, key: str, st
         return signed.narrator_id
     if token is not None and not (isinstance(token, str) and calltoken.read_guest(key, token)):
         log.info("ignoring a call token Ibid did not sign")
-    phone = phone_key(conv.caller)
-    if phone:
-        rows = conn.execute(
-            "SELECT id, family_id, phone_e164 FROM narrators WHERE phone_e164 IS NOT NULL ORDER BY id"
-        ).fetchall()
-        matches = [(int(r["id"]), int(r["family_id"])) for r in rows if phone_key(r["phone_e164"]) == phone]
-        families = {family_id for _, family_id in matches}
-        if len(matches) == 1:
-            return matches[0][0]
-        if len(families) == 1:
-            return _household(conn, families.pop())
-        if families:
-            raise CallParked(f"the caller's number belongs to narrators in {len(families)} families")
+    match = match_phone(conn, conv.caller)
+    if match.kind == "families":
+        raise CallParked(f"the caller's number belongs to narrators in {match.families} families")
+    if match.kind == "unverified":
+        raise CallParked(UNVERIFIED_NOTE)
+    if match.kind == "narrator" and match.narrator_id is not None:
+        return match.narrator_id
+    if match.kind == "shared" and match.family_id is not None:
+        return _household(conn, match.family_id)
     family = conn.execute("SELECT id FROM families WHERE public=1 ORDER BY id LIMIT 1").fetchone()
     if family is None:
         raise LookupError("no public family to receive a guest call")
@@ -171,15 +199,16 @@ def _open_call(
                 return _park(conn, conv_id, conv, existing, transcript_path, audio_path), True
         if existing is None:
             cur = conn.execute(
-                "INSERT INTO calls(narrator_id, el_conversation_id, direction, status, transcript_path, audio_path) "
-                "VALUES(?,?,?,?,?,?)",
-                (narrator_id, conv_id, _direction(conv), INGESTING, transcript_path, audio_path),
+                "INSERT INTO calls(narrator_id, el_conversation_id, direction, status, started_at, transcript_path, "
+                "audio_path) VALUES(?,?,?,?,?,?,?)",
+                (narrator_id, conv_id, _direction(conv), INGESTING, _started_at(conv), transcript_path, audio_path),
             )
             call_id = int(cur.lastrowid or 0)
         else:
             conn.execute(
-                "UPDATE calls SET narrator_id=?, status=?, transcript_path=?, audio_path=? WHERE id=?",
-                (narrator_id, INGESTING, transcript_path, audio_path, existing["id"]),
+                "UPDATE calls SET narrator_id=?, status=?, started_at=COALESCE(started_at, ?), transcript_path=?, "
+                "audio_path=? WHERE id=?",
+                (narrator_id, INGESTING, _started_at(conv), transcript_path, audio_path, existing["id"]),
             )
             call_id = int(existing["id"])
         _settle_brain_state(conn, conv, call_id, narrator_id, key, started)
@@ -231,9 +260,9 @@ def _park(
 ) -> int:
     if existing is None:
         cur = conn.execute(
-            "INSERT INTO calls(narrator_id, el_conversation_id, direction, status, transcript_path, audio_path) "
-            "VALUES(NULL,?,?,?,?,?)",
-            (conv_id, _direction(conv), PARKED, transcript_path, audio_path),
+            "INSERT INTO calls(narrator_id, el_conversation_id, direction, status, started_at, transcript_path, "
+            "audio_path) VALUES(NULL,?,?,?,?,?,?)",
+            (conv_id, _direction(conv), PARKED, _started_at(conv), transcript_path, audio_path),
         )
         return int(cur.lastrowid or 0)
     conn.execute(
@@ -246,6 +275,108 @@ def _park(
 def _call_narrator(conn: sqlite3.Connection, call_id: int) -> Narrator:
     row = conn.execute("SELECT narrator_id FROM calls WHERE id=?", (call_id,)).fetchone()
     return load_narrator(conn, int(row[0]))
+
+
+def _stamp(ctx: Ctx) -> str:
+    return ctx.clock().astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _identity_pending(conv: Conversation, narrator: Narrator) -> bool:
+    """Ibid dialled this narrator and opened by asking for them (verify_name=1), and the number it dialled
+    is not already confirmed for them."""
+    if not conv.caller or conv.dynamic_vars.get(VERIFY_VAR) != "1":
+        return False
+    if str(narrator.relation or "").casefold() in familyfile.RESERVED_RELATIONS:
+        return False
+    confirmed = bool(narrator.phone_verified_at) and phone_key(narrator.phone_e164) == phone_key(conv.caller)
+    return not confirmed
+
+
+def _identity_state(narrator: Narrator, conv: Conversation) -> dict[str, Any]:
+    turns = [
+        {"role": t.role, "text": familyfile.flat(t.text)[:IDENTITY_TURN_CHARS]}
+        for t in conv.transcript[:IDENTITY_TURNS]
+    ]
+    return {"expected_name": narrator.name, "turns": turns}
+
+
+async def _identity_p(ctx: Ctx, call_id: int, narrator: Narrator, conv: Conversation) -> tuple[float, int] | None:
+    """Jev's p that the person who answered confirmed being the narrator (asked once per call); None when
+    nobody said anything to judge."""
+    row = ctx.conn.execute(
+        "SELECT id, p FROM decisions WHERE kind=? AND subject_type='call' AND subject_id=? AND p IS NOT NULL "
+        "ORDER BY id DESC LIMIT 1",
+        (IDENTITY_QUESTION, call_id),
+    ).fetchone()
+    if row is not None:
+        return float(row["p"]), int(row["id"])
+    state = _identity_state(narrator, conv)
+    if not any(t["role"] == "user" and t["text"] for t in state["turns"]):
+        return None
+    result = await ctx.jev.noul(IDENTITY_QUESTION, IDENTITY_INSTRUCTIONS, state, ("call", call_id))
+    return result.p, result.decision_id
+
+
+def _redacted(request_json: str | None) -> str:
+    try:
+        body = json.loads(request_json or "")
+        body["state"]["turns"] = REDACTED
+        return json.dumps(body)
+    except (ValueError, TypeError, KeyError):
+        return json.dumps({"state": REDACTED})
+
+
+def _deny(ctx: Ctx, conv_id: str, call_id: int, narrator: Narrator, caller: str, decision_id: int) -> None:
+    """The person who answered is not the narrator: keep nothing of the call, stop using the number, and
+    leave a note for the family (shown in the next Box sync report)."""
+    conn = ctx.conn
+    row = conn.execute("SELECT transcript_path, audio_path FROM calls WHERE id=?", (call_id,)).fetchone()
+    with transaction(conn):
+        if phone_key(narrator.phone_e164) == phone_key(caller):
+            conn.execute("UPDATE narrators SET phone_e164=NULL, phone_verified_at=NULL WHERE id=?", (narrator.id,))
+            db.kv_set(conn, denied_key(narrator.id), json.dumps({"phone": phone_key(caller), "at": _stamp(ctx)}))
+        conn.execute("UPDATE questions SET asked_call_id=NULL WHERE asked_call_id=?", (call_id,))
+        conn.execute(
+            "UPDATE calls SET narrator_id=NULL, status=?, transcript_path=NULL, audio_path=NULL WHERE id=?",
+            (PARKED, call_id),
+        )
+        stored = conn.execute("SELECT request_json FROM decisions WHERE id=?", (decision_id,)).fetchone()
+        conn.execute(
+            "UPDATE decisions SET request_json=?, action='hold' WHERE id=?",
+            (_redacted(None if stored is None else stored[0]), decision_id),
+        )
+        db.kv_set(conn, parked_key(conv_id), DENIED_NOTE)
+    paths = [] if row is None else [row["transcript_path"], row["audio_path"]]
+    for path in paths:
+        if path:
+            Path(path).unlink(missing_ok=True)
+
+
+async def _confirm_identity(ctx: Ctx, conv_id: str, conv: Conversation, call_id: int) -> bool:
+    """On a call Ibid placed to an unverified number: verify it, or park the call when the person who
+    answered was someone else. True when the call was parked."""
+    narrator = _call_narrator(ctx.conn, call_id)
+    if not _identity_pending(conv, narrator):
+        return False
+    judged = await _identity_p(ctx, call_id, narrator, conv)
+    if judged is None:
+        log.info("call %s: nobody answered the identity question; the number stays unverified", conv_id)
+        return False
+    p, decision_id = judged
+    t = ctx.thresholds
+    if p >= t.identity_confirm:
+        ctx.jev.record_action(decision_id, "auto")
+        if phone_key(narrator.phone_e164) == phone_key(conv.caller):
+            ctx.conn.execute(
+                "UPDATE narrators SET phone_verified_at=? WHERE id=? AND phone_verified_at IS NULL",
+                (_stamp(ctx), narrator.id),
+            )
+        return False
+    if p >= t.identity_deny:
+        ctx.jev.record_action(decision_id, "skip")
+        return False
+    _deny(ctx, conv_id, call_id, narrator, conv.caller or "", decision_id)
+    return True
 
 
 def _saved_units(conn: sqlite3.Connection, call_id: int) -> list[StoryUnit] | None:
@@ -306,6 +437,10 @@ async def ingest_conversation(ctx: Ctx, conv_id: str) -> int:
             if parked:
                 log.warning("call %s parked: %s", conv_id, db.kv_get(conn, parked_key(conv_id)))
                 return call_id
+        if await _confirm_identity(ctx, conv_id, conv, call_id):
+            log.warning("call %s parked: %s", conv_id, DENIED_NOTE)
+            return call_id
+        if not resuming:
             await ctx.checkpoint(f"before:ingest:{call_id}")
         units = await segment.split(
             ctx.ollama, ctx.settings.models.extract, conv.transcript, _call_narrator(conn, call_id)

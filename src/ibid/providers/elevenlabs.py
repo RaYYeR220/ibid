@@ -43,12 +43,17 @@ class Conversation:
     caller: str | None = None
     status: str = ""
     start_unix: int | None = None
+    direction: str | None = None
 
 
 def _unix(value: Any) -> int | None:
     if isinstance(value, bool) or not isinstance(value, (int, float)) or value <= 0:
         return None
     return int(value)
+
+
+def _direction(value: Any) -> str | None:
+    return value if value in ("inbound", "outbound") else None
 
 
 class ElevenLabs:
@@ -139,6 +144,7 @@ class ElevenLabs:
             caller=phone.get("external_number") or None,
             status=str(body.get("status", "")),
             start_unix=_unix(metadata.get("start_time_unix_secs")),
+            direction=_direction(phone.get("direction")),
         )
 
     async def get_audio(self, conv_id: str) -> bytes:

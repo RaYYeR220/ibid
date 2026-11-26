@@ -345,7 +345,7 @@ class FakeApify:
 
 
 class FakeElevenLabs:
-    """Serves configured conversations, audio and conversation listings."""
+    """Serves configured conversations, audio and conversation listings; records calls, sessions and agents."""
 
     def __init__(
         self,
@@ -358,6 +358,13 @@ class FakeElevenLabs:
         self.summaries: list[ConvSummary] = list(summaries or [])
         self.fetched: list[str] = []
         self.listed: list[tuple[str, int]] = []
+        self.outbound: list[dict[str, Any]] = []
+        self.outbound_error: Exception | None = None
+        self.signed: list[str] = []
+        self.agents: dict[str, dict[str, Any]] = {}
+        self.upserts: list[tuple[str | None, dict[str, Any]]] = []
+        self.assigned: list[tuple[str, str]] = []
+        self.missing_agents: set[str | None] = set()
 
     def add(self, conv: Conversation, audio: bytes | None = b"ID3fake") -> None:
         self.conversations[conv.id] = conv
@@ -378,6 +385,46 @@ class FakeElevenLabs:
     async def list_conversations(self, agent_id: str, since_unix: int) -> list[ConvSummary]:
         self.listed.append((agent_id, since_unix))
         return [s for s in self.summaries if s.start_unix > since_unix]
+
+    async def outbound_call(
+        self, agent_id: str, phone_number_id: str, to_e164: str, dynamic_vars: dict[str, Any]
+    ) -> str:
+        if self.outbound_error is not None:
+            raise self.outbound_error
+        self.outbound.append(
+            {"agent_id": agent_id, "phone_number_id": phone_number_id, "to": to_e164, "vars": dict(dynamic_vars)}
+        )
+        return f"conv_out_{len(self.outbound)}"
+
+    async def signed_url(self, agent_id: str) -> str:
+        self.signed.append(agent_id)
+        return f"wss://api.elevenlabs.io/v1/convai/conversation?agent_id={agent_id}&conversation_signature=s{len(self.signed)}"
+
+    async def upsert_agent(self, cfg: dict[str, Any], agent_id: str | None) -> str:
+        self.upserts.append((agent_id, cfg))
+        if agent_id in self.missing_agents:
+            raise GatewayError("elevenlabs", 404, f"agent {agent_id} not found")
+        if agent_id is None:
+            agent_id = f"agent_{len(self.agents) + 1}"
+        self.agents[agent_id] = cfg
+        return agent_id
+
+    async def assign_number(self, phone_number_id: str, agent_id: str) -> None:
+        self.assigned.append((phone_number_id, agent_id))
+
+
+class FakeFly:
+    """Records ensure_waker calls; the waker machine is created once."""
+
+    def __init__(self) -> None:
+        self.calls: list[dict[str, Any]] = []
+        self.machine_id: str | None = None
+
+    async def ensure_waker(self, app: str, org_slug: str, url: str, secret: str, schedule: str = "hourly") -> str:
+        self.calls.append({"app": app, "org_slug": org_slug, "url": url, "secret": secret, "schedule": schedule})
+        if self.machine_id is None:
+            self.machine_id = "m_waker1"
+        return self.machine_id
 
 
 class FakeClock:
@@ -421,6 +468,7 @@ def make_ctx(conn: sqlite3.Connection, data_dir: Path, clock: FakeClock | None =
         secrets=TEST_SECRETS,
         clock=clock or FakeClock(),
         checkpoint=CheckpointRecorder(),
+        fly=FakeFly(),  # type: ignore[arg-type]
     )
 
 

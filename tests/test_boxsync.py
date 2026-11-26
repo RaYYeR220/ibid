@@ -10,7 +10,7 @@ from ibid.context import Ctx
 from ibid.gateway import GatewayError
 from ibid.models import Family
 from ibid.pipeline import chapter as chapter_md
-from ibid.pipeline import publishing, reviews
+from ibid.pipeline import ingest, publishing, reviews
 from ibid.pipeline.chapter import CHAPTERS_FOLDER, HELD_FOLDER
 from ibid.pipeline.rows import load_family
 from tests.conftest import JUNE_FLOOD
@@ -727,6 +727,52 @@ async def test_family_md_same_phone_new_name_is_rename(ctx: Ctx, halloran: dict[
     await edit_family_md(ctx, "- Walter (grandfather) +1 570 555 0101\n- Walt (uncle) +1 570 555 0101\n- June\n")
     assert narrators(ctx.conn)[-1] == (3, 1, "Walt", "uncle", "+15705550101")
     assert len(narrators(ctx.conn)) == 3
+
+
+def verified(conn: sqlite3.Connection) -> list[tuple[Any, ...]]:
+    rows = conn.execute("SELECT name, phone_e164, phone_verified_at FROM narrators ORDER BY id").fetchall()
+    return [tuple(r) for r in rows]
+
+
+async def test_family_md_phone_change_resets_verification(ctx: Ctx, halloran: dict[str, int]) -> None:
+    ctx.conn.execute("UPDATE narrators SET phone_verified_at='2026-11-01T16:00:00Z'")
+    await boxsync.sync(ctx, family(ctx))
+    await edit_family_md(ctx, "- Walt (grandfather) +1 570 555 0101 — calls Sunday 11:00 America/New_York\n")
+    assert verified(ctx.conn) == [
+        ("Walt", "+15705550101", "2026-11-01T16:00:00Z"),
+        ("June", "+15705550102", "2026-11-01T16:00:00Z"),
+    ]
+
+    await edit_family_md(ctx, "- Walt (grandfather) +1 570 555 0199\n- Walter (grandfather) +1 570 555 0102\n")
+
+    assert verified(ctx.conn) == [
+        ("Walt", "+15705550199", None),
+        ("Walter", "+15705550102", "2026-11-01T16:00:00Z"),
+    ]
+    await edit_family_md(ctx, "- Ruth (aunt) +1 570 555 0123\n")
+    assert verified(ctx.conn)[-1] == ("Ruth", "+15705550123", None)
+
+
+async def test_family_md_refuses_denied_number_until_changed(ctx: Ctx, halloran: dict[str, int]) -> None:
+    await boxsync.sync(ctx, family(ctx))
+    ctx.conn.execute("UPDATE narrators SET phone_e164=NULL WHERE id=1")
+    db.kv_set(ctx.conn, ingest.denied_key(1), json.dumps({"phone": "+15705550101", "at": "2026-11-29T16:10:00Z"}))
+    same = "- Walt (grandfather) +1 570 555 0101"
+
+    report = await edit_family_md(ctx, f"{same}\n")
+
+    assert verified(ctx.conn)[0] == ("Walt", None, None)
+    assert len(report.unparsed_lines) == 1 and report.unparsed_lines[0].startswith(f"family.md: {same} (")
+    assert len(report.notes) == 1 and "Walt" in report.notes[0] and "2026-11-29" in report.notes[0]
+    stored = json.loads(db.kv_get(ctx.conn, "boxsync.report:1") or "{}")
+    assert stored["notes"] == report.notes
+    assert (await boxsync.sync(ctx, family(ctx))).notes == report.notes
+
+    fixed = await edit_family_md(ctx, "- Walt (grandfather) +1 570 555 0177\n")
+
+    assert verified(ctx.conn)[0] == ("Walt", "+15705550177", None)
+    assert fixed.notes == [] and fixed.unparsed_lines == []
+    assert db.kv_get(ctx.conn, ingest.denied_key(1)) is None
 
 
 async def test_family_md_rejects_reserved_relations(ctx: Ctx, halloran: dict[str, int]) -> None:
