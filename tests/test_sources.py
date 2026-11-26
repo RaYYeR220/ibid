@@ -480,3 +480,17 @@ async def test_prices_quarter_idiom_returns_empty(http: httpx.AsyncClient) -> No
 async def test_prices_dime_a_dozen_returns_empty(http: httpx.AsyncClient) -> None:
     assert await prices.lookup(claim("those were a dime a dozen", when_text="1960"), deps(http)) == []
     assert await prices.lookup(claim("they cost a dime a dozen", when_text="1960"), deps(http)) == []
+
+
+async def test_prices_quarter_of_them_were_returns_empty(http: httpx.AsyncClient) -> None:
+    assert await prices.lookup(claim("a quarter of them were late", when_text="1960"), deps(http)) == []
+
+
+async def test_prices_quarter_of_us_got_returns_empty(http: httpx.AsyncClient) -> None:
+    assert await prices.lookup(claim("a quarter of us got sick", when_text="1960"), deps(http)) == []
+    assert await prices.lookup(claim("a quarter of it was gone", when_text="1960"), deps(http)) == []
+
+
+async def test_prices_quarter_hour_returns_empty(http: httpx.AsyncClient) -> None:
+    assert await prices.lookup(claim("a quarter hour later it was over", when_text="1960"), deps(http)) == []
+    assert await prices.lookup(claim("it was a quarter mile away", when_text="1960"), deps(http)) == []

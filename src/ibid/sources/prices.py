@@ -16,8 +16,9 @@ _CENTS = re.compile(r"(\d+(?:\.\d+)?)(" + _SCALE + r")?\s*(?:cents?\b|¢)", re.I
 _COINS = re.compile(r"\ba (quarter|dime|nickel|penny|dollar)\b", re.I)
 _COIN_VALUE = {"quarter": 0.25, "dime": 0.10, "nickel": 0.05, "penny": 0.01, "dollar": 1.0}
 _CONTEXT_AFTER = frozenset(
-    "for each apiece cost costs was were paid bought buy buys got gallon ticket hour".split()
+    "for each apiece cost costs was were paid bought buy buys got gallon ticket".split()
 )
+_FRACTION_FOLLOWERS = frozenset("of hour mile inch century pound".split())
 _CONTEXT_BEFORE = frozenset("cost costs paid was were".split())
 _WORD = re.compile(r"[a-z']+")
 _YEAR = re.compile(r"(?<![\d$.,])(19\d\d|20[0-2]\d)(?!\d)")
@@ -31,7 +32,7 @@ def load_cpi() -> dict[int, float]:
 
 def _coin_is_price(text: str, start: int, end: int) -> bool:
     after = _WORD.findall(text[end:].lower())[:3]
-    if after[:2] == ["a", "dozen"]:
+    if after[:2] == ["a", "dozen"] or after[:1] and after[0] in _FRACTION_FOLLOWERS:
         return False
     before = _WORD.findall(text[:start].lower())[-2:]
     return bool(set(after) & _CONTEXT_AFTER or set(before) & _CONTEXT_BEFORE)
