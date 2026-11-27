@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # One-time (and safe to repeat) setup of a Sprite for Ibid.
 #   deploy/setup_sprite.sh <sprite-name> [--public | --private]
-# The production Sprite "ibid" gets a public URL by default (the judges' path); any other name stays
+# The production Sprite "ibid" gets a public URL by default (the public demo line); any other name stays
 # org-only unless --public is given. Needs the `sprite` CLI logged in (sprite login / sprite auth setup).
 set -euo pipefail
 

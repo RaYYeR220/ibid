@@ -29,7 +29,7 @@ def client_ip(request: Request, trust_proxy: bool) -> str:
 
 @router.get("/api/call/session")
 async def session(request: Request) -> Response:
-    """No auth: this is the judges' path. Guests only ever reach the guestbook family."""
+    """No auth: this is the public demo line. Guests only ever reach the guestbook family."""
     ctx = ctx_of(request)
     limiter: calls.SessionLimiter = request.app.state.session_limiter
     if not limiter.allow(client_ip(request, ctx.settings.trust_proxy_ip)):

@@ -7,13 +7,6 @@ __pycache__/
 *.db-wal
 *.db-shm
 .env
-.remember/
-SHIP-STATE.md
-BRIEF.md
-*-internal/
-ui-prototypes/
-mockups/
-variants/
 node_modules/
 dist/
 results/.eval-budget.json
