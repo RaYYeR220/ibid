@@ -1,0 +1,156 @@
+"""The Halloran demo family: persona sheets from demo/halloran.yaml, validated before anything is paid for."""
+
+from pathlib import Path
+from typing import Any, Literal
+
+import yaml
+from pydantic import BaseModel, Field, ValidationError
+
+DEMO_DIR = Path(__file__).resolve().parent
+PERSONA_FILE = DEMO_DIR / "halloran.yaml"
+TRANSCRIPTS_DIR = DEMO_DIR / "transcripts"
+
+# Facts every demo must carry (facts pack section 6), as (needle, where it must appear).
+REQUIRED = (
+    "Connie",
+    "Diane",
+    "104.1",
+    "80.1",
+    "47.2",
+    "31.1",
+    "Grange",
+    "church picnic",
+    "Stroudsburg",
+    "Thanksgiving",
+    "snowed in",
+    "rain",
+    "Dixie Avenue",
+    "twenty-nine cents",
+)
+# Nothing the facts pack marks as unsourced may appear anywhere in the persona file.
+BANNED = (
+    "catfish",
+    "newspaper",
+    "scan",
+    "clipping",
+    "pocono record",
+    "chronicling",
+    "forty pounds",
+)
+
+
+class PersonaError(ValueError):
+    pass
+
+
+class Fact(BaseModel):
+    tag: Literal["real", "fictional"]
+    row: str = Field(min_length=1)
+    text: str = Field(min_length=1)
+    tell: bool = True
+
+
+class Narrator(BaseModel):
+    key: str
+    name: str
+    relation: str
+    born: int
+    voice: str
+    facts: list[Fact]
+    topics: dict[str, str]
+
+
+class FamilySpec(BaseModel):
+    name: str
+    slug: str
+    public: bool
+    label: str
+    box_folder: str
+    question: str
+
+
+class PlanStep(BaseModel):
+    narrator: str
+    topic: str
+    file: str
+    started_at: str
+
+
+class Hallorans(BaseModel):
+    family: FamilySpec
+    plan: list[PlanStep]
+    narrators: list[Narrator]
+
+    def narrator(self, key: str) -> Narrator:
+        for n in self.narrators:
+            if n.key == key:
+                return n
+        raise PersonaError(f"no narrator {key!r} in the demo persona file")
+
+
+def load(path: Path = PERSONA_FILE) -> Hallorans:
+    """Read and validate the persona file. Raises PersonaError listing every problem."""
+    raw = path.read_text(encoding="utf-8")
+    problems = check_text(raw)
+    try:
+        doc: Any = yaml.safe_load(raw)
+        sheet = Hallorans.model_validate(doc)
+    except (yaml.YAMLError, ValidationError) as exc:
+        raise PersonaError(f"{path.name}: {exc}") from exc
+    problems += check_sheet(sheet)
+    if problems:
+        raise PersonaError("; ".join(problems))
+    return sheet
+
+
+def check_text(raw: str) -> list[str]:
+    low = raw.lower()
+    return [f"banned item {word!r}" for word in BANNED if word in low]
+
+
+def check_sheet(sheet: Hallorans) -> list[str]:
+    problems: list[str] = []
+    if sheet.family.slug != "hallorans" or not sheet.family.public:
+        problems.append("family must be slug 'hallorans' and public")
+    if "fictional" not in sheet.family.label.lower():
+        problems.append("family label must say fictional")
+    keys = [n.key for n in sheet.narrators]
+    if len(set(keys)) != len(keys):
+        problems.append("duplicate narrator keys")
+    if {"walt", "june", "gene"} - set(keys):
+        problems.append("walt, june and gene are required")
+    everything = " ".join(f.text for n in sheet.narrators for f in n.facts)
+    problems += [f"required fact {needle!r} missing" for needle in REQUIRED if needle not in everything]
+    for n in sheet.narrators:
+        if not n.facts or not any(f.tell for f in n.facts):
+            problems.append(f"{n.key} has nothing to tell")
+    for step in sheet.plan:
+        owner = next((n for n in sheet.narrators if n.key == step.narrator), None)
+        if owner is None or step.topic not in owner.topics:
+            problems.append(f"plan step {step.file} names an unknown narrator or topic")
+    return problems
+
+
+def plan_step(sheet: Hallorans, narrator: str, topic: str) -> PlanStep | None:
+    return next((s for s in sheet.plan if s.narrator == narrator and s.topic == topic), None)
+
+
+def system_prompt(sheet: Hallorans, narrator: Narrator, topic: str) -> str:
+    """What the simulated narrator is told. The topic hint goes here only, never to Ibid."""
+    if topic not in narrator.topics:
+        raise PersonaError(f"{narrator.key} has no topic {topic!r}")
+    told = "\n".join(f"- {f.text}" for f in narrator.facts if f.tell)
+    return (
+        f"You are {narrator.name} Halloran, born {narrator.born}, a character in a fictional demo family "
+        f"({narrator.relation}). You are on the phone with Ibid, a friendly interviewer who asks you about your life.\n\n"
+        f"How you talk: {narrator.voice}\n"
+        "- Speak in the first person, the way people really talk on the phone: natural hesitations "
+        "('well...', 'let's see', 'oh, I'd have to think'), short turns of one to four sentences, no lists.\n"
+        "- Never break character. Never mention being an AI, a simulation, a persona or these notes.\n"
+        "- Say only what is in your life facts below. Never invent a date, name, number, place or event that is not "
+        "there. If Ibid asks for something you do not have, say you are not sure or do not remember.\n"
+        "- You do not know any weather measurements, prices or record numbers. Speak from memory only.\n"
+        "- Answer what Ibid just asked. Let the story come out a piece at a time; do not tell everything at once.\n\n"
+        f"Your life facts:\n{told}\n\n"
+        f"Today: {narrator.topics[topic]}"
+    )

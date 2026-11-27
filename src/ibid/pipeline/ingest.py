@@ -48,7 +48,7 @@ from ibid.pipeline.rows import (
     unconfirmed_key,
 )
 from ibid.pipeline.segment import StoryUnit
-from ibid.providers.elevenlabs import Conversation
+from ibid.providers.elevenlabs import Conversation, Turn
 from ibid.providers.jev import JevFormatError, NoulResult
 from ibid.voice import context as voice_context
 
@@ -59,6 +59,8 @@ INGESTED = "ingested"
 PARKED = "parked"
 NOT_READY = frozenset({"initiated", "in-progress", "processing"})
 FINISHED = frozenset({"done", "failed"})
+SIMULATED_PREFIX = "sim:"
+SIMULATED_DIRECTION = "simulated"
 GUEST_NAME = "Guest"
 GUEST_RELATION = familyfile.GUEST_RELATION
 HOUSEHOLD_RELATION = familyfile.HOUSEHOLD_RELATION
@@ -502,7 +504,12 @@ async def ingest_conversation(ctx: Ctx, conv_id: str) -> int:
         db.kv_set(conn, _units_key(call_id), json.dumps([asdict(u) for u in units]))
     else:
         call_id = int(row["id"])
+    return await _finish(ctx, call_id, units)
 
+
+async def _finish(ctx: Ctx, call_id: int, units: list[StoryUnit]) -> int:
+    """Everything after the transcript is split: each unit's story, then the chapter jobs and the call's end."""
+    conn = ctx.conn
     narrator = _call_narrator(conn, call_id)
     family = load_family(conn, narrator.family_id)
     _drop_orphan_reviews(conn, call_id)
@@ -521,6 +528,47 @@ async def ingest_conversation(ctx: Ctx, conv_id: str) -> int:
         conn.execute("DELETE FROM kv WHERE key LIKE ?", (f"ingest.unit:{call_id}:%",))
         db.kv_delete(conn, _units_key(call_id))
     return call_id
+
+
+async def ingest_transcript(
+    ctx: Ctx, transcript: list[Turn], narrator_id: int, started_at: str, ref: str
+) -> int:
+    """Ingest a transcript that did not come from ElevenLabs (the demo's simulated narrators) through the
+    same pipeline as ingest_conversation, from the split step on. The call row is "sim:<ref>", direction
+    'simulated'; running it again for the same ref returns the same call and writes nothing new. Nothing here
+    talks to ElevenLabs, and the call is always filed under the narrator given (no identity check)."""
+    if not _SAFE_ID.match(ref):
+        raise ValueError(f"refusing unsafe transcript ref {ref!r}")
+    conn = ctx.conn
+    conv_id = f"{SIMULATED_PREFIX}{ref}"
+    row = conn.execute("SELECT * FROM calls WHERE el_conversation_id=?", (conv_id,)).fetchone()
+    if row is not None and row["status"] in (INGESTED, PARKED):
+        return int(row["id"])
+    units = _saved_units(conn, int(row["id"])) if row is not None else None
+    if units is None:
+        narrator = load_narrator(conn, narrator_id)
+        folder = ctx.data_dir / "calls"
+        folder.mkdir(parents=True, exist_ok=True)
+        path = folder / f"sim-{ref}.json"
+        body = {"simulated": True, "ref": ref, "narrator_id": narrator_id, "started_at": started_at,
+                "transcript": [asdict(t) for t in transcript]}
+        path.write_text(json.dumps(body, ensure_ascii=False, indent=1), encoding="utf-8")
+        if row is None:
+            with transaction(conn):
+                cur = conn.execute(
+                    "INSERT INTO calls(narrator_id, el_conversation_id, direction, status, started_at, "
+                    "transcript_path, audio_path) VALUES(?,?,?,?,?,?,NULL)",
+                    (narrator_id, conv_id, SIMULATED_DIRECTION, INGESTING, started_at, str(path)),
+                )
+                call_id = int(cur.lastrowid or 0)
+            await ctx.checkpoint(f"before:ingest:{call_id}")
+        else:
+            call_id = int(row["id"])
+        units = await segment.split(ctx.ollama, ctx.settings.models.extract, transcript, narrator)
+        db.kv_set(conn, _units_key(call_id), json.dumps([asdict(u) for u in units]))
+    else:
+        call_id = int(row["id"])
+    return await _finish(ctx, call_id, units)
 
 
 async def _ingest_unit(
