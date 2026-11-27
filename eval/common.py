@@ -4,7 +4,8 @@ import json
 import math
 import os
 import sqlite3
-from collections.abc import AsyncIterator, Callable, Sequence
+import subprocess
+from collections.abc import AsyncIterator, Callable, Mapping, Sequence
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
@@ -36,6 +37,7 @@ ERRORS = (
 )
 MAX_ERROR_MESSAGE = 160
 BUDGET_FILE = Path("results/.eval-budget.json")
+RUN_LOG = Path("results/eval-runs.jsonl")  # append-only and committed: every run start and finish
 
 _SECRETS: list[str] = []
 
@@ -63,8 +65,21 @@ def describe_error(exc: BaseException) -> dict[str, Any]:
         "type": type(exc).__name__,
         "provider": provider if isinstance(provider, str) else None,
         "status": status if isinstance(status, int) else None,
-        "message": masked(" ".join(message.split())[:MAX_ERROR_MESSAGE]),
+        "message": safe_message(message),
     }
+
+
+def safe_message(message: str) -> str:
+    """Mask the whole message first, then cut it (never mid-token), then mask again: a secret that straddles the
+    cut can neither leak a prefix nor survive it."""
+    text = masked(" ".join(message.split()))
+    if len(text) > MAX_ERROR_MESSAGE:
+        cut = text[:MAX_ERROR_MESSAGE]
+        if not text[MAX_ERROR_MESSAGE].isspace():
+            head, sep, _ = cut.rpartition(" ")
+            cut = head if sep else cut
+        text = cut.rstrip()
+    return masked(text)
 
 
 def reason(exc: BaseException) -> str:
@@ -115,17 +130,105 @@ class Ledger:
             )
 
 
-def preflight(ledger: Ledger, pilot_path: Path, full_run: bool) -> None:
-    """A full run starts only when the pilot's full-run estimate fits in what is left of the shared budget."""
+def preflight(ledger: Ledger, pilot_path: Path, full_run: bool, sha: str | None = None) -> None:
+    """A full run starts only when a clean pilot (complete, same code version) estimates a cost that fits in what is
+    left of the shared budget."""
     if ledger.remaining() <= 0:
         raise BudgetError("the shared budget is spent")
     if not full_run:
         return
     try:
-        need = float(json.loads(pilot_path.read_text(encoding="utf-8"))["estimated_full_run_usd"])
+        pilot = json.loads(pilot_path.read_text(encoding="utf-8"))
+        need = float(pilot["estimated_full_run_usd"])
     except (FileNotFoundError, KeyError, ValueError) as exc:
         raise BudgetError(f"run --pilot first: no usable estimate in {pilot_path}") from exc
+    if pilot.get("partial") or pilot.get("aborted") or not pilot.get("n"):
+        raise BudgetError(f"the pilot in {pilot_path} did not complete cleanly: run --pilot again")
+    current = sha if sha is not None else git_info()[0]
+    if pilot.get("git_sha") != current:
+        raise BudgetError(f"the pilot in {pilot_path} was run on a different commit: run --pilot again")
     ledger.require(need)
+
+
+def git_info() -> tuple[str, bool]:
+    root = Path(__file__).resolve().parent.parent
+    try:
+        sha = subprocess.run(["git", "rev-parse", "HEAD"], cwd=root, capture_output=True, text=True, check=True).stdout.strip()
+        dirty = bool(subprocess.run(["git", "status", "--porcelain"], cwd=root, capture_output=True, text=True, check=True).stdout.strip())
+    except (OSError, subprocess.CalledProcessError):
+        return "unknown", True
+    return sha, dirty
+
+
+class RerunError(Exception):
+    pass
+
+
+@dataclass
+class RunInfo:
+    runner: str
+    run_id: str
+    mode: str
+    attempt: int | None
+    prior_attempts: int
+    rerun_reason: str | None
+    git_sha: str
+    git_dirty: bool
+
+    def meta(self) -> dict[str, Any]:
+        return {
+            "run_id": self.run_id, "attempt": self.attempt, "prior_attempts": self.prior_attempts,
+            "rerun_reason": self.rerun_reason, "git_sha": self.git_sha, "git_dirty": self.git_dirty,
+        }
+
+
+def read_log(path: Path) -> list[dict[str, Any]]:
+    if not path.is_file():
+        return []
+    return [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines() if line.strip()]
+
+
+def append_log(path: Path, record: dict[str, Any]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("a", encoding="utf-8", newline="\n") as f:
+        f.write(json.dumps(record, ensure_ascii=False) + "\n")
+
+
+def begin_run(
+    path: Path, runner: str, run_id: str, mode: str, cap_usd: float, remaining: float, env: Mapping[str, str] | None = None
+) -> RunInfo:
+    """Log a run start. A second full run of the same runner needs IBID_EVAL_RERUN_REASON; the count comes from
+    the log, so it survives a new run id or a reset budget."""
+    env = os.environ if env is None else env
+    prior = sum(1 for r in read_log(path) if r["event"] == "start" and r["runner"] == runner and r["mode"] == "full")
+    reason = (env.get("IBID_EVAL_RERUN_REASON") or "").strip() or None
+    if mode == "full" and prior and reason is None:
+        raise RerunError(f"{runner} already has {prior} full run(s) in {path}: set IBID_EVAL_RERUN_REASON to run it again")
+    sha, dirty = git_info()
+    info = RunInfo(
+        runner, run_id, mode, prior + 1 if mode == "full" else None, prior,
+        reason if mode == "full" and prior else None, sha, dirty,
+    )
+    append_log(path, {
+        "event": "start", "runner": runner, "run_id": run_id, "mode": mode, "started": now_iso(),
+        "attempt": info.attempt, "rerun_reason": info.rerun_reason, "git_sha": sha, "git_dirty": dirty,
+        "cap_usd": cap_usd, "remaining_at_start": remaining,
+    })
+    return info
+
+
+def finish_run(path: Path, info: RunInfo, result: dict[str, Any], spent_usd: float) -> None:
+    methods = result.get("methods", {})
+    headline: dict[str, Any] = {"n": result.get("n")}
+    if "ibid" in methods:
+        for key in ("false_merge", "auto_recall", "false_contradicts", "supported_recall"):
+            if key in methods["ibid"]:
+                headline[f"ibid_{key}"] = methods["ibid"][key]
+    append_log(path, {
+        "event": "finish", "runner": info.runner, "run_id": info.run_id, "mode": info.mode, "finished": now_iso(),
+        "partial": result.get("partial"), "aborted": result.get("aborted"), "spent_usd": round(spent_usd, 4),
+        "git_sha": info.git_sha, "git_dirty": info.git_dirty, "headline": headline,
+    })
 
 
 def run_id_from_env() -> str:
@@ -147,7 +250,8 @@ def est_tokens(text: str) -> int:
 
 @dataclass
 class CostMeter:
-    cap_usd: float = DEFAULT_MAX_USD
+    cap_usd: float = DEFAULT_MAX_USD  # what this run may still spend
+    configured_cap: float | None = None  # the configured IBID_EVAL_MAX_USD
     spent: float = 0.0
     by_kind: dict[str, float] = field(default_factory=dict)
     items: list[tuple[str, float]] = field(default_factory=list)
@@ -181,7 +285,8 @@ class CostMeter:
     def report(self) -> dict[str, Any]:
         return {
             "estimated_usd": round(self.spent, 4),
-            "cap_usd": self.cap_usd,
+            "cap_usd": self.cap_usd if self.configured_cap is None else self.configured_cap,
+            "remaining_at_start": self.cap_usd,
             "by_kind": {k: round(v, 4) for k, v in sorted(self.by_kind.items())},
         }
 

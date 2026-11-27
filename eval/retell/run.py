@@ -219,6 +219,7 @@ async def run_retell(
     limit: int | None = None,
     pilot: bool = False,
     out: Path | None = None,
+    meta: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     items: list[dict[str, Any]] = []
     partial = False
@@ -247,6 +248,7 @@ async def run_retell(
         "partial": partial,
         "aborted": aborted,
         "generated_at": common.now_iso(),
+        **(meta or {}),
         "models": {"embed": EMBED_MODEL, "llm_judge": deps.model, "jev": getattr(deps.jev, "model", "jev-latest")},
         "thresholds": {"retell_auto": thresholds.retell_auto, "retell_ask": thresholds.retell_ask},
         "cost": meter.report(),
@@ -283,15 +285,24 @@ async def amain(args: argparse.Namespace) -> int:
     except common.BudgetError as exc:
         print(f"refusing to start: {exc}", file=sys.stderr)
         return 2
-    meter = CostMeter(cap_usd=ledger.remaining())
+    try:
+        info = common.begin_run(
+            common.RUN_LOG, "retell", ledger.run_id, "pilot" if args.pilot else ("limit" if args.limit is not None else "full"), ledger.cap_usd, ledger.remaining()
+        )
+    except common.RerunError as exc:
+        print(f"refusing to start: {exc}", file=sys.stderr)
+        return 2
+    meter = CostMeter(cap_usd=ledger.remaining(), configured_cap=ledger.cap_usd)
+    result: dict[str, Any] = {"partial": True, "aborted": "interrupted", "n": None}
     try:
         async with common.live_ctx() as ctx:
             deps = RetellDeps(common.PineconeEmbedder(ctx.gw), ctx.ollama, ctx.jev, ctx.settings.models.extract)  # type: ignore[arg-type]
             result = await run_retell(
-                rows, deps, meter, ctx.thresholds, n_dataset=total, limit=args.limit, pilot=args.pilot, out=out
+                rows, deps, meter, ctx.thresholds, n_dataset=total, limit=args.limit, pilot=args.pilot, out=out, meta=info.meta()
             )
     finally:
         ledger.add("retell", meter.spent)
+        common.finish_run(common.RUN_LOG, info, result, meter.spent)
     if args.pilot:
         est = meter.estimate_full({"pair": total})
         result["estimated_full_run_usd"] = round(est, 4)
@@ -299,7 +310,7 @@ async def amain(args: argparse.Namespace) -> int:
         print(f"pilot: {result['n']} pairs, spent ~${meter.spent:.4f}, estimated full run ({total} pairs) ~${est:.2f}")
     errs = sum(len(i["errors"]) for i in result["per_item"])
     print(f"wrote {out} (n={result['n']}, partial={result['partial']}, method errors={errs}, cost ~${meter.spent:.4f})")
-    return 0
+    return 1 if result["aborted"] else 0
 
 
 def main(argv: list[str] | None = None) -> int:

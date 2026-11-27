@@ -24,9 +24,12 @@ T1_TEXT = "Ibid false-merge rate ≤ 5.0%"
 T2_TEXT = "Ibid false-merge rate ≤ half of the cosine baseline's false-merge rate"
 T3_TEXT = "Ibid false-contradicts ≤ 2 of 52 AND strictly below the LLM-memory baseline"
 
+EXPECTED_DATASET = {"retell": 78, "footnotes": 52}
+
 NOTES = (
     "Eval notes: Ibid's retell state is built without a story title or summary (the eval stories have none), so "
-    "Ibid is slightly handicapped against production. The footnotes eval scores extracted claims, not full "
+    "Ibid is slightly handicapped against production. The cosine false-merge rate at Ibid's auto-merge recall is "
+    "computed in-sample (threshold picked on the same pairs it is scored on), which is generous to cosine. The footnotes eval scores extracted claims, not full "
     "tellings; extracting claims from a telling is not evaluated. The \"newspaper\" kind includes events after 1964, "
     "and Wikipedia stands in for the newspaper archive. Costs in the results are estimates from per-call rates; "
     "check the provider balances before and after a run."
@@ -52,8 +55,10 @@ def load(path: Path) -> dict[str, Any] | None:
     return data
 
 
-def incomplete_reasons(res: dict[str, Any], methods: tuple[str, ...]) -> list[str]:
+def incomplete_reasons(res: dict[str, Any], methods: tuple[str, ...], expected: int) -> list[str]:
     why: list[str] = []
+    if res.get("n_dataset") != expected:
+        why.append(f"dataset has {res.get('n_dataset')} items, pre-registered {expected}")
     if res.get("partial"):
         why.append("partial run")
     if res.get("pilot"):
@@ -73,6 +78,11 @@ def incomplete_reasons(res: dict[str, Any], methods: tuple[str, ...]) -> list[st
 
 def header(res: dict[str, Any], why: list[str]) -> list[str]:
     lines = [f"{res['n']} of {res.get('n_dataset', res['n'])} items, generated {res['generated_at']}."]
+    if res.get("attempt") is not None:
+        line = f"This is full run attempt {res['attempt']} of this eval — every attempt is listed in results/eval-runs.jsonl."
+        if res.get("rerun_reason"):
+            line += f" Reason for the rerun: {res['rerun_reason']}"
+        lines += ["", line]
     if why:
         lines += ["", f"Incomplete run ({'; '.join(why)}): targets are not evaluable."]
     return lines
@@ -85,7 +95,7 @@ def judged(ok: bool | None, why: list[str]) -> bool | None:
 def render_retell(res: dict[str, Any]) -> list[str]:
     m = res["methods"]
     cos, judge, ibid, com = m["cosine"], m["llm_judge"], m["ibid"], m["common"]
-    why = incomplete_reasons(res, ("cosine", "llm_judge", "ibid"))
+    why = incomplete_reasons(res, ("cosine", "llm_judge", "ibid"), EXPECTED_DATASET["retell"])
     fm = ibid["false_merge"]
     base = com["cosine_pooled_false_merge"]
     t1 = judged(None if fm is None else fm <= RETELL_FM_MAX, why)
@@ -130,7 +140,7 @@ def render_retell(res: dict[str, Any]) -> list[str]:
 def render_footnotes(res: dict[str, Any]) -> list[str]:
     m = res["methods"]
     mem, ibid, com = m["llm_memory"], m["ibid"], m["common"]
-    why = incomplete_reasons(res, ("llm_memory", "ibid"))
+    why = incomplete_reasons(res, ("llm_memory", "ibid"), EXPECTED_DATASET["footnotes"])
     n = com["ibid_false_contradicts_n"]
     ok = judged(n <= FOOTNOTE_FC_MAX_N and n < com["llm_memory_false_contradicts_n"], why)
     lines = [
@@ -149,7 +159,7 @@ def render_footnotes(res: dict[str, Any]) -> list[str]:
         f"(LLM from memory: {pct(mem['contradicts_recall'])}).",
     ]
     if ibid["n_errors"]:
-        lines += ["", f"{ibid['n_errors']} Ibid lookups failed and are not counted as verdicts (listed in `results/footnotes.json`)."]
+        lines += ["", f"{ibid['n_errors']} Ibid steps failed (route, lookup or verdict) and are not counted as verdicts (listed in `results/footnotes.json`)."]
     lines += [
         "",
         f"T3 ({T3_TEXT}; on the {com['n']} claims both scored: Ibid {n}, LLM from memory "

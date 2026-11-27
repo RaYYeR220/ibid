@@ -19,6 +19,12 @@ from tests.test_eval_render import FOOT, RETELL, render, run, setup
 from tests.test_eval_runners import FakeEmbedder, claim_row, foot_deps, pair, retell_fixture
 
 TH = Thresholds()
+
+
+@pytest.fixture(autouse=True)
+def clean_secrets() -> Any:
+    yield
+    common.set_secrets([])
 ROOT = Path(__file__).resolve().parent.parent
 
 
@@ -61,7 +67,6 @@ def test_stored_errors_are_masked(conn: sqlite3.Connection) -> None:
     assert err["type"] == "GatewayError" and err["provider"] == "ollama" and err["status"] == 500
     assert len(err["message"]) <= 200
     assert "****3456" in mask_text(f"x {secret}", [secret])
-    common.set_secrets([])
 
 
 async def test_limited_run_not_rendered_as_complete(conn: sqlite3.Connection, tmp_path: Path) -> None:
@@ -134,9 +139,12 @@ def test_budget_shared_across_runners(tmp_path: Path) -> None:
     pilot = tmp_path / "pilot.json"
     with pytest.raises(common.BudgetError):  # a full run needs a pilot estimate first
         common.preflight(b, pilot, full_run=True)
-    pilot.write_text(json.dumps({"estimated_full_run_usd": 1.0}), encoding="utf-8")
+    pilot.write_text(
+        json.dumps({"estimated_full_run_usd": 1.0, "n": 3, "partial": False, "aborted": None, "git_sha": "abc"}),
+        encoding="utf-8",
+    )
     with pytest.raises(common.BudgetError):
-        common.preflight(b, pilot, full_run=True)
+        common.preflight(b, pilot, full_run=True, sha="abc")
     common.preflight(b, pilot, full_run=False)
 
 
@@ -175,7 +183,6 @@ async def test_unexpected_exception_writes_partial(conn: sqlite3.Connection, tmp
     saved = json.loads(out.read_text(encoding="utf-8"))
     assert saved["partial"] is True and saved["n"] == 1 and "RuntimeError" in saved["aborted"]
     assert "abcdef123456" not in json.dumps(saved) and res["aborted"] == saved["aborted"]
-    common.set_secrets([])
 
 
 async def test_comparisons_use_common_items(conn: sqlite3.Connection) -> None:
@@ -269,3 +276,9 @@ def test_readme_notes_and_dataset_docs() -> None:
     docs = (ROOT / "eval" / "DATASETS.md").read_text(encoding="utf-8")
     assert "1964" in docs and "retell.jsonl" not in docs.replace("dataset.jsonl", "") and "claims.jsonl" not in docs
     assert docs.count("# Ibid eval datasets") == 1
+
+
+def setup_retell_complete() -> dict[str, Any]:
+    res = json.loads(json.dumps(RETELL))
+    res.update({"partial": False, "pilot": False, "limit": None, "aborted": None, "n": 78, "n_dataset": 78})
+    return res

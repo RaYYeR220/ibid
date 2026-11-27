@@ -159,6 +159,7 @@ async def run_footnotes(
     limit: int | None = None,
     pilot: bool = False,
     out: Path | None = None,
+    meta: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     items: list[dict[str, Any]] = []
     partial = False
@@ -184,6 +185,7 @@ async def run_footnotes(
         "partial": partial,
         "aborted": aborted,
         "generated_at": common.now_iso(),
+        **(meta or {}),
         "models": {"llm_memory": deps.model, "jev": getattr(deps.jev, "model", "jev-latest")},
         "thresholds": {
             "route_confidence": thresholds.route_confidence,
@@ -225,15 +227,24 @@ async def amain(args: argparse.Namespace) -> int:
     except common.BudgetError as exc:
         print(f"refusing to start: {exc}", file=sys.stderr)
         return 2
-    meter = CostMeter(cap_usd=ledger.remaining())
+    try:
+        info = common.begin_run(
+            common.RUN_LOG, "footnotes", ledger.run_id, "pilot" if args.pilot else ("limit" if args.limit is not None else "full"), ledger.cap_usd, ledger.remaining()
+        )
+    except common.RerunError as exc:
+        print(f"refusing to start: {exc}", file=sys.stderr)
+        return 2
+    meter = CostMeter(cap_usd=ledger.remaining(), configured_cap=ledger.cap_usd)
+    result: dict[str, Any] = {"partial": True, "aborted": "interrupted", "n": None}
     try:
         async with common.live_ctx() as ctx:
             deps = FootnoteDeps(ctx.ollama, ctx.jev, ctx.source_deps, ctx.settings.models.extract)
             result = await run_footnotes(
-                rows, deps, meter, ctx.thresholds, n_dataset=total, limit=args.limit, pilot=args.pilot, out=out
+                rows, deps, meter, ctx.thresholds, n_dataset=total, limit=args.limit, pilot=args.pilot, out=out, meta=info.meta()
             )
     finally:
         ledger.add("footnotes", meter.spent)
+        common.finish_run(common.RUN_LOG, info, result, meter.spent)
     if args.pilot:
         est = meter.estimate_full(counts)
         result["estimated_full_run_usd"] = round(est, 4)
@@ -241,7 +252,7 @@ async def amain(args: argparse.Namespace) -> int:
         print(f"pilot: {result['n']} claims, spent ~${meter.spent:.4f}, estimated full run ({total} claims) ~${est:.2f}")
     errs = sum(len(i["errors"]) for i in result["per_item"])
     print(f"wrote {out} (n={result['n']}, partial={result['partial']}, method errors={errs}, cost ~${meter.spent:.4f})")
-    return 0
+    return 1 if result["aborted"] else 0
 
 
 def main(argv: list[str] | None = None) -> int:
