@@ -742,3 +742,43 @@ async def test_pilot_runs_only_first_conversation(ctx: Ctx, tmp_path: Path, monk
     assert any(line.startswith("pilot: estimated $") for line in lines)
     assert any("observed" in line for line in lines)
     assert "2.00" in demo_run.__doc__
+
+
+# guard receives the real estimate (fix round 3)
+
+
+async def test_run_guard_receives_full_estimate(ctx: Ctx, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from demo import run as demo_run
+
+    run_setup(ctx, monkeypatch)
+    seen: list[tuple[float, str]] = []
+    monkeypatch.setattr(cost, "guard", lambda estimate, what: seen.append((estimate, what)))
+    await demo_run.run(ctx, SHEET, tmp_path / "t", turns=2, say=lambda _: None)
+    expected = 5 * (cost.simulate_estimate(2) + cost.seed_estimate(1))
+    assert seen == [(pytest.approx(expected), "the demo run")]
+
+
+async def test_run_refuses_when_estimate_exceeds_cap(ctx: Ctx, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from demo import run as demo_run
+
+    events = run_setup(ctx, monkeypatch)
+    monkeypatch.setenv(cost.ENV_VAR, "1.00")
+    with pytest.raises(cost.OverBudget):
+        await demo_run.run(ctx, SHEET, tmp_path / "t", turns=12, say=lambda _: None)
+    assert events == []
+    assert ctx.conn.execute("SELECT COUNT(*) FROM families").fetchone()[0] == 0
+    assert ctx.box.folders == {"0": ("", "")} and ctx.box.uploads == []
+    assert not (tmp_path / "t").exists()
+
+
+async def test_usage_is_only_read_for_a_pilot(ctx: Ctx, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from demo import run as demo_run
+
+    run_setup(ctx, monkeypatch)
+    statements: list[str] = []
+    ctx.conn.set_trace_callback(statements.append)
+    try:
+        await demo_run.run(ctx, SHEET, tmp_path / "t", only=1, turns=2, say=lambda _: None)
+    finally:
+        ctx.conn.set_trace_callback(None)
+    assert not [s for s in statements if "gateway_log" in s]

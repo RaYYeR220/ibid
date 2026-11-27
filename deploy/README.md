@@ -94,6 +94,29 @@ curl -X POST $URL/api/setup/waker -H "Authorization: Bearer <admin>" -H 'Content
    or start it from a `family.md` in that folder. The public demo family is the row with `public = 1`.
 3. The first wake queues a Box sync; chapters, `review.md` and `Book.pdf` appear in the folder.
 
+## 7b. The Halloran demo family (fictional, simulated narrators)
+
+Run on the Sprite from the repo root, after the Sprite works end to end (section 4). Stop the worker first: the
+demo runs the job queue itself and refuses to start while a job is running.
+
+```
+sprite-env services stop worker
+uv run python -m demo.run --pilot      # conversation 1 only; prints the estimate next to the usage it observed
+uv run python -m demo.run              # all five, in order; skips what is already ingested
+sprite-env services start worker
+```
+
+- Cost cap: a full run is estimated at about $1.70 and the default cap is **$2.00**. The run refuses to start when
+  its estimate is over the cap; raise it deliberately with `IBID_DEMO_MAX_USD=3.00 uv run python -m demo.run`.
+  The rates in `demo/cost.py` are unmeasured guesses; correct them only from a pilot's printed figures.
+- Delete `demo/transcripts/01-walt-flood.json` and the pilot's DB rows (`--reset`) if the pilot conversation is not
+  good enough; re-running without `--reset` reuses saved transcripts instead of paying again.
+- `uv run python -m demo.seed` only re-ingests transcripts already saved in `demo/transcripts/`.
+- Afterwards check the Box folder `Ibid — The Hallorans (fictional demo)`: chapters, a merged retelling, a two-versions
+  block, the ERA5 footnotes, `Book.pdf` (its title page carries the fictional label).
+- Guest calls go to the first public family by id; if the demo family is created before the guestbook family, guests
+  land in the Hallorans. Create the guestbook family first.
+
 ## 8. Checks after a deploy
 
 - `GET $URL/healthz` returns `{"ok": true}`.

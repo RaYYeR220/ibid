@@ -57,8 +57,8 @@ async def run(
         steps = [steps[only - 1]]
     todo = [(n, s) for n, s in steps if do_reset or not seed.is_ingested(ctx.conn, Path(s.file).stem)]
     estimate = len(todo) * (cost.simulate_estimate(turns) + cost.seed_estimate(1))
-    before = _usage(ctx)
-    cost.guard(estimate * (cost.simulate_estimate(turns) + cost.seed_estimate(1)), "the demo run")
+    cost.guard(estimate, "the demo run")
+    before = _usage(ctx) if pilot else {}
     seed.ensure_idle(ctx.conn)
     family_id = seed.ensure_family(ctx.conn, sheet)[0]
     marker = current_family.set(family_id)
