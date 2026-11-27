@@ -49,9 +49,10 @@ The Hallorans are a fictional demo family; their narrators are simulated, everyt
   1971 is the other one to check: Walt remembers snow, June remembers rain.
 - `review.md` in the Box folder holds Ibid's open questions for the family, each with its p: "Is this the same story
   as …?" when a retelling landed between 0.50 and 0.85, and "Keep … out of the family book?" for a held story.
-- A held story is a 404 on `/api/stories/<id>` and never reaches `Book.pdf`. If it had already been published, its
-  file in `chapters/` now reads *This chapter is held for family review.* If the demo run held nothing, the offline
-  proof is `uv run pytest -q tests/test_chapter.py::test_publish_held_replaces_public_copy_with_placeholder`.
+- A held story is a 404 on `/api/stories/<id>` and never reaches `Book.pdf`. The demo's last conversation (June, "a hard
+  winter") is one she would keep private, so look in `chapters/` for its placeholder, which reads *This chapter is
+  held for family review.*, and for its "Keep … out of the family book?" line in `review.md`. The offline reference
+  for the same behaviour is `uv run pytest -q tests/test_chapter.py::test_publish_held_replaces_public_copy_with_placeholder`.
 
 What Ibid actually decided for each story is its live output, not a script; the decisions are listed in the next step.
 

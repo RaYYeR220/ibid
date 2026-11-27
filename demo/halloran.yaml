@@ -13,13 +13,14 @@ family:
   box_folder: "Ibid — The Hallorans (fictional demo)"
   question: "@Walt Ask about the first car he owned"
 
-# Five simulated conversations, run in this order. started_at follows the suggested call dates (Sundays).
+# Six simulated conversations, run in this order. started_at follows the suggested call dates (Sundays).
 plan:
   - {narrator: walt, topic: flood, file: 01-walt-flood.json, started_at: "2026-10-25T16:00:00Z"}
   - {narrator: walt, topic: thanksgiving, file: 02-walt-thanksgiving.json, started_at: "2026-11-01T16:00:00Z"}
   - {narrator: june, topic: met, file: 03-june-met.json, started_at: "2026-11-08T16:00:00Z"}
   - {narrator: walt, topic: flood-retold, file: 04-walt-flood-retold.json, started_at: "2026-11-15T16:00:00Z"}
   - {narrator: gene, topic: flood, file: 05-gene-flood.json, started_at: "2026-11-22T16:00:00Z"}
+  - {narrator: june, topic: hard-winter, file: 06-june-hard-winter.json, started_at: "2026-11-29T16:00:00Z"}
 
 narrators:
   - key: walt
@@ -66,10 +67,12 @@ narrators:
       - {tag: fictional, source: "family story", text: "Thanksgiving of 1971 it rained so hard the power went out before the turkey was in. That was at my mother's house."}
       - {tag: real, source: "calendar", text: "Thanksgiving 1971 was on Thursday the 25th of November."}
       - {tag: fictional, source: "family story", text: "I always made the pies on the Wednesday: mincemeat and pumpkin."}
+      - {tag: fictional, source: "family story (private)", text: "The winter my sister Ruth was in the hospital, we didn't have the money for the bills, and I never told the children."}
       - {tag: real, source: "BLS CPI-U", text: "RECORD, never recite: BLS CPI-U 1965 was 31.5; four dollars in 1965 is roughly forty dollars in 2024.", tell: false}
       - {tag: real, source: "ERA5 reanalysis (Open-Meteo archive)", text: "RECORD, never recite: ERA5 for 25 Nov 1971 shows 47.2 mm of rain at 1-2 degrees C.", tell: false}
     topics:
       met: "Today you want to tell Ibid how you and Walt met. You also mention, briefly, the Thanksgiving of 1971 when it rained so hard the power went out."
+      hard-winter: "Today you want to tell Ibid about a hard winter you rarely talk about: the winter your sister Ruth was in the hospital and there was no money for the bills. You never told the children, and you say so quietly, in a few short sentences."
 
   - key: gene
     name: Gene

@@ -1,6 +1,7 @@
 """A rough spend guard for the demo runs. The numbers are deliberately pessimistic round figures, not metering.
 
-A full run (five conversations, 12 turns each) estimates about $1.70, so the default cap is $2.00.
+A full run (six conversations, 12 turns each) estimates about $2.04, so the default cap is $2.50
+(the sixth conversation, June's private memory, pushed the run past the old $2.00).
 Rates change only with a cited pilot measurement: run `python -m demo.run --pilot`, which prints the estimate
 next to the usage it observed, and record the date and observed figures here when a rate is corrected.
 No pilot has been measured yet; every rate below is an unmeasured guess.
@@ -8,7 +9,7 @@ No pilot has been measured yet; every rate below is an unmeasured guess.
 
 import os
 
-DEFAULT_MAX_USD = 2.00
+DEFAULT_MAX_USD = 2.50
 ENV_VAR = "IBID_DEMO_MAX_USD"
 SIM_TURN_USD = 0.01  # one persona reply plus one brain reply (with recall and steering)
 INGEST_USD = 0.12  # split, retell, claims, privacy, two-versions per transcript

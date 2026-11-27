@@ -42,7 +42,9 @@ def test_personas_load() -> None:
     assert [n.name for n in SHEET.narrators] == ["Walt", "June", "Gene"]
     assert [(s.narrator, s.topic) for s in SHEET.plan] == [
         ("walt", "flood"), ("walt", "thanksgiving"), ("june", "met"), ("walt", "flood-retold"), ("gene", "flood"),
+        ("june", "hard-winter"),
     ]
+    assert len(SHEET.plan) == 6
     assert SHEET.narrator("walt").born == 1944 and SHEET.narrator("june").born == 1947
     assert "Connie had already filled the creek" in SHEET.narrator("walt").topics["flood-retold"]
 
@@ -187,7 +189,7 @@ def personas_limit() -> int:
 
 def test_cost_guard(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv(cost.ENV_VAR, raising=False)
-    assert cost.cap() == 2.00
+    assert cost.cap() == 2.50
     cost.guard(cost.seed_estimate(5), "the demo seed")
     monkeypatch.setenv(cost.ENV_VAR, "0.20")
     with pytest.raises(cost.OverBudget, match="IBID_DEMO_MAX_USD"):
@@ -335,11 +337,11 @@ async def test_seed_order_box_folder_and_summary(
     assert "- [ ] @Walt Ask about the first car he owned" in files["questions.md"]
     queued = ctx.conn.execute("SELECT text, source FROM questions").fetchall()
     assert [tuple(q) for q in queued] == [("Ask about the first car he owned", "family")]
-    assert (summary.stories, summary.merged_retellings, summary.two_versions) == (5, 5, 0)
-    assert summary.footnotes == {"supports": 5}
+    assert (summary.stories, summary.merged_retellings, summary.two_versions) == (6, 6, 0)
+    assert summary.footnotes == {"supports": 6}
     assert {"family.md", "questions.md", "review.md"} <= {f.split("/")[-1] for f in summary.box_files}
     text = "\n".join(lines)
-    assert "stories (active): 5" in text and "footnotes by verdict: 5 supports" in text and "Book.pdf" in text
+    assert "stories (active): 6" in text and "footnotes by verdict: 6 supports" in text and "Book.pdf" in text
     assert summary.drained
 
 
@@ -373,7 +375,7 @@ async def test_seed_processes_existing_transcripts_and_refuses_none_or_unlabelle
     (folder / "03-june-met.json").unlink()
     (folder / "05-gene-flood.json").unlink()
     await seed.seed(ctx, SHEET, folder, say=lambda _: None)
-    assert [c[0] for c in rec.calls] == ["01-walt-flood", "02-walt-thanksgiving", "04-walt-flood-retold"]
+    assert [c[0] for c in rec.calls] == ["01-walt-flood", "02-walt-thanksgiving", "04-walt-flood-retold", "06-june-hard-winter"]
     empty = folder.parent / "empty"
     empty.mkdir()
     with pytest.raises(seed.SeedError, match="no transcripts"):
@@ -389,9 +391,9 @@ async def test_seed_skips_refs_already_ingested(ctx: Ctx, folder: Path, monkeypa
     rec = Recorder(ctx)
     monkeypatch.setattr(ingest, "ingest_transcript", rec)
     await seed.seed(ctx, SHEET, folder, say=lambda _: None)
-    assert len(rec.calls) == 5
+    assert len(rec.calls) == 6
     await seed.seed(ctx, SHEET, folder, say=lambda _: None)
-    assert len(rec.calls) == 5
+    assert len(rec.calls) == 6
 
 
 async def test_seed_refuses_next_to_a_running_worker(ctx: Ctx, folder: Path) -> None:
@@ -482,7 +484,7 @@ async def test_seed_with_reset_reseeds_cleanly(ctx: Ctx, folder: Path, monkeypat
     monkeypatch.setattr(ingest, "ingest_transcript", Recorder(ctx))
     await seed.seed(ctx, SHEET, folder, say=lambda _: None)
     summary = await seed.seed(ctx, SHEET, folder, do_reset=True, say=lambda _: None)
-    assert summary.stories == 5
+    assert summary.stories == 6
     assert ctx.conn.execute("SELECT COUNT(*) FROM families").fetchone()[0] == 1
 
 
@@ -558,8 +560,8 @@ async def test_summary_counts_demo_family_only(ctx: Ctx, folder: Path, monkeypat
     ctx.conn.execute("INSERT INTO jobs(kind, status, payload_json) VALUES('chapter','failed','{\"story_id\": 80}')")
     monkeypatch.setattr(ingest, "ingest_transcript", Recorder(ctx))
     summary = await seed.seed(ctx, SHEET, folder, say=lambda _: None)
-    assert (summary.stories, summary.jobs_failed, summary.jobs_waiting) == (5, 0, 0)
-    assert summary.footnotes == {"supports": 5}  # not 6: the other family's footnote is not counted
+    assert (summary.stories, summary.jobs_failed, summary.jobs_waiting) == (6, 0, 0)
+    assert summary.footnotes == {"supports": 6}  # not 7: the other family's footnote is not counted
 
 
 def test_family_md_parses_with_no_phones() -> None:
@@ -699,7 +701,7 @@ async def test_run_interleaves_simulate_ingest_drain(ctx: Ctx, tmp_path: Path, m
     summary = await demo_run.run(ctx, SHEET, folder, turns=2, say=lambda _: None)
 
     assert collapse(events)[:9] == ["persona", "ingest", "drain", "persona", "ingest", "drain", "persona", "ingest", "drain"]
-    assert collapse(events).count("ingest") == 5
+    assert collapse(events).count("ingest") == 6
     assert sorted(p.name for p in folder.iterdir()) == sorted(s.file for s in SHEET.plan)
     assert summary.drained
     systems = ctx.ollama.systems  # type: ignore[attr-defined]
@@ -719,8 +721,8 @@ async def test_run_skips_done_refs(ctx: Ctx, tmp_path: Path, monkeypatch: pytest
     await demo_run.run(ctx, SHEET, tmp_path / "t", only=1, turns=2, say=lambda _: None)
     assert events.count("ingest") == 1 and events.count("persona") == personas_before
     await demo_run.run(ctx, SHEET, tmp_path / "t", turns=2, say=lambda _: None)
-    assert events.count("ingest") == 5  # conversation 1 was not redone
-    assert ctx.conn.execute("SELECT COUNT(*) FROM calls WHERE el_conversation_id LIKE 'sim:%'").fetchone()[0] == 5
+    assert events.count("ingest") == 6  # conversation 1 was not redone
+    assert ctx.conn.execute("SELECT COUNT(*) FROM calls WHERE el_conversation_id LIKE 'sim:%'").fetchone()[0] == 6
 
 
 async def test_run_reuses_a_saved_transcript_instead_of_paying_again(
@@ -759,14 +761,14 @@ async def test_question_queued_before_first_call(ctx: Ctx, tmp_path: Path, monke
 
 def test_cost_rates_are_pessimistic_defaults() -> None:
     assert (cost.SIM_TURN_USD, cost.INGEST_USD, cost.DRAIN_USD) == (0.01, 0.12, 0.10)
-    assert cost.DEFAULT_MAX_USD == 2.00
+    assert cost.DEFAULT_MAX_USD == 2.50
     assert "pilot" in (cost.__doc__ or "").lower()
 
 
 def test_full_run_estimate_fits_default_cap(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv(cost.ENV_VAR, raising=False)
-    full = 5 * (cost.simulate_estimate(12) + cost.seed_estimate(1))
-    assert 1.5 < full <= cost.cap()
+    full = 6 * (cost.simulate_estimate(12) + cost.seed_estimate(1))
+    assert 2.0 < full <= cost.cap()
     cost.guard(full, "the demo run")
 
 
@@ -781,7 +783,7 @@ async def test_pilot_runs_only_first_conversation(ctx: Ctx, tmp_path: Path, monk
     assert [p.name for p in (tmp_path / "t").iterdir()] == ["01-walt-flood.json"]
     assert any(line.startswith("pilot: estimated $") for line in lines)
     assert any("observed" in line for line in lines)
-    assert "2.00" in demo_run.__doc__
+    assert "2.50" in demo_run.__doc__
 
 
 # guard receives the real estimate (fix round 3)
@@ -794,7 +796,7 @@ async def test_run_guard_receives_full_estimate(ctx: Ctx, tmp_path: Path, monkey
     seen: list[tuple[float, str]] = []
     monkeypatch.setattr(cost, "guard", lambda estimate, what: seen.append((estimate, what)))
     await demo_run.run(ctx, SHEET, tmp_path / "t", turns=2, say=lambda _: None)
-    expected = 5 * (cost.simulate_estimate(2) + cost.seed_estimate(1))
+    expected = 6 * (cost.simulate_estimate(2) + cost.seed_estimate(1))
     assert seen == [(pytest.approx(expected), "the demo run")]
 
 
@@ -941,3 +943,12 @@ async def test_reset_writes_into_a_fresh_box_folder(ctx: Ctx, folder: Path, monk
     assert ctx.box.folders[second] == ("0", "Ibid — The Hallorans (fictional demo) — reset 1")
     assert {i: dict(f) for i, f in ctx.box.files.items() if f["folder"] == first} == old_files
     assert {f["name"] for f in ctx.box.files.values() if f["folder"] == second} >= {"family.md", "questions.md", "review.md"}
+
+
+def test_private_memory_is_junes_last_conversation() -> None:
+    last = SHEET.plan[-1]
+    assert (last.narrator, last.topic) == ("june", "hard-winter")
+    june = SHEET.narrator("june")
+    assert "hard winter" in june.topics["hard-winter"]
+    private = [f for f in june.facts if "hospital" in f.text and "never told the children" in f.text]
+    assert len(private) == 1 and private[0].tag == "fictional" and private[0].tell

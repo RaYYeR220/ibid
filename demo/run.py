@@ -3,14 +3,14 @@
     uv run python -m demo.run [--pilot] [--only N] [--reset] [--turns 12]
 
 First the family, the Box folder, family.md and questions.md exist (the queued question "@Walt Ask about the
-first car he owned" is in the database before the first call). Then for each of the five conversations, in
+first car he owned" is in the database before the first call). Then for each of the six conversations, in
 order: skip it when it is already ingested; otherwise simulate it (the persona talks to Ibid's real brain, which
 by now recalls the earlier conversations' stories), save the transcript, ingest it, and run the demo family's
 jobs (research, chapters) before the next one starts. A last drain builds the book. Stop the worker first
 (`sprite-env services stop worker`): this process runs the queue itself and refuses to start next to a running job.
 
-Cost: a full run is estimated at about $1.70 (pessimistic, unmeasured rates in demo/cost.py), so the default cap
-IBID_DEMO_MAX_USD is $2.00; the run refuses to start when its estimate is over the cap. --pilot runs conversation
+Cost: a full run is estimated at about $2.04 (pessimistic, unmeasured rates in demo/cost.py), so the default cap
+IBID_DEMO_MAX_USD is $2.50; the run refuses to start when its estimate is over the cap. --pilot runs conversation
 1 only and prints the estimate next to the usage it observed (Ollama tokens, gateway calls by provider), so the
 rates can be corrected from evidence before the full run.
 """
@@ -121,14 +121,14 @@ def _pilot_report(ctx: Ctx, estimate: float, before: dict[str, int]) -> list[str
     return [
         f"pilot: estimated ${estimate:.2f} for this conversation (rates in demo/cost.py, unmeasured)",
         f"pilot: observed {tokens}; gateway calls: {calls}",
-        "pilot: multiply by 5 for the full run; change a rate in demo/cost.py only with these figures cited",
+        "pilot: multiply by 6 for the full run; change a rate in demo/cost.py only with these figures cited",
     ]
 
 
 def _args(argv: list[str] | None) -> argparse.Namespace:
     p = argparse.ArgumentParser(prog="demo.run", description=__doc__)
     p.add_argument("--pilot", action="store_true", help="run conversation 1 only and report estimate vs usage")
-    p.add_argument("--only", type=int, default=None, help="run only conversation N (1-5)")
+    p.add_argument("--only", type=int, default=None, help="run only conversation N (1-6)")
     p.add_argument("--reset", action="store_true", help="delete the demo family's database rows first and use a new Box folder")
     p.add_argument("--turns", type=int, default=12)
     p.add_argument("--transcripts", type=Path, default=personas.TRANSCRIPTS_DIR)
