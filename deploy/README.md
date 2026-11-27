@@ -41,7 +41,8 @@ It creates the Sprite if missing, sets `sprite url update --auth public` for `ib
 `secrets.json` and the `guestbook` family before the services start; prints the operator steps with the
 derived el-init bearer), and creates the `web` and `worker` services.
 
-Later releases: `deploy/deploy.sh <name>` (push HEAD, sync, re-create services). Services only:
+Later releases: `deploy/deploy.sh <name>` (push HEAD, sync, run `ibid.cli init` again, which migrates the database
+and prints no secret, then re-create services). Services only:
 `deploy/services.sh <name>`. Services docs: https://docs.fly.io/sprites/concepts/services.md.
 
 Reading the admin secret (needed for every `/api/setup/*` call below), on the Sprite:

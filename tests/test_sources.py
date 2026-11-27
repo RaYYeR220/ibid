@@ -290,7 +290,7 @@ async def test_places_maps_item(http: httpx.AsyncClient) -> None:
     ]
     f = out[0]
     assert f.source == "places" and f.url == "https://maps.google.com/?cid=1" and f.title == "Dairy Queen"
-    assert f.excerpt == "Dairy Queen — 1 Main St, Stroudsburg, PA — open"
+    assert f.excerpt == "Dairy Queen — 1 Main St, Stroudsburg, PA — status unknown"
 
 
 async def test_places_status_closed(http: httpx.AsyncClient) -> None:
@@ -299,6 +299,29 @@ async def test_places_status_closed(http: httpx.AsyncClient) -> None:
     assert out[0].excerpt == "T — A — permanently closed"
     out = await places.lookup(claim(where_text="T"), deps(http, FakeApify([{**base, "temporarilyClosed": True}])))
     assert out[0].excerpt == "T — A — temporarily closed"
+
+
+async def test_places_open_only_with_both_closed_flags_false(http: httpx.AsyncClient) -> None:
+    base = {"url": "u", "title": "T", "address": "A"}
+    cases = [
+        ({"permanentlyClosed": False, "temporarilyClosed": False}, "open"),
+        ({"permanentlyClosed": False}, "status unknown"),
+        ({"temporarilyClosed": False}, "status unknown"),
+        ({"permanentlyClosed": None, "temporarilyClosed": False}, "status unknown"),
+        ({}, "status unknown"),
+    ]
+    for flags, status in cases:
+        out = await places.lookup(claim(where_text="T"), deps(http, FakeApify([{**base, **flags}])))
+        assert out[0].excerpt == f"T — A — {status}", flags
+
+
+def test_cpi_table_names_its_source() -> None:
+    from importlib import resources
+
+    first = resources.files("ibid.sources").joinpath("data/cpi_u_annual.csv").read_text(encoding="utf-8").splitlines()[0]
+    assert first.startswith("#") and "CPIAUCNS" in first and "FRED" in first and "2025" in first
+    table = prices.load_cpi()
+    assert table[1913] == 9.88 and 2025 in table
 
 
 async def test_places_no_where_or_no_apify(http: httpx.AsyncClient) -> None:

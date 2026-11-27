@@ -27,7 +27,8 @@ _YEAR = re.compile(r"(?<![\d$.,])(19\d\d|20[0-2]\d)(?!\d)")
 @lru_cache(maxsize=1)
 def load_cpi() -> dict[int, float]:
     text = resources.files("ibid.sources").joinpath("data/cpi_u_annual.csv").read_text(encoding="utf-8")
-    return {int(r["year"]): float(r["cpi"]) for r in csv.DictReader(text.splitlines())}
+    rows = [line for line in text.splitlines() if not line.startswith("#")]
+    return {int(r["year"]): float(r["cpi"]) for r in csv.DictReader(rows)}
 
 
 def _coin_is_price(text: str, start: int, end: int) -> bool:

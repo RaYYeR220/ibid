@@ -112,16 +112,25 @@ def test_retry_then_dead_after_3(conn: sqlite3.Connection) -> None:
     assert jobs.pending(conn, now + timedelta(days=1)) == 0
 
 
-def test_pending_ignores_future_jobs(conn: sqlite3.Connection) -> None:
-    jobs.enqueue(conn, "book", {"family_id": 1}, run_after=NOW + timedelta(seconds=30))
+def test_pending_counts_jobs_due_soon_but_not_later_ones(conn: sqlite3.Connection) -> None:
+    jobs.enqueue(conn, "book", {"family_id": 1}, run_after=NOW + timedelta(seconds=300))
     assert jobs.pending(conn, NOW) == 0
-    assert jobs.pending(conn, NOW + timedelta(seconds=30)) == 1
+    assert jobs.pending(conn, NOW + timedelta(seconds=300 - jobs.SOON_S)) == 1
     jobs.enqueue(conn, "chapter", {"story_id": 1})
     assert jobs.pending(conn, NOW) == 1
     jobs.claim_next(conn, NOW)
     assert jobs.pending(conn, NOW) == 1
     jobs.enqueue(conn, "research", {"claim_id": 1}, run_after=NOW - timedelta(seconds=1))
     assert jobs.pending(conn, NOW) == 2
+
+
+def test_a_retry_backing_off_keeps_the_sprite_awake(conn: sqlite3.Connection) -> None:
+    jid = jobs.enqueue(conn, "research", {"claim_id": 1})
+    jobs.claim_next(conn, NOW)
+    jobs.fail(conn, jid, "flaky source", 60, now=NOW)
+    assert jobs.claim_next(conn, NOW) is None
+    assert jobs.pending(conn, NOW) == 1
+    assert jobs.SOON_S == 120
 
 
 def test_fail_without_retry_is_final(conn: sqlite3.Connection) -> None:
@@ -222,7 +231,7 @@ class FakeAwake:
         self.events.append("exit")
 
 
-async def test_run_releases_keep_awake_during_retry_backoff(ctx: Ctx, clock: FakeClock) -> None:
+async def test_run_stays_awake_through_a_short_retry_backoff(ctx: Ctx, clock: FakeClock) -> None:
     events: list[str] = []
     stop = asyncio.Event()
 
@@ -246,7 +255,7 @@ async def test_run_releases_keep_awake_during_retry_backoff(ctx: Ctx, clock: Fak
         keep_awake=FakeAwake(events),
         idle_s=1.0,
     )
-    assert events == ["new:ibid-jobs", "enter", "boom", "poll", "exit", "sleep:1.0"]
+    assert events == ["new:ibid-jobs", "enter", "boom", "poll", "sleep:1.0", "exit"]
     assert row(ctx.conn, jid)["status"] == "queued"
 
 

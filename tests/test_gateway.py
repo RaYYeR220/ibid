@@ -289,3 +289,12 @@ async def test_gateway_rows_stamped_with_current_family(conn: sqlite3.Connection
             current_family.reset(token)
     rows = conn.execute("SELECT family_id FROM gateway_log ORDER BY id").fetchall()
     assert [r["family_id"] for r in rows] == [None, 7]
+
+
+@respx.mock
+async def test_discover_non_json_200_is_a_gateway_error(conn: sqlite3.Connection) -> None:
+    respx.get(f"{GATEWAY_BASE}/list").respond(200, text="<html>maintenance</html>")
+    async with GatewayClient(conn=conn) as c:
+        with pytest.raises(GatewayError) as e:
+            await c.discover()
+    assert e.value.provider == "gateway" and e.value.status == 200

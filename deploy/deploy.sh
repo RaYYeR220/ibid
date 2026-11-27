@@ -52,6 +52,19 @@ if [ "$FLAG" = "--no-services" ]; then
   exit 0
 fi
 
+# Migrate the database and make sure the guestbook family exists before the services start. Safe on every
+# deploy: secrets are never regenerated and a re-run prints no secret.
+sprite exec -s "$NAME" --stdin -- sh -s <<'SH'
+set -eu
+export PATH="$HOME/.local/bin:$PATH"
+cd "$HOME/ibid"
+[ -f /data/ibid/ibid.env ] || { echo "no /data/ibid/ibid.env: run deploy/setup_sprite.sh first" >&2; exit 1; }
+set -a
+. /data/ibid/ibid.env
+set +a
+uv run --frozen --no-dev python -m ibid.cli init
+SH
+
 # Services read ibid.env when they are created, so re-create them to pick up the new version too.
 "$HERE/services.sh" "$NAME"
 echo "deployed $VERSION to $NAME"

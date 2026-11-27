@@ -1,3 +1,4 @@
+# Source: FRED series CPIAUCNS (BLS CPI-U, all items, not seasonally adjusted), annual averages of the monthly values; 2025 averages 11 months (no October 2025 value was published).
 year,cpi
 1913,9.88
 1914,10.02

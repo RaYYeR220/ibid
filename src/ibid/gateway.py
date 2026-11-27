@@ -184,7 +184,11 @@ class GatewayClient:
         self._log("gateway", "GET", "/list", resp.status_code, started)
         if resp.status_code >= 400:
             raise _error_for("gateway", resp.status_code, _message(resp))
-        found = parse_connections(resp.json())
+        try:
+            payload = resp.json()
+        except ValueError as exc:
+            raise GatewayError("gateway", resp.status_code, "the connection list is not JSON") from exc
+        found = parse_connections(payload)
         self._store(found)
         self.ids = {**found, **self.ids, **self._explicit}
         return found

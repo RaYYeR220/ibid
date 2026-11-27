@@ -11,7 +11,8 @@ CREATE TABLE IF NOT EXISTS families (
     name TEXT NOT NULL,
     box_folder_id TEXT,
     pinecone_ns TEXT,
-    public INTEGER NOT NULL DEFAULT 0
+    public INTEGER NOT NULL DEFAULT 0,
+    label TEXT
 );
 CREATE TABLE IF NOT EXISTS narrators (
     id INTEGER PRIMARY KEY,
@@ -149,7 +150,8 @@ CREATE TABLE IF NOT EXISTS gateway_log (
     path TEXT NOT NULL,
     status INTEGER,
     ms INTEGER,
-    created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now'))
+    created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')),
+    family_id INTEGER
 );
 CREATE TABLE IF NOT EXISTS jobs (
     id INTEGER PRIMARY KEY,
@@ -202,13 +204,24 @@ CREATE INDEX IF NOT EXISTS jobs_dedupe ON jobs(kind, dedupe_key, status);
 """
 
 
+def add_column(conn: sqlite3.Connection, table: str, name: str, decl: str) -> None:
+    """ALTER TABLE ... ADD COLUMN, where a column another process added a moment ago is not an error."""
+    try:
+        conn.execute(f"ALTER TABLE {table} ADD COLUMN {name} {decl}")
+    except sqlite3.OperationalError as exc:
+        if "duplicate column" not in str(exc).lower():
+            raise
+
+
 def migrate(conn: sqlite3.Connection) -> None:
+    """Create what is missing. A fresh database gets every column from SCHEMA; ADDED_COLUMNS brings an older
+    one up to the same shape (the web app and the worker may both run this at start)."""
     conn.executescript(SCHEMA)
     for table, columns in ADDED_COLUMNS.items():
         have = {r[1] for r in conn.execute(f"PRAGMA table_info({table})")}
         for name, decl in columns.items():
             if name not in have:
-                conn.execute(f"ALTER TABLE {table} ADD COLUMN {name} {decl}")
+                add_column(conn, table, name, decl)
     conn.executescript(INDEXES)
 
 

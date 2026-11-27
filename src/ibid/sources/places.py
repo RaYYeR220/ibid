@@ -5,11 +5,14 @@ from ibid.sources import Found, SourceDeps, run_actor
 
 
 def _status(item: dict[str, Any]) -> str:
-    if item.get("permanentlyClosed"):
+    """Closed when a flag says so; open only when both flags say it is not; otherwise unknown."""
+    if item.get("permanentlyClosed") is True:
         return "permanently closed"
-    if item.get("temporarilyClosed"):
+    if item.get("temporarilyClosed") is True:
         return "temporarily closed"
-    return "open"
+    if item.get("permanentlyClosed") is False and item.get("temporarilyClosed") is False:
+        return "open"
+    return "status unknown"
 
 
 async def lookup(claim: Claim, deps: SourceDeps) -> list[Found]:

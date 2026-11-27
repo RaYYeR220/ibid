@@ -7,9 +7,6 @@ __pycache__/
 *.db-wal
 *.db-shm
 .env
-.superpowers/
-docs/superpowers/
-.claude/
 .remember/
 SHIP-STATE.md
 BRIEF.md

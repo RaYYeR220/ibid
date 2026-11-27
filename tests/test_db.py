@@ -217,3 +217,61 @@ def test_details_source_column_on_fresh_and_old_db(conn: sqlite3.Connection, tmp
     with pytest.raises(sqlite3.IntegrityError):
         old.execute("INSERT INTO details(story_id, text, source) VALUES(1, 'c', 'someone')")
     old.close()
+
+
+OLD_TABLES = """
+CREATE TABLE families (id INTEGER PRIMARY KEY, slug TEXT NOT NULL UNIQUE, name TEXT NOT NULL, box_folder_id TEXT,
+    pinecone_ns TEXT, public INTEGER NOT NULL DEFAULT 0);
+CREATE TABLE narrators (id INTEGER PRIMARY KEY, family_id INTEGER NOT NULL REFERENCES families(id), name TEXT NOT NULL,
+    relation TEXT, phone_e164 TEXT, tz TEXT, call_day INTEGER, call_hour INTEGER, voice_hint TEXT);
+CREATE TABLE stories (id INTEGER PRIMARY KEY, family_id INTEGER NOT NULL REFERENCES families(id), title TEXT NOT NULL,
+    summary TEXT, status TEXT NOT NULL DEFAULT 'active', created_call_id INTEGER);
+CREATE TABLE details (id INTEGER PRIMARY KEY, story_id INTEGER NOT NULL REFERENCES stories(id), telling_id INTEGER,
+    text TEXT NOT NULL, first_seen_call_id INTEGER);
+CREATE TABLE disagreements (id INTEGER PRIMARY KEY, story_a INTEGER NOT NULL, story_b INTEGER, field TEXT NOT NULL,
+    version_a TEXT, version_b TEXT, p REAL);
+CREATE TABLE claims (id INTEGER PRIMARY KEY, story_id INTEGER NOT NULL, telling_id INTEGER, text TEXT NOT NULL,
+    kind TEXT, when_text TEXT, where_text TEXT, route TEXT, route_p REAL, status TEXT);
+CREATE TABLE reviews (id INTEGER PRIMARY KEY, decision_id INTEGER, prompt TEXT NOT NULL, box_line_key TEXT,
+    status TEXT NOT NULL DEFAULT 'open', resolved_at TEXT);
+CREATE TABLE gateway_log (id INTEGER PRIMARY KEY, provider TEXT NOT NULL, method TEXT NOT NULL, path TEXT NOT NULL,
+    status INTEGER, ms INTEGER, created_at TEXT);
+CREATE TABLE jobs (id INTEGER PRIMARY KEY, kind TEXT NOT NULL, payload_json TEXT, status TEXT NOT NULL DEFAULT 'queued',
+    attempts INTEGER NOT NULL DEFAULT 0, run_after TEXT, error TEXT);
+"""
+
+
+def _columns(conn: sqlite3.Connection) -> dict[str, set[str]]:
+    tables = [r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")]
+    return {t: {r[1] for r in conn.execute(f"PRAGMA table_info({t})")} for t in tables}
+
+
+def test_fresh_schema_already_has_every_added_column() -> None:
+    fresh = sqlite3.connect(":memory:")
+    fresh.executescript(db.SCHEMA)
+    have = _columns(fresh)
+    for table, columns in db.ADDED_COLUMNS.items():
+        assert set(columns) <= have[table], table
+
+
+def test_old_database_migrates_to_the_fresh_shape() -> None:
+    old = sqlite3.connect(":memory:", isolation_level=None)
+    old.execute("PRAGMA foreign_keys=ON")
+    old.executescript(OLD_TABLES)
+    old.execute("INSERT INTO families(slug, name) VALUES('a', 'A')")
+    old.execute("INSERT INTO stories(family_id, title) VALUES(1, 't')")
+    old.execute("INSERT INTO details(story_id, text) VALUES(1, 'd')")
+    db.migrate(old)
+    db.migrate(old)
+    fresh = sqlite3.connect(":memory:", isolation_level=None)
+    db.migrate(fresh)
+    assert _columns(old) == _columns(fresh)
+    assert old.execute("SELECT source FROM details").fetchall() == [("agent",)]
+
+
+def test_migrate_tolerates_a_column_another_process_just_added() -> None:
+    conn = sqlite3.connect(":memory:", isolation_level=None)
+    db.migrate(conn)
+    db.add_column(conn, "families", "label", "TEXT")
+    with pytest.raises(sqlite3.OperationalError):
+        db.add_column(conn, "no_such_table", "label", "TEXT")

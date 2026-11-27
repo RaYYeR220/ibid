@@ -16,6 +16,7 @@ OUTBOUND = "outbound_call"
 KINDS = (INGEST, RESEARCH, CHAPTER, BOOK, BOXSYNC, POLL, OUTBOUND)
 MAX_ATTEMPTS = 3
 ERROR_CHARS = 1000
+SOON_S = 120
 
 
 @dataclass(frozen=True)
@@ -124,11 +125,12 @@ def describe(exc: BaseException) -> str:
 
 
 def pending(conn: sqlite3.Connection, now: datetime | None = None) -> int:
-    """Jobs running, or queued and due by now (a retry waiting out its backoff does not count)."""
+    """Jobs running, or queued and due within SOON_S: a retry backing off for a minute keeps the Sprite awake
+    instead of waiting for the next wake; a job due later does not."""
     row = conn.execute(
         "SELECT COUNT(*) FROM jobs WHERE status='running' "
         "OR (status='queued' AND (run_after IS NULL OR run_after <= ?))",
-        (ts(_now(now)),),
+        (ts(_now(now) + timedelta(seconds=SOON_S)),),
     ).fetchone()
     return int(row[0])
 

@@ -35,7 +35,7 @@ def check(doc: dict[str, Any]) -> list[str]:
 # personas
 
 
-def test_personas_load_and_match_the_brief() -> None:
+def test_personas_load() -> None:
     assert SHEET.family.slug == "hallorans" and SHEET.family.public
     assert SHEET.family.name == "Halloran"
     assert "Fictional demo family" in SHEET.family.label
@@ -50,7 +50,7 @@ def test_personas_load_and_match_the_brief() -> None:
 def test_every_fact_is_tagged_and_sourced() -> None:
     for n in SHEET.narrators:
         for f in n.facts:
-            assert f.tag in ("real", "fictional", "derived") and f.row.strip() and f.text.strip()
+            assert f.tag in ("real", "fictional", "derived") and f.source.strip() and f.text.strip()
 
 
 def test_untagged_fact_is_rejected() -> None:
@@ -596,7 +596,17 @@ def test_persona_facts_first_person() -> None:
     assert any("first person" in p for p in check(bad))
 
 
-def test_persona_sheet_sticks_to_the_pack() -> None:
+def test_persona_file_names_no_internal_documents() -> None:
+    import re
+
+    for path in (personas.PERSONA_FILE, Path(personas.__file__)):
+        text = path.read_text(encoding="utf-8").lower()
+        for phrase in ("facts pack", "design-brief", "design brief", "section 6", "row:"):
+            assert phrase not in text, (path.name, phrase)
+        assert not re.search(r"\b6\.[0-9]\b", text), path.name
+
+
+def test_persona_sheet_sticks_to_its_facts() -> None:
     raw = personas.PERSONA_FILE.read_text(encoding="utf-8")
     assert "Poconos" not in raw and "held both boys" not in raw
     gene = SHEET.narrator("gene")

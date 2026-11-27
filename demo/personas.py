@@ -11,7 +11,7 @@ DEMO_DIR = Path(__file__).resolve().parent
 PERSONA_FILE = DEMO_DIR / "halloran.yaml"
 TRANSCRIPTS_DIR = DEMO_DIR / "transcripts"
 
-# Facts every demo must carry (facts pack section 6), as (needle, where it must appear).
+# Facts every demo must carry somewhere in the persona sheets.
 REQUIRED = (
     "Connie",
     "Diane",
@@ -28,7 +28,7 @@ REQUIRED = (
     "Dixie Avenue",
     "twenty-nine cents",
 )
-# Nothing the facts pack marks as unsourced may appear anywhere in the persona file.
+# Unsourced items that must never appear anywhere in the persona file.
 BANNED = (
     "catfish",
     "newspaper",
@@ -50,7 +50,7 @@ class PersonaError(ValueError):
 
 class Fact(BaseModel):
     tag: Literal["real", "fictional", "derived"]
-    row: str = Field(min_length=1)
+    source: str = Field(min_length=1)
     text: str = Field(min_length=1)
     tell: bool = True
 

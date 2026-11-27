@@ -43,3 +43,11 @@ def test_setup_script_has_no_early_exit_pipe_and_writes_version() -> None:
     text = (ROOT / "deploy" / "setup_sprite.sh").read_text(encoding="utf-8")
     assert "| grep -q" not in text
     assert "IBID_VERSION" in text
+
+
+def test_deploy_runs_init_before_the_services_start() -> None:
+    text = (ROOT / "deploy" / "deploy.sh").read_text(encoding="utf-8")
+    init = text.find("python -m ibid.cli init")
+    services = text.find('"$HERE/services.sh" "$NAME"')
+    assert 0 < init < services
+    assert ". /data/ibid/ibid.env" in text
