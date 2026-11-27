@@ -450,8 +450,9 @@ async def test_derive_key_used_on_both_sides(
     first = await ingest.ingest_conversation(ctx, "conv_derived")
     second = await ingest.ingest_conversation(ctx, "conv_raw")
     sql = "SELECT n.relation FROM calls c JOIN narrators n ON n.id=c.narrator_id WHERE c.id=?"
-    narrators = [ctx.conn.execute(sql, (c,)).fetchone()[0] for c in (first, second)]
-    assert narrators == ["grandfather", "guest"]
+    assert ctx.conn.execute(sql, (first,)).fetchone()[0] == "grandfather"
+    raw_call = ctx.conn.execute("SELECT narrator_id, status FROM calls WHERE id=?", (second,)).fetchone()
+    assert tuple(raw_call) == (None, "parked")
 
 
 async def test_family_data_framed_as_data(ctx: Ctx, client: BrainClient, halloran: dict[str, int]) -> None:

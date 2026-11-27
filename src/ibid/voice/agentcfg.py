@@ -44,11 +44,18 @@ SYSTEM_PROMPT = "\n".join(
 
 GUEST_FIRST_MESSAGE = (
     "Hi, I'm Ibid. I help families keep their stories, and today I'm collecting Thanksgivings. "
+    "This call is recorded, and what you tell me may appear on a public web page and in a public book. "
     "Is there a Thanksgiving you remember well? Tell me about it."
 )
-NARRATOR_OPENING = "Hi {name}, it's Ibid. I'd love to hear a few more of your stories today. Is now a good time?"
-VERIFY_OPENING = "Hi, is this {name}? This is Ibid, calling for {family}."
-HOUSEHOLD_OPENING = "Hi, it's Ibid. I'd love to hear a few of {family}'s stories today. Who am I speaking with?"
+NARRATOR_OPENING = (
+    "Hi {name}, it's Ibid. This call is recorded for your family's book. "
+    "I'd love to hear a few more of your stories today. Is now a good time?"
+)
+VERIFY_OPENING = "Hi, is this {name}? This is Ibid, calling for {family}. The call is recorded for the family's book."
+HOUSEHOLD_OPENING = (
+    "Hi, it's Ibid. This call is recorded for {family}'s book. "
+    "I'd love to hear a few of your stories today. Who am I speaking with?"
+)
 FIRST_MESSAGE = "{{opening}}"
 PLACEHOLDERS = {
     "ibid_call": "none",
@@ -94,7 +101,10 @@ def _llm_url(sprite_url: str) -> str:
 
 def build(settings: Settings, voice_id: str, sprite_url: str, *, llm_secret_id: str) -> dict[str, Any]:
     """The ElevenLabs agent body for ElevenLabs.upsert_agent. The LLM bearer secret is referenced by its
-    ElevenLabs workspace secret id (ElevenLabs.create_secret, or created once in the dashboard), never inlined."""
+    ElevenLabs workspace secret id (ElevenLabs.create_secret, or created once in the dashboard), never inlined.
+
+    platform_settings.auth.enable_auth makes ElevenLabs refuse a conversation that was not started from a
+    signed URL, so browser calls go through /api/call/session (which issues the guest token with it)."""
     if not llm_secret_id:
         raise ValueError("an ElevenLabs workspace secret id for the LLM secret is required")
     return {
@@ -119,5 +129,6 @@ def build(settings: Settings, voice_id: str, sprite_url: str, *, llm_secret_id: 
             "turn": {"turn_timeout": TURN_TIMEOUT_S, "silence_end_call_timeout": SILENCE_END_CALL_S},
             "tts": {"voice_id": voice_id},
         },
+        "platform_settings": {"auth": {"enable_auth": True}},
     }
 

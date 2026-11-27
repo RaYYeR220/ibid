@@ -88,6 +88,7 @@ IDENTITY_TURNS = 40
 IDENTITY_TURN_CHARS = 500
 DENIED_NOTE = "a wrong number: the person who answered said the narrator cannot be reached at this number"
 UNVERIFIED_NOTE = "the caller's number is not verified: no narrator has confirmed it on a call Ibid placed"
+UNSIGNED_NOTE = "unsigned session"
 _SAFE_ID = re.compile(r"^[A-Za-z0-9_-]{1,128}$")
 
 
@@ -171,7 +172,10 @@ def _call_time(ctx: Ctx, conv: Conversation) -> int:
 def _resolve_narrator(conn: sqlite3.Connection, conv: Conversation, key: str, started: int) -> int:
     """Signed call token, else caller ID on a phone call, else a guest of the guestbook family.
 
-    Plain dynamic variables are client-controlled on browser calls, so only a token Ibid signed counts.
+    Plain dynamic variables are client-controlled on browser calls, so only a token Ibid signed counts. A
+    browser call (no caller) is a guest only with a guest token Ibid signed that was valid when the call
+    started (an /api/call/session, or a test call from the dashboard, without one is parked as an
+    unsigned session).
     A token Ibid signed that had expired when the call started, or names a narrator that is gone,
     parks the call: it belongs to some family, never to the guestbook. Without a guestbook family a guest
     call raises LookupError (retried later); it never falls back to another family. Caller ID counts only for
@@ -188,8 +192,11 @@ def _resolve_narrator(conn: sqlite3.Connection, conv: Conversation, key: str, st
         if family_id is None:
             raise CallParked("token names an unknown narrator")
         return signed.narrator_id
-    if token is not None and not (isinstance(token, str) and calltoken.read_guest(key, token)):
+    guest = calltoken.read_guest(key, token) if isinstance(token, str) else None
+    if token is not None and guest is None:
         log.info("ignoring a call token Ibid did not sign")
+    if not conv.caller and (guest is None or started >= guest.expires):
+        raise CallParked(UNSIGNED_NOTE, "unsigned")
     match = match_phone(conn, conv.caller)
     if match.kind == "families":
         raise CallParked(f"the caller's number belongs to narrators in {match.families} families")

@@ -409,7 +409,8 @@ async def ingest_barn(ctx: Ctx, conv_id: str, dynamic_vars: dict[str, Any], call
 
 async def test_ingest_ignores_client_narrator_id(ctx: Ctx, halloran: dict[str, int]) -> None:
     add_public_family(ctx)
-    narrator = await ingest_barn(ctx, "conv_x", {"narrator_id": 1, "direction": "outbound"})
+    guest = calltoken.issue_guest(calltoken.derive_key(ctx.secrets.init), int(ctx.clock().timestamp()))
+    narrator = await ingest_barn(ctx, "conv_x", {"narrator_id": 1, "direction": "outbound", "ibid_call": guest})
     assert (narrator["name"], narrator["relation"], narrator["family_id"]) == ("Guest", "guest", 2)
     call = ctx.conn.execute("SELECT direction FROM calls WHERE el_conversation_id='conv_x'").fetchone()
     assert call["direction"] == "browser"
@@ -425,22 +426,6 @@ async def test_ingest_trusts_signed_call_token(ctx: Ctx, halloran: dict[str, int
 async def test_signed_token_wins_over_caller_phone(ctx: Ctx, halloran: dict[str, int]) -> None:
     narrator = await ingest_barn(ctx, "conv_t", signed_call(ctx, 2), caller="+15705550101")
     assert narrator["id"] == 2
-
-
-@pytest.mark.parametrize("variant", ["none", "forged", "raw_init_secret", "garbage"])
-async def test_browser_call_without_token_is_guest(
-    ctx: Ctx, halloran: dict[str, int], clock: FakeClock, variant: str
-) -> None:
-    add_public_family(ctx)
-    now = int(clock.now.timestamp())
-    tokens = {
-        "none": {},
-        "forged": {"ibid_call": calltoken.issue("not-the-secret", 1, now)},
-        "raw_init_secret": {"ibid_call": calltoken.issue(ctx.secrets.init, 1, now)},
-        "garbage": {"ibid_call": "none"},
-    }
-    narrator = await ingest_barn(ctx, f"conv_{variant}", tokens[variant])
-    assert (narrator["relation"], narrator["family_id"]) == ("guest", 2)
 
 
 def barn_call(ctx: Ctx, conv_id: str, token: str, start_unix: int | None) -> None:
@@ -683,3 +668,40 @@ async def test_ingest_cross_family_duplicate_parks_call(ctx: Ctx, halloran: dict
     db.kv_set(ctx.conn, "elevenlabs.agent_id", "agent_1")
     ctx.elevenlabs.summaries = [ConvSummary("conv_pk", "done", 1100)]
     assert await ingest.poll(ctx) == []
+
+
+@pytest.mark.parametrize("variant", ["none", "forged", "raw_init_secret", "garbage", "expired_guest"])
+async def test_browser_call_without_a_signed_guest_token_is_parked(
+    ctx: Ctx, halloran: dict[str, int], clock: FakeClock, variant: str
+) -> None:
+    add_public_family(ctx)
+    now = int(clock.now.timestamp())
+    key = calltoken.derive_key(ctx.secrets.init)
+    tokens = {
+        "none": {},
+        "forged": {"ibid_call": calltoken.issue("not-the-secret", 1, now)},
+        "raw_init_secret": {"ibid_call": calltoken.issue(ctx.secrets.init, 1, now)},
+        "garbage": {"ibid_call": "none"},
+        "expired_guest": {"ibid_call": calltoken.issue_guest(key, now - 5 * 3600)},
+    }
+    conv = conversation(f"conv_{variant}", [BARN], tokens[variant])
+    ctx.elevenlabs.add(replace(conv, start_unix=now))
+    call_id = await ingest.ingest_conversation(ctx, f"conv_{variant}")
+    row = ctx.conn.execute("SELECT narrator_id, status FROM calls WHERE id=?", (call_id,)).fetchone()
+    assert (row["narrator_id"], row["status"]) == (None, "parked")
+    assert db.kv_get(ctx.conn, ingest.parked_key(f"conv_{variant}")) == ingest.UNSIGNED_NOTE
+    assert count(ctx.conn, "narrators", "relation='guest'") == 0
+    assert ctx.ollama.calls == []
+
+
+async def test_browser_call_with_a_signed_guest_token_is_a_guest(ctx: Ctx, halloran: dict[str, int]) -> None:
+    add_public_family(ctx)
+    guest = calltoken.issue_guest(calltoken.derive_key(ctx.secrets.init), int(ctx.clock().timestamp()))
+    narrator = await ingest_barn(ctx, "conv_signed", {"ibid_call": guest})
+    assert (narrator["relation"], narrator["family_id"]) == ("guest", 2)
+
+
+async def test_phone_call_from_an_unknown_number_is_still_a_guest(ctx: Ctx, halloran: dict[str, int]) -> None:
+    add_public_family(ctx)
+    narrator = await ingest_barn(ctx, "conv_phone", {}, caller="+19995550000")
+    assert (narrator["relation"], narrator["family_id"]) == ("guest", 2)

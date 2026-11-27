@@ -81,7 +81,9 @@ async def test_outbound_verify_name_flag_for_unverified_phone(wired: Ctx) -> Non
     await calls.place_outbound(wired, 1, int(SUNDAY_16Z.timestamp()))
     sent = wired.elevenlabs.outbound[0]["vars"]
     assert (sent["narrator_name"], sent["verify_name"]) == ("Walt", "1")
-    assert sent["opening"] == "Hi, is this Walt? This is Ibid, calling for the Halloran family."
+    assert sent["opening"] == (
+        "Hi, is this Walt? This is Ibid, calling for the Halloran family. The call is recorded for the family's book."
+    )
 
 
 async def test_verify_call_vars_carry_no_topic(wired: Ctx) -> None:

@@ -64,12 +64,15 @@ def test_first_message_is_the_opening_variable(settings: Settings) -> None:
 
 def test_openings_per_kind_of_call() -> None:
     assert agentcfg.opening("narrator", "Walt", "Halloran") == (
-        "Hi Walt, it's Ibid. I'd love to hear a few more of your stories today. Is now a good time?"
+        "Hi Walt, it's Ibid. This call is recorded for your family's book. "
+        "I'd love to hear a few more of your stories today. Is now a good time?"
     )
     assert agentcfg.opening("verify", "Walt", "Halloran") == (
-        "Hi, is this Walt? This is Ibid, calling for the Halloran family."
+        "Hi, is this Walt? This is Ibid, calling for the Halloran family. The call is recorded for the family's book."
     )
-    assert agentcfg.opening("verify", "Walt", "") == "Hi, is this Walt? This is Ibid, calling for your family."
+    assert agentcfg.opening("verify", "Walt", "") == (
+        "Hi, is this Walt? This is Ibid, calling for your family. The call is recorded for the family's book."
+    )
     assert "Halloran family" in agentcfg.opening("household", "Halloran household", "Halloran")
     assert agentcfg.opening("guest", "there", "") == agentcfg.GUEST_FIRST_MESSAGE
     assert "{" not in agentcfg.opening("narrator", "Wa{{ibid_call}}lt", "Hal}}loran")
@@ -102,3 +105,18 @@ def test_build_requires_an_https_sprite_url(settings: Settings, url: str) -> Non
 def test_build_requires_a_secret_reference(settings: Settings) -> None:
     with pytest.raises(ValueError):
         agentcfg.build(settings, "voice_123", SPRITE, llm_secret_id="")
+
+
+def test_every_opening_says_the_call_is_recorded() -> None:
+    guest = agentcfg.GUEST_FIRST_MESSAGE.lower()
+    assert "recorded" in guest and "public" in guest and "book" in guest
+    for kind, family in (("narrator", "Halloran"), ("verify", "Halloran"), ("household", "Halloran")):
+        text = agentcfg.opening(kind, "Walt", family)
+        assert "recorded" in text and "book" in text, kind
+        assert len(text) <= 200, kind
+    assert agentcfg.opening("verify", "Walt", "Halloran").startswith("Hi, is this Walt? ")
+
+
+def test_agent_requires_a_signed_session(settings: Settings) -> None:
+    cfg = build(settings)
+    assert cfg["platform_settings"]["auth"]["enable_auth"] is True

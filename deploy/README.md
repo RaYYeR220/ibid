@@ -77,6 +77,13 @@ every browser caller shares one address and the per-IP session limit becomes a g
    add a workspace-secret header `Authorization` whose value is the el-init bearer printed by `ibid.cli init`
    (or `GET $URL/api/setup/el-init-secret` with the admin bearer). The bearer is a derived key: the init
    secret itself never leaves the Sprite.
+5. The agent is created with authentication on (`platform_settings.auth.enable_auth: true`, the field the
+   ElevenLabs create-agent reference documents: "starting a conversation with an agent will require a signed
+   token"), so a browser call needs the signed URL `/api/call/session` hands out with its guest token. Every
+   opening tells the caller the call is recorded (guests: that what they share may appear on a public page and
+   in a public book). Live smoke checks: a session from `/api/call/session` connects; a test call started from
+   the ElevenLabs dashboard is refused, or if it gets through, ingest parks it as an `unsigned session` (see
+   `/api/admin/notes`); inbound and outbound phone calls still connect with authentication on.
 
 ## 6. Waker
 
