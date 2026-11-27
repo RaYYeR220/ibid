@@ -26,6 +26,7 @@ FALLBACK_NAME_A = "One narrator"
 FALLBACK_NAME_B = "Another narrator"
 _STORY_TRAILER = re.compile(r"<!--\s*ibid:story=(\d+)")
 _STORY_PREFIX = re.compile(r"^(\d+)-")
+MAX_ROW_ID = 2**63 - 1
 
 
 CHAPTER_BLOCKED_PREFIX = "chapter.blocked:"
@@ -306,20 +307,31 @@ def book_title(family: Family) -> str | None:
     return GUESTBOOK_TITLE if is_guestbook(family) else None
 
 
-def chapter_story_id(name: str, text: str) -> int | None:
-    """Story a chapters/ file belongs to: its Ibid trailer, else an NNN- file name prefix."""
+def _story_status(conn: sqlite3.Connection, family_id: int, digits: str) -> str | None:
+    """Status of this family's story with that id; None when there is none (or the number cannot be an id)."""
+    story_id = int(digits)
+    if story_id > MAX_ROW_ID:
+        return None
+    row = conn.execute("SELECT status FROM stories WHERE id=? AND family_id=?", (story_id, family_id)).fetchone()
+    return None if row is None else str(row["status"])
+
+
+def in_book(conn: sqlite3.Connection, family_id: int, name: str, text: str) -> bool:
+    """Whether a chapters/ file goes in the family's book.
+
+    A file with an Ibid trailer belongs to that story: in only while the story is this family's and active.
+    Without a trailer, an NNN- name prefix counts as a story id only when this family has that story (then
+    the same rule); any other file ("1955-flood.md", "Grandma's recipes.md") is the family's own writing
+    and goes in."""
     trailers = _STORY_TRAILER.findall(text)
     if trailers:
-        return int(trailers[-1])
+        return _story_status(conn, family_id, trailers[-1]) == "active"
     m = _STORY_PREFIX.match(name)
-    return int(m.group(1)) if m else None
-
-
-def _in_book(conn: sqlite3.Connection, family_id: int, story_id: int | None) -> bool:
-    if story_id is None:
-        return True
-    row = conn.execute("SELECT status FROM stories WHERE id=? AND family_id=?", (story_id, family_id)).fetchone()
-    return row is not None and row["status"] == "active"
+    if m is not None:
+        status = _story_status(conn, family_id, m.group(1))
+        if status is not None:
+            return status == "active"
+    return True
 
 
 async def book(ctx: Ctx, family_id: int) -> None:
@@ -338,7 +350,7 @@ async def book(ctx: Ctx, family_id: int) -> None:
     chapters: list[str] = []
     for item in items:
         text = (await ctx.box.download(item.id)).decode("utf-8", errors="replace")
-        if _in_book(conn, family.id, chapter_story_id(item.name, text)):
+        if in_book(conn, family.id, item.name, text):
             chapters.append(text)
     if not chapters and tracked is None:
         return

@@ -245,7 +245,7 @@ async def test_book_skips_private_and_merged_story_files(ctx: Ctx, halloran: dic
     await ctx.box.upload(folder, "040-ghost.md", b"# Ghost\n\nno such story")
     await ctx.box.upload(folder, "090-not-ours.md", b"# Not ours\n\n<!-- ibid:story=90 sha=z -->\n")
     await publishing.book(ctx, 1)
-    assert fake_pdf == [[keep]]
+    assert fake_pdf == [[keep, "# Ghost\n\nno such story"]]
 
 
 async def test_book_includes_family_written_chapter(ctx: Ctx, halloran: dict[str, int], fake_pdf: list) -> None:
@@ -361,3 +361,21 @@ async def test_book_passes_the_family_label_to_the_title_page(
     ctx.conn.execute("UPDATE families SET label='Fictional demo family' WHERE id=1")
     await publishing.book(ctx, 1)
     assert labels == ["Fictional demo family"]
+
+
+async def test_book_keeps_family_files_with_a_numeric_name(ctx: Ctx, halloran: dict[str, int], fake_pdf: list) -> None:
+    ctx.conn.execute("INSERT INTO families(id, slug, name) VALUES(9, 'other', 'Other')")
+    ctx.conn.execute("INSERT INTO stories(id, family_id, title, status) VALUES(90, 9, 'Not ours', 'active')")
+    ctx.conn.execute("INSERT INTO stories(id, family_id, title, status) VALUES(20, 1, 'Held', 'private')")
+    folder = await ctx.box.ensure_folder(FakeBox.ROOT, CHAPTERS_FOLDER)
+    files = {
+        "1955-flood.md": "# 1955\n\nThe year the creek rose.",
+        "090-a-note.md": "# Our note\n\nWritten by June.",
+        "99999999999999999999999-huge.md": "# Huge\n\nA long number.",
+        "020-held.md": "# Held\n\nno trailer, private story",
+        "100-bad-trailer.md": "# Bad\n\n<!-- ibid:story=99999999999999999999999 sha=x -->\n",
+    }
+    for name, text in files.items():
+        await ctx.box.upload(folder, name, text.encode())
+    await publishing.book(ctx, 1)
+    assert fake_pdf == [[files["090-a-note.md"], files["1955-flood.md"], files["99999999999999999999999-huge.md"]]]
