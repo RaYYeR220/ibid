@@ -1,6 +1,6 @@
 """Build the whole Halloran demo, one conversation at a time.
 
-    uv run python -m demo.run [--only N] [--reset] [--turns 12]
+    uv run python -m demo.run [--pilot] [--only N] [--reset] [--turns 12]
 
 First the family, the Box folder, family.md and questions.md exist (the queued question "@Walt Ask about the
 first car he owned" is in the database before the first call). Then for each of the five conversations, in
@@ -8,6 +8,11 @@ order: skip it when it is already ingested; otherwise simulate it (the persona t
 by now recalls the earlier conversations' stories), save the transcript, ingest it, and run the demo family's
 jobs (research, chapters) before the next one starts. A last drain builds the book. Stop the worker first
 (`sprite-env services stop worker`): this process runs the queue itself and refuses to start next to a running job.
+
+Cost: a full run is estimated at about $1.70 (pessimistic, unmeasured rates in demo/cost.py), so the default cap
+IBID_DEMO_MAX_USD is $2.00; the run refuses to start when its estimate is over the cap. --pilot runs conversation
+1 only and prints the estimate next to the usage it observed (Ollama tokens, gateway calls by provider), so the
+rates can be corrected from evidence before the full run.
 """
 
 import argparse
@@ -34,6 +39,7 @@ async def run(
     sheet: Hallorans,
     transcripts: Path = personas.TRANSCRIPTS_DIR,
     only: int | None = None,
+    pilot: bool = False,
     do_reset: bool = False,
     turns: int = 12,
     simulate_fn: SimulateFn = simulate.simulate,
@@ -43,12 +49,16 @@ async def run(
     say: Callable[[str], None] = print,
 ) -> seed.Summary:
     steps = list(enumerate(sheet.plan, start=1))
+    if pilot:
+        only = 1
     if only is not None:
         if not 1 <= only <= len(steps):
             raise seed.SeedError(f"--only must be between 1 and {len(steps)}")
         steps = [steps[only - 1]]
     todo = [(n, s) for n, s in steps if do_reset or not seed.is_ingested(ctx.conn, Path(s.file).stem)]
-    cost.guard(len(todo) * (cost.simulate_estimate(turns) + cost.seed_estimate(1)), "the demo run")
+    estimate = len(todo) * (cost.simulate_estimate(turns) + cost.seed_estimate(1))
+    before = _usage(ctx)
+    cost.guard(estimate * (cost.simulate_estimate(turns) + cost.seed_estimate(1)), "the demo run")
     seed.ensure_idle(ctx.conn)
     family_id = seed.ensure_family(ctx.conn, sheet)[0]
     marker = current_family.set(family_id)
@@ -78,14 +88,46 @@ async def run(
         drained = await seed.drain(ctx, family_id, cap_s, now, sleep)
     finally:
         current_family.reset(marker)
+    if pilot:
+        for line in _pilot_report(ctx, estimate, before):
+            say(line)
     summary = await seed.summarise(ctx, family_id, drained)
     for line in summary.lines():
         say(line)
     return summary
 
 
+def _usage(ctx: Ctx) -> dict[str, int]:
+    usage = getattr(ctx.ollama, "usage", None)
+    out = {k: int(v) for k, v in usage.items()} if isinstance(usage, dict) else {}
+    out["gateway_rows"] = int(ctx.conn.execute("SELECT COALESCE(MAX(id), 0) FROM gateway_log").fetchone()[0])
+    return out
+
+
+def _pilot_report(ctx: Ctx, estimate: float, before: dict[str, int]) -> list[str]:
+    after = _usage(ctx)
+    rows = ctx.conn.execute(
+        "SELECT provider, COUNT(*) FROM gateway_log WHERE id > ? GROUP BY provider ORDER BY provider",
+        (before["gateway_rows"],),
+    ).fetchall()
+    calls = ", ".join(f"{r[0]} {r[1]}" for r in rows) or "none logged"
+    tokens = (
+        f"Ollama {after.get('calls', 0) - before.get('calls', 0)} calls, "
+        f"{after.get('prompt_tokens', 0) - before.get('prompt_tokens', 0)} prompt + "
+        f"{after.get('completion_tokens', 0) - before.get('completion_tokens', 0)} completion tokens"
+        if "calls" in after
+        else "Ollama usage not available"
+    )
+    return [
+        f"pilot: estimated ${estimate:.2f} for this conversation (rates in demo/cost.py, unmeasured)",
+        f"pilot: observed {tokens}; gateway calls: {calls}",
+        "pilot: multiply by 5 for the full run; change a rate in demo/cost.py only with these figures cited",
+    ]
+
+
 def _args(argv: list[str] | None) -> argparse.Namespace:
     p = argparse.ArgumentParser(prog="demo.run", description=__doc__)
+    p.add_argument("--pilot", action="store_true", help="run conversation 1 only and report estimate vs usage")
     p.add_argument("--only", type=int, default=None, help="run only conversation N (1-5)")
     p.add_argument("--reset", action="store_true", help="delete the demo family's database rows first")
     p.add_argument("--turns", type=int, default=12)
@@ -98,7 +140,7 @@ async def amain(args: argparse.Namespace) -> int:
 
     sheet = personas.load()
     async with live_ctx() as ctx:
-        await run(ctx, sheet, args.transcripts, args.only, args.reset, args.turns)
+        await run(ctx, sheet, args.transcripts, args.only, args.pilot, args.reset, args.turns)
     return 0
 
 

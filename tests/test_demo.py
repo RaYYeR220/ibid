@@ -187,7 +187,7 @@ def personas_limit() -> int:
 
 def test_cost_guard(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv(cost.ENV_VAR, raising=False)
-    assert cost.cap() == 1.50
+    assert cost.cap() == 2.00
     cost.guard(cost.seed_estimate(5), "the demo seed")
     monkeypatch.setenv(cost.ENV_VAR, "0.20")
     with pytest.raises(cost.OverBudget, match="IBID_DEMO_MAX_USD"):
@@ -712,3 +712,33 @@ async def test_question_queued_before_first_call(ctx: Ctx, tmp_path: Path, monke
     ctx.ollama.queue()  # nothing: the simulator is faked
     await demo_run.run(ctx, SHEET, tmp_path / "out", only=1, simulate_fn=fake_simulate, say=lambda _: None)
     assert seen == [[("Walt", "Ask about the first car he owned", "family")]]
+
+
+# cost rates and pilot (fix round 2)
+
+
+def test_cost_rates_are_pessimistic_defaults() -> None:
+    assert (cost.SIM_TURN_USD, cost.INGEST_USD, cost.DRAIN_USD) == (0.01, 0.12, 0.10)
+    assert cost.DEFAULT_MAX_USD == 2.00
+    assert "pilot" in (cost.__doc__ or "").lower()
+
+
+def test_full_run_estimate_fits_default_cap(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv(cost.ENV_VAR, raising=False)
+    full = 5 * (cost.simulate_estimate(12) + cost.seed_estimate(1))
+    assert 1.5 < full <= cost.cap()
+    cost.guard(full, "the demo run")
+
+
+async def test_pilot_runs_only_first_conversation(ctx: Ctx, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from demo import run as demo_run
+
+    events = run_setup(ctx, monkeypatch)
+    ctx.ollama.usage = {"prompt_tokens": 0, "completion_tokens": 0, "calls": 0}  # type: ignore[attr-defined]
+    lines: list[str] = []
+    await demo_run.run(ctx, SHEET, tmp_path / "t", pilot=True, turns=2, say=lines.append)
+    assert events.count("ingest") == 1
+    assert [p.name for p in (tmp_path / "t").iterdir()] == ["01-walt-flood.json"]
+    assert any(line.startswith("pilot: estimated $") for line in lines)
+    assert any("observed" in line for line in lines)
+    assert "2.00" in demo_run.__doc__

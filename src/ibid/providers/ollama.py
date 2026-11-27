@@ -36,6 +36,16 @@ def _json_candidates(text: str) -> Iterator[Any]:
 class Ollama:
     def __init__(self, gw: GatewayClient) -> None:
         self.gw = gw
+        # What the model reported using since this client was made (the demo pilot reads it).
+        self.usage: dict[str, int] = {"prompt_tokens": 0, "completion_tokens": 0, "calls": 0}
+
+    def _count(self, usage: Any) -> None:
+        self.usage["calls"] += 1
+        if isinstance(usage, dict):
+            for key in ("prompt_tokens", "completion_tokens"):
+                value = usage.get(key)
+                if isinstance(value, int) and not isinstance(value, bool):
+                    self.usage[key] += value
 
     async def stream_chat(
         self, messages: list[dict[str, Any]], model: str, tools: list[dict[str, Any]] | None = None
@@ -52,13 +62,18 @@ class Ollama:
                 if data == "[DONE]":
                     return
                 if data:
-                    yield json.loads(data)
+                    chunk = json.loads(data)
+                    if isinstance(chunk, dict) and chunk.get("usage"):
+                        self._count(chunk["usage"])
+                    yield chunk
 
     async def chat(self, messages: list[dict[str, Any]], model: str) -> str:
         resp = await self.gw.request(
             PROVIDER, "POST", PATH, json={"model": model, "messages": messages, "stream": False}
         )
-        content = resp.json()["choices"][0]["message"].get("content")
+        body = resp.json()
+        self._count(body.get("usage"))
+        content = body["choices"][0]["message"].get("content")
         return content or ""
 
     async def chat_json[T](
