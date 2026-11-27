@@ -7,8 +7,9 @@ it simulates and ingests the conversations one at a time). Creates or updates th
 narrators (no phones), makes the Box folder and its family.md / questions.md, ingests the saved transcripts in
 plan order (skipping any already ingested), then runs the demo family's own jobs in this process (research,
 chapters, book) until none are left or the time cap is hit. Other families' jobs are never touched.
---reset first deletes only the demo family's database rows; Box files are never touched (the connector cannot
-delete them, so they are reused through new versions).
+--reset first deletes only the demo family's database rows, cached chapter text and file records, and starts a
+new Box folder ("... — reset N"): the connector cannot delete Box files, so the old folder is left as it was and
+never read again. Ids are never handed out twice (see reserve_ids).
 """
 
 import argparse
@@ -23,13 +24,14 @@ from pathlib import Path
 from typing import Any
 
 from demo import cost, personas
-from demo.family import NS_GEN_KEY, ensure_family
+from demo.family import NS_GEN_KEY, ensure_family, generation
 from demo.personas import Hallorans
 from ibid import boxsync, db, familyfile, jobs, worker
 from ibid.context import Ctx
 from ibid.gateway import current_family
+from ibid.pipeline import chapter as chapter_md
 from ibid.pipeline import ingest
-from ibid.pipeline.publishing import BOOK_NAME, book_key
+from ibid.pipeline.publishing import BASELINE_FOLDER, BOOK_NAME, blocked_key, book_key, shown_key
 from ibid.pipeline.rows import load_family
 from ibid.providers.box import BoxConflict
 from ibid.providers.elevenlabs import Turn
@@ -39,6 +41,15 @@ DRAIN_CAP_S = 15 * 60
 RETRY_POLL_S = 5.0
 BOX_ROOT = "0"
 ROLES = {"user", "agent"}
+RESERVED_TITLE = "(ids held by a demo reset)"
+ID_TABLES = ("stories", "tellings", "calls", "claims", "reviews", "decisions", "questions")
+FAMILY_KV = (
+    "questions.marked:{id}",
+    "memory.reupsert:{id}",
+    "book.blocked:{id}",
+    "boxsync.report:{id}",
+    "boxsync.family_text:{id}",
+)
 
 Clock = Callable[[], float]
 Sleep = Callable[[float], Awaitable[None]]
@@ -128,9 +139,82 @@ def ensure_idle(conn: sqlite3.Connection) -> None:
 # reset
 
 
-def reset(conn: sqlite3.Connection, family_id: int) -> None:
-    """Delete the demo family's rows (stories, calls, claims, jobs and what hangs off them). The family and
-    narrator rows stay, and the memory namespace moves on so old vectors are never recalled. No Box call."""
+def high_water(conn: sqlite3.Connection) -> dict[str, int]:
+    return {t: int(conn.execute(f"SELECT COALESCE(MAX(id), 0) FROM {t}").fetchone()[0]) for t in ID_TABLES}
+
+
+def reserve_ids(conn: sqlite3.Connection, family_id: int, marks: dict[str, int]) -> None:
+    """Keep each table's highest id taken after the demo's rows are deleted.
+
+    SQLite gives a new row max(id) + 1, so deleting the rows at the top would hand their ids to the next
+    story, telling or review, and with them everything keyed by an id outside these rows: cached chapter
+    text, chapters/NNN- files and their trailers in Box, review.md markers, shared /api/stories links. One
+    placeholder row per table at the old highest id (hidden everywhere: a merged story, closed review, call
+    with no narrator) keeps every old id retired. The next reset deletes the story-bound ones with the
+    family's rows and puts them back at the new highest ids."""
+    now = high_water(conn)
+    lowered = [t for t in ID_TABLES if marks[t] and now[t] < marks[t]]
+    if not lowered:
+        return
+    story_id = marks["stories"] if "stories" in lowered else None
+    anchor = int(
+        conn.execute(
+            "INSERT INTO stories(id, family_id, title, status) VALUES(?, ?, ?, 'merged')",
+            (story_id, family_id, RESERVED_TITLE),
+        ).lastrowid
+        or 0
+    )
+    rows = {
+        "tellings": ("INSERT INTO tellings(id, story_id, text) VALUES(?, ?, '')", (anchor,)),
+        "claims": ("INSERT INTO claims(id, story_id, text, status) VALUES(?, ?, '', 'skipped')", (anchor,)),
+        "reviews": (
+            "INSERT INTO reviews(id, prompt, box_line_key, status, candidate_story_id) "
+            "VALUES(?, '', 'superseded-reset', 'no', ?)",
+            (anchor,),
+        ),
+        "decisions": ("INSERT INTO decisions(id, kind, subject_type, subject_id) VALUES(?, 'reset', 'story', ?)", (anchor,)),
+        "calls": (
+            "INSERT INTO calls(id, narrator_id, el_conversation_id, direction, status) "
+            "VALUES(?, NULL, NULL, 'simulated', 'archived')",
+            (),
+        ),
+        "questions": ("INSERT INTO questions(id, narrator_id, text, source) VALUES(?, NULL, '', 'agent')", ()),
+    }
+    for table in lowered:
+        if table in rows:
+            sql, args = rows[table]
+            conn.execute(sql, (marks[table], *args))
+
+
+def _forget_chapters(
+    conn: sqlite3.Connection, family_id: int, stories: list[int], tellings: list[int], data_dir: Path | None
+) -> None:
+    """Cached chapter text and state, Ibid's record of the family's Box files, and kept chapter baselines."""
+    for telling_id in tellings:
+        db.kv_delete(conn, f"chapter.body:{telling_id}")
+    for story_id in stories:
+        for key in (shown_key(story_id), chapter_md.family_owned_key(story_id), blocked_key(story_id)):
+            db.kv_delete(conn, key)
+        for folder in (chapter_md.CHAPTERS_FOLDER, chapter_md.HELD_FOLDER):
+            prefix = f"{folder}/{story_id:03d}-"
+            conn.execute("DELETE FROM box_files WHERE substr(path, 1, ?) = ?", (len(prefix), prefix))
+    prefix = book_key(family_id, "")
+    conn.execute("DELETE FROM box_files WHERE substr(path, 1, ?) = ?", (len(prefix), prefix))
+    for key in FAMILY_KV:
+        db.kv_delete(conn, key.format(id=family_id))
+    if data_dir is not None:
+        folder = data_dir / BASELINE_FOLDER
+        for story_id in stories:
+            chapter_md.baseline_path(folder, story_id).unlink(missing_ok=True)
+
+
+def reset(conn: sqlite3.Connection, family_id: int, data_dir: Path | None = None) -> None:
+    """Delete the demo family's rows (stories, calls, claims, jobs and what hangs off them), their cached
+    chapter text, file records and saved baselines (under data_dir), without freeing their ids. The family and
+    narrator rows stay; the memory namespace and the Box folder move on (the family's box_folder_id is
+    cleared, so the next prepare makes a new folder), so old vectors and old Box files are never read. No
+    Box call."""
+    water = high_water(conn)
     narrators = [r[0] for r in conn.execute("SELECT id FROM narrators WHERE family_id=?", (family_id,))]
     marks = ",".join("?" * len(narrators)) or "NULL"
     calls = [r[0] for r in conn.execute(f"SELECT id FROM calls WHERE narrator_id IN ({marks})", narrators)]
@@ -145,6 +229,7 @@ def reset(conn: sqlite3.Connection, family_id: int) -> None:
     s_in, s_ids = ids(stories)
     c_in, c_ids = ids(claims)
     k_in, k_ids = ids(calls)
+    tellings = [r[0] for r in conn.execute(f"SELECT id FROM tellings WHERE story_id IN ({s_in})", s_ids)]
     doomed_jobs = [
         r["id"] for r in conn.execute("SELECT id, payload_json FROM jobs")
         if worker.job_family(conn, json.loads(r["payload_json"] or "{}")) == family_id
@@ -173,8 +258,10 @@ def reset(conn: sqlite3.Connection, family_id: int) -> None:
         conn.execute(f"DELETE FROM calls WHERE id IN ({k_in})", k_ids)
         if doomed_jobs:
             conn.execute(f"DELETE FROM jobs WHERE id IN ({','.join('?' * len(doomed_jobs))})", doomed_jobs)
-        gen = int(db.kv_get(conn, NS_GEN_KEY) or 0) + 1
-        db.kv_set(conn, NS_GEN_KEY, str(gen))
+        _forget_chapters(conn, family_id, stories, tellings, data_dir)
+        reserve_ids(conn, family_id, water)
+        conn.execute("UPDATE families SET box_folder_id=NULL WHERE id=?", (family_id,))
+        db.kv_set(conn, NS_GEN_KEY, str(generation(conn) + 1))
 
 
 # Box
@@ -187,7 +274,7 @@ async def ensure_box(ctx: Ctx, sheet: Hallorans, family_id: int) -> None:
     conn = ctx.conn
     family = load_family(conn, family_id)
     if not family.box_folder_id:
-        root = await ctx.box.ensure_folder(BOX_ROOT, spec.box_folder)
+        root = await ctx.box.ensure_folder(BOX_ROOT, box_folder_name(conn, sheet))
         conn.execute("UPDATE families SET box_folder_id=? WHERE id=?", (root, family_id))
         family = load_family(conn, family_id)
     folder = await boxsync.ensure_family_folder(ctx, family)
@@ -211,6 +298,12 @@ async def ensure_box(ctx: Ctx, sheet: Hallorans, family_id: int) -> None:
         except BoxConflict:
             continue
     await boxsync.sync(ctx, load_family(conn, family_id))
+
+
+def box_folder_name(conn: sqlite3.Connection, sheet: Hallorans) -> str:
+    """The demo's Box folder for the current reset generation: a reset never writes into an older folder."""
+    gen = generation(conn)
+    return sheet.family.box_folder if gen == 0 else f"{sheet.family.box_folder} — reset {gen}"
 
 
 def family_md(sheet: Hallorans) -> str:
@@ -309,8 +402,8 @@ async def prepare(
     ensure_idle(conn)
     family_id, ids = ensure_family(conn, sheet)
     if do_reset:
-        reset(conn, family_id)
-        say("reset: deleted the demo family's database rows (Box files untouched)")
+        reset(conn, family_id, ctx.data_dir)
+        say("reset: deleted the demo family's database rows; a new Box folder is used (the old one is left as it was)")
         family_id, ids = ensure_family(conn, sheet)
     await ensure_box(ctx, sheet, family_id)
     return family_id, ids
@@ -353,7 +446,7 @@ async def seed(
 
 def _args(argv: list[str] | None) -> argparse.Namespace:
     p = argparse.ArgumentParser(prog="demo.seed", description=__doc__)
-    p.add_argument("--reset", action="store_true", help="delete the demo family's database rows first")
+    p.add_argument("--reset", action="store_true", help="delete the demo family's database rows first and use a new Box folder")
     p.add_argument("--transcripts", type=Path, default=personas.TRANSCRIPTS_DIR)
     return p.parse_args(argv)
 

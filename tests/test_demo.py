@@ -426,9 +426,24 @@ def other_family(conn: sqlite3.Connection) -> None:
     jobs.enqueue(conn, jobs.CHAPTER, {"story_id": 80}, dedupe_key="chapter:80")
 
 
+PLACEHOLDERS = {
+    "calls": "status = 'archived'",
+    "stories": f"title = '{seed.RESERVED_TITLE}'",
+    "tellings": "text = ''",
+    "claims": "text = ''",
+    "decisions": "kind = 'reset'",
+    "questions": "text = ''",
+}
+
+
 def counts(conn: sqlite3.Connection) -> dict[str, int]:
+    """Rows per table, leaving out the placeholders a reset keeps at the highest ids."""
     tables = ("families", "narrators", "calls", "stories", "tellings", "claims", "footnotes", "decisions", "questions", "jobs")
-    return {t: conn.execute(f"SELECT COUNT(*) FROM {t}").fetchone()[0] for t in tables}
+    out = {}
+    for t in tables:
+        where = f"WHERE NOT ({PLACEHOLDERS[t]})" if t in PLACEHOLDERS else ""
+        out[t] = conn.execute(f"SELECT COUNT(*) FROM {t} {where}").fetchone()[0]
+    return out
 
 
 async def test_reset_deletes_only_the_demo_family_and_never_touches_box(
@@ -445,7 +460,9 @@ async def test_reset_deletes_only_the_demo_family_and_never_touches_box(
 
     seed.reset(ctx.conn, family_id)
 
-    assert ctx.conn.execute("SELECT COUNT(*) FROM stories WHERE family_id=?", (family_id,)).fetchone()[0] == 0
+    assert ctx.conn.execute(
+        "SELECT COUNT(*) FROM stories WHERE family_id=? AND status != 'merged'", (family_id,)
+    ).fetchone()[0] == 0
     assert ctx.conn.execute("SELECT COUNT(*) FROM calls WHERE el_conversation_id LIKE 'sim:%'").fetchone()[0] == 0
     assert ctx.conn.execute("SELECT COUNT(*) FROM questions WHERE narrator_id IN (SELECT id FROM narrators WHERE family_id=?)", (family_id,)).fetchone()[0] == 0
     assert ctx.conn.execute("SELECT COUNT(*) FROM jobs WHERE payload_json LIKE '%\"story_id\": 80%'").fetchone()[0] == 1
@@ -782,3 +799,122 @@ async def test_usage_is_only_read_for_a_pilot(ctx: Ctx, tmp_path: Path, monkeypa
     finally:
         ctx.conn.set_trace_callback(None)
     assert not [s for s in statements if "gateway_log" in s]
+
+
+# reset never hands old ids, cached text or Box files to new rows
+
+
+def pilot_rows(conn: sqlite3.Connection, family_id: int, walt: int) -> tuple[int, int, int]:
+    """One pilot call, story and telling (the highest ids in the database), with their cached chapter state."""
+    from ibid import db
+
+    call = conn.execute(
+        "INSERT INTO calls(narrator_id, el_conversation_id, direction, status) VALUES(?, 'sim:01', 'simulated', 'ingested')",
+        (walt,),
+    ).lastrowid
+    story = conn.execute("INSERT INTO stories(family_id, title) VALUES(?, 'The flood')", (family_id,)).lastrowid
+    telling = conn.execute(
+        "INSERT INTO tellings(story_id, call_id, narrator_id, text) VALUES(?, ?, ?, 'pilot words')", (story, call, walt)
+    ).lastrowid
+    db.kv_set(conn, f"chapter.body:{telling}", "PILOT BODY")
+    db.kv_set(conn, f"chapter.shown:{story}", json.dumps({"tellings": [telling]}))
+    db.kv_set(conn, f"chapter.family_owned:{story}", "1")
+    db.kv_set(conn, f"chapter.blocked:{story}", "edited")
+    return int(call or 0), int(story or 0), int(telling or 0)
+
+
+def test_reset_never_reuses_ids_or_cached_chapter_text(ctx: Ctx) -> None:
+    from ibid import db
+
+    conn = ctx.conn
+    family_id, ids = ensure_family(conn, SHEET)
+    call, story, telling = pilot_rows(conn, family_id, ids["walt"])
+    claim = conn.execute("INSERT INTO claims(story_id, text) VALUES(?, 'c')", (story,)).lastrowid
+    review = conn.execute(
+        "INSERT INTO reviews(prompt, box_line_key, status, candidate_story_id) VALUES('q', 'privacy-story-1', 'open', ?)",
+        (story,),
+    ).lastrowid
+    decision = conn.execute("INSERT INTO decisions(kind, subject_type, subject_id) VALUES('privacy', 'story', ?)", (story,)).lastrowid
+
+    seed.reset(conn, family_id, ctx.data_dir)
+
+    call2 = conn.execute(
+        "INSERT INTO calls(narrator_id, el_conversation_id, direction, status) VALUES(?, 'sim:01', 'simulated', 'ingesting')",
+        (ids["walt"],),
+    ).lastrowid
+    story2 = conn.execute("INSERT INTO stories(family_id, title) VALUES(?, 'The flood (new)')", (family_id,)).lastrowid
+    telling2 = conn.execute(
+        "INSERT INTO tellings(story_id, call_id, narrator_id, text) VALUES(?, ?, ?, 'new words')", (story2, call2, ids["walt"])
+    ).lastrowid
+    claim2 = conn.execute("INSERT INTO claims(story_id, text) VALUES(?, 'c')", (story2,)).lastrowid
+    review2 = conn.execute("INSERT INTO reviews(prompt, status) VALUES('q', 'open')").lastrowid
+    decision2 = conn.execute("INSERT INTO decisions(kind) VALUES('privacy')").lastrowid
+    assert (call2, story2, telling2) > (0, 0, 0)
+    assert call2 > call and story2 > story and telling2 > telling
+    assert claim2 > claim and review2 > review and decision2 > decision
+    assert db.kv_get(conn, f"chapter.body:{telling2}") is None
+    for key in ("shown", "family_owned", "blocked"):
+        assert db.kv_get(conn, f"chapter.{key}:{story2}") is None
+        assert db.kv_get(conn, f"chapter.{key}:{story}") is None
+    assert db.kv_get(conn, f"chapter.body:{telling}") is None
+    visible = conn.execute(
+        "SELECT COUNT(*) FROM stories WHERE family_id=? AND status IN ('active', 'private')", (family_id,)
+    ).fetchone()[0]
+    assert visible == 1
+
+
+def test_reset_drops_the_demo_familys_chapter_files_box_rows_and_notes(ctx: Ctx) -> None:
+    from ibid import db
+    from ibid.pipeline import chapter as chapter_md
+    from ibid.pipeline.publishing import baselines
+
+    conn = ctx.conn
+    other_family(conn)
+    family_id, ids = ensure_family(conn, SHEET)
+    conn.execute("UPDATE families SET box_folder_id='77' WHERE id=?", (family_id,))
+    _, story, _ = pilot_rows(conn, family_id, ids["walt"])
+    folder = baselines(ctx)
+    chapter_md.save_baseline(folder, story, "# The flood\n")
+    chapter_md.save_baseline(folder, 80, "# Ann story\n")
+    db.kv_set(conn, "chapter.shown:80", "{}")
+    conn.executemany(
+        "INSERT INTO box_files(path, box_id) VALUES(?, ?)",
+        [
+            (f"chapters/{story:03d}-the-flood.md", "1"),
+            (f"Held for review/{story:03d}-the-flood.md", "2"),
+            (f"family-{family_id}/review.md", "3"),
+            ("chapters/080-ann-story.md", "4"),
+            ("family-50/review.md", "5"),
+        ],
+    )
+    for key in (f"questions.marked:{family_id}", f"memory.reupsert:{family_id}", f"book.blocked:{family_id}",
+                f"boxsync.report:{family_id}", f"boxsync.family_text:{family_id}", "questions.marked:50"):
+        db.kv_set(conn, key, "[1]")
+
+    seed.reset(conn, family_id, ctx.data_dir)
+
+    assert not chapter_md.baseline_path(folder, story).exists()
+    assert chapter_md.baseline_path(folder, 80).exists()
+    left = {r[0] for r in conn.execute("SELECT path FROM box_files")}
+    assert left == {"chapters/080-ann-story.md", "family-50/review.md"}
+    for key in (f"questions.marked:{family_id}", f"memory.reupsert:{family_id}", f"book.blocked:{family_id}",
+                f"boxsync.report:{family_id}", f"boxsync.family_text:{family_id}"):
+        assert db.kv_get(conn, key) is None, key
+    assert db.kv_get(conn, "questions.marked:50") == "[1]" and db.kv_get(conn, "chapter.shown:80") == "{}"
+    assert conn.execute("SELECT box_folder_id FROM families WHERE id=?", (family_id,)).fetchone()[0] is None
+    assert conn.execute("SELECT box_folder_id FROM families WHERE id=50").fetchone()[0] == "9"
+
+
+async def test_reset_writes_into_a_fresh_box_folder(ctx: Ctx, folder: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(ingest, "ingest_transcript", Recorder(ctx))
+    await seed.seed(ctx, SHEET, folder, say=lambda _: None)
+    first = ctx.conn.execute("SELECT box_folder_id FROM families WHERE slug='hallorans'").fetchone()[0]
+    old_files = {i: dict(f) for i, f in ctx.box.files.items() if f["folder"] == first}
+
+    await seed.seed(ctx, SHEET, folder, do_reset=True, say=lambda _: None)
+
+    second = ctx.conn.execute("SELECT box_folder_id FROM families WHERE slug='hallorans'").fetchone()[0]
+    assert second and second != first
+    assert ctx.box.folders[second] == ("0", "Ibid — The Hallorans (fictional demo) — reset 1")
+    assert {i: dict(f) for i, f in ctx.box.files.items() if f["folder"] == first} == old_files
+    assert {f["name"] for f in ctx.box.files.values() if f["folder"] == second} >= {"family.md", "questions.md", "review.md"}

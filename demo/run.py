@@ -129,7 +129,7 @@ def _args(argv: list[str] | None) -> argparse.Namespace:
     p = argparse.ArgumentParser(prog="demo.run", description=__doc__)
     p.add_argument("--pilot", action="store_true", help="run conversation 1 only and report estimate vs usage")
     p.add_argument("--only", type=int, default=None, help="run only conversation N (1-5)")
-    p.add_argument("--reset", action="store_true", help="delete the demo family's database rows first")
+    p.add_argument("--reset", action="store_true", help="delete the demo family's database rows first and use a new Box folder")
     p.add_argument("--turns", type=int, default=12)
     p.add_argument("--transcripts", type=Path, default=personas.TRANSCRIPTS_DIR)
     return p.parse_args(argv)

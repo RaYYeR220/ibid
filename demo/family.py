@@ -8,9 +8,14 @@ from ibid import db
 NS_GEN_KEY = "demo.pinecone_gen"
 
 
+def generation(conn: sqlite3.Connection) -> int:
+    """How many times the demo was reset (each reset gets its own memory namespace and Box folder)."""
+    return int(db.kv_get(conn, NS_GEN_KEY) or 0)
+
+
 def pinecone_ns(conn: sqlite3.Connection, slug: str) -> str:
     """Namespace for the family's memory; --reset moves to a fresh one so old vectors are never recalled."""
-    gen = int(db.kv_get(conn, NS_GEN_KEY) or 0)
+    gen = generation(conn)
     return slug if gen == 0 else f"{slug}-{gen}"
 
 

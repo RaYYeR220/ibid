@@ -128,9 +128,12 @@ sprite-env services start worker
   its estimate is over the cap; raise it deliberately with `IBID_DEMO_MAX_USD=3.00 uv run python -m demo.run`.
   The rates in `demo/cost.py` are unmeasured guesses; correct them only from a pilot's printed figures.
 - Delete `demo/transcripts/01-walt-flood.json` and the pilot's DB rows (`--reset`) if the pilot conversation is not
-  good enough; re-running without `--reset` reuses saved transcripts instead of paying again.
+  good enough; re-running without `--reset` reuses saved transcripts instead of paying again. `--reset` also starts
+  a new Box folder (`... — reset N`) and leaves the old one as it was (delete it in Box by hand); the old story,
+  telling and review ids are never given to new rows, so nothing from the pilot can reappear in the book.
 - `uv run python -m demo.seed` only re-ingests transcripts already saved in `demo/transcripts/`.
-- Afterwards check the Box folder `Ibid — The Hallorans (fictional demo)`: chapters, a merged retelling, a two-versions
+- Afterwards check the Box folder `Ibid — The Hallorans (fictional demo)` (after a reset, its newest `— reset N`
+  copy): chapters, a merged retelling, a two-versions
   block, the ERA5 footnotes, `Book.pdf` (its title page carries the fictional label).
 
 ## 8. Checks after a deploy
