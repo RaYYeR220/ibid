@@ -1,6 +1,7 @@
 """The family's own files in Box: family.md, questions.md and review.md (parse and render)."""
 
 import re
+import unicodedata
 from dataclasses import dataclass, field, replace
 from typing import Literal
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
@@ -281,10 +282,11 @@ def prompt_line(prompt: str) -> str:
 
 
 def same_prompt(shown: str, prompt: str) -> bool:
-    """The family was shown this prompt (ignoring case, spacing, quote style and punctuation)."""
+    """The family was shown this prompt (ignoring case, spacing, quote style, punctuation and Unicode
+    compatibility forms such as ligatures or full-width digits an editor may substitute)."""
 
     def key(text: str) -> str:
-        return re.sub(r"\W+", "", text.casefold())
+        return re.sub(r"\W+", "", unicodedata.normalize("NFKC", text).casefold())
 
     return key(shown) == key(prompt_line(prompt))
 

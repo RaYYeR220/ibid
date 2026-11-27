@@ -230,7 +230,9 @@ def _carry_privacy(conn: sqlite3.Connection, provisional: sqlite3.Row, target: s
     """Privacy is sticky across a merge: held content keeps the merged story held until the family answers.
 
     The open privacy questions of both stories fold into one: the highest p (a tie keeps the
-    surviving story's own); the others are deleted, being unanswered.
+    surviving story's own); the others are retired, being unanswered. The one kept gets a new review id:
+    the story it holds back now has more in it, so an answer ticked on a review.md written before the
+    merge binds to nothing and the family is asked again.
     """
     target_id = int(target["id"])
     p = privacy.held_p(conn, int(provisional["id"]))
@@ -242,12 +244,11 @@ def _carry_privacy(conn: sqlite3.Connection, provisional: sqlite3.Row, target: s
         )
         for r in asking:
             if r["id"] != keep["id"]:
-                conn.execute("DELETE FROM reviews WHERE id=?", (r["id"],))
+                privacy.retire(conn, int(r["id"]))
+        prompt = str(keep["prompt"])
         if int(keep["candidate_story_id"]) != target_id:
-            conn.execute(
-                "UPDATE reviews SET candidate_story_id=?, prompt=? WHERE id=?",
-                (target_id, privacy.prompt(str(target["title"]), _review_p(conn, keep)), keep["id"]),
-            )
+            prompt = privacy.prompt(str(target["title"]), _review_p(conn, keep))
+        privacy.rotate(conn, int(keep["id"]), target_id, prompt)
     if target["status"] != "active":
         return
     conn.execute("UPDATE stories SET status='private' WHERE id=?", (target_id,))

@@ -649,6 +649,8 @@ async def _ingest_unit(
         if decision.kind == "ask":
             assert decision.review_id is not None
             retell.link_review(conn, decision.review_id, telling_id)
+        if existing_id is not None and status == "private":
+            privacy.rotate_open(conn, story_id)
         conn.executemany(
             "INSERT INTO details(story_id, telling_id, text, first_seen_call_id) VALUES(?,?,?,?)",
             [(story_id, telling_id, d, call_id) for d in details],

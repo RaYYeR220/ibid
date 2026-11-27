@@ -637,11 +637,13 @@ async def test_merge_keeps_held_content_private(ctx: Ctx, halloran: dict[str, in
     await boxsync.sync(ctx, family(ctx))
 
     assert ctx.conn.execute("SELECT status FROM stories WHERE id=10").fetchone()[0] == "private"
-    review = ctx.conn.execute("SELECT * FROM reviews WHERE id=3").fetchone()
-    assert (review["candidate_story_id"], review["status"]) == (10, "open")
+    review = ctx.conn.execute("SELECT * FROM reviews WHERE status='open'").fetchone()
+    assert (review["candidate_story_id"], review["decision_id"]) == (10, dec)
+    assert review["id"] > 3
     assert review["prompt"] == 'Keep "The \'55 flood" out of the family book? (p=0.70)'
     assert ctx.conn.execute("SELECT COUNT(*) FROM reviews WHERE status='open'").fetchone()[0] == 1
-    assert "ibid:review=3" in text_of(root_file(ctx.box, "review.md"))
+    md = text_of(root_file(ctx.box, "review.md"))
+    assert f"ibid:review={review['id']} " in md and "ibid:review=3 " not in md
 
 
 async def test_merge_of_held_story_with_answered_review_asks_again(ctx: Ctx, halloran: dict[str, int]) -> None:
@@ -873,6 +875,7 @@ def privacy_items(md: str) -> list[str]:
 async def test_merge_folds_privacy_reviews_to_one(
     ctx: Ctx, halloran: dict[str, int], p_provisional: float, kept: int
 ) -> None:
+    """kept: whose question survives the fold; it is re-filed under a new review id."""
     add_retell_review(ctx.conn)
     add_privacy_review(ctx.conn)
     ctx.conn.execute("UPDATE stories SET status='private' WHERE id=11")
@@ -885,7 +888,10 @@ async def test_merge_folds_privacy_reviews_to_one(
     rows = ctx.conn.execute(
         "SELECT id, candidate_story_id, status, prompt FROM reviews WHERE box_line_key LIKE 'privacy-%'"
     ).fetchall()
-    assert [(r["id"], r["candidate_story_id"], r["status"]) for r in rows] == [(kept, 10, "open")]
+    assert [(r["candidate_story_id"], r["status"]) for r in rows] == [(10, "open")]
+    assert rows[0]["id"] > 3
+    retired = ctx.conn.execute("SELECT status FROM reviews WHERE id IN (2, 3) ORDER BY id").fetchall()
+    assert [r[0] for r in retired] == ["no", "no"]
     p = 0.8 if kept == 2 else p_provisional
     assert rows[0]["prompt"] == f'Keep "The \'55 flood" out of the family book? (p={p:.2f})'
     assert ctx.conn.execute("SELECT status FROM stories WHERE id=10").fetchone()[0] == "private"
@@ -1080,14 +1086,15 @@ async def test_privacy_answer_on_stale_prompt_is_not_applied(
     monkeypatch.setattr(ctx.box, "download", racing_download)
     await boxsync.sync(ctx, family(ctx))
     monkeypatch.setattr(ctx.box, "download", real)
-    review = ctx.conn.execute("SELECT * FROM reviews WHERE id=3").fetchone()
-    assert (review["candidate_story_id"], review["status"]) == (10, "open")
+    review = ctx.conn.execute("SELECT * FROM reviews WHERE candidate_story_id=10 AND status='open'").fetchone()
+    assert review["id"] > 3 and review["box_line_key"] == "privacy-story-11"
+    assert ctx.conn.execute("SELECT status FROM reviews WHERE id=3").fetchone()[0] == "no"
     assert 'Keep "The flood again"' in text_of(root_file(ctx.box, "review.md"))
     tick(ctx.box, 3, "no")
 
     await boxsync.sync(ctx, family(ctx))
 
     assert ctx.conn.execute("SELECT status FROM stories WHERE id=10").fetchone()[0] == "private"
-    assert ctx.conn.execute("SELECT status FROM reviews WHERE id=3").fetchone()[0] == "open"
+    assert ctx.conn.execute("SELECT status FROM reviews WHERE id=?", (review["id"],)).fetchone()[0] == "open"
     md = text_of(root_file(ctx.box, "review.md"))
     assert privacy_items(md) == ['Keep "The \'55 flood" out of the family book? (p=0.80)']
