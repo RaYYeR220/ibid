@@ -206,7 +206,7 @@ A five-minute review path is in [JUDGES.md](JUDGES.md).
 - **Deploy:** [deploy/README.md](deploy/README.md) covers the accounts, the connectors, `deploy/setup_sprite.sh`,
   the connector smoke test, the ElevenLabs agent, the hourly waker, families and the demo family.
 - **Tests:** `uv sync`, then `uv run pytest -q`. The suite needs no network and no keys: providers are fakes or
-  mocked HTTP. At the current commit: 792 passed, 4 skipped (they need POSIX file modes or bash).
+  mocked HTTP. At the current commit: 793 passed, 4 skipped (they need POSIX file modes or bash).
 
 | Setting | What it does |
 |---|---|

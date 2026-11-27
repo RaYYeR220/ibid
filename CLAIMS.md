@@ -11,7 +11,7 @@ evidence behind it.
 | **NOT-CLAIMED** | Something Ibid does not do or does not say. Listed at the end. |
 
 Test paths below are under `tests/`. At the commit that added this file the whole suite gave
-`792 passed, 4 skipped` (`uv run pytest -q`; the four skipped tests need POSIX file modes or bash).
+`793 passed, 4 skipped` (`uv run pytest -q`; the four skipped tests need POSIX file modes or bash).
 
 ## Fly.io Sprite, connectors and the job queue
 
