@@ -28,6 +28,7 @@ from ibid.pipeline import memory, reviews
 from ibid.pipeline.book import is_held
 from ibid.pipeline.publishing import baselines, blocked_key, book_key
 from ibid.pipeline.rows import (
+    GUESTBOOK_SLUG,
     denied_key,
     is_guestbook,
     load_story,
@@ -283,8 +284,11 @@ def denied_notes(conn: sqlite3.Connection, family: Family) -> list[str]:
 
 
 def _claimed_elsewhere(conn: sqlite3.Connection, family: Family, phone: str) -> bool:
+    """Another family holds this number (a number left on a guestbook row is never used, so it holds nothing)."""
     rows = conn.execute(
-        "SELECT phone_e164 FROM narrators WHERE family_id != ? AND phone_e164 IS NOT NULL", (family.id,)
+        "SELECT n.phone_e164 FROM narrators n JOIN families f ON f.id = n.family_id "
+        "WHERE n.family_id != ? AND n.phone_e164 IS NOT NULL AND f.slug != ?",
+        (family.id, GUESTBOOK_SLUG),
     )
     return any(phone_key(r[0]) == phone for r in rows)
 

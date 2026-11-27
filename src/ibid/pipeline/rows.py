@@ -87,11 +87,15 @@ class PhoneMatch:
 
 
 def match_phone(conn: sqlite3.Connection, number: str | None) -> PhoneMatch:
+    """Whose number this is. Narrators in the guestbook never count: nobody is phoned from it and its
+    family.md is not read, so a number left on such a row is stale and must not name anyone."""
     phone = phone_key(number)
     if not phone:
         return PhoneMatch("none")
     rows = conn.execute(
-        "SELECT id, family_id, phone_e164, phone_verified_at FROM narrators WHERE phone_e164 IS NOT NULL ORDER BY id"
+        "SELECT n.id, n.family_id, n.phone_e164, n.phone_verified_at FROM narrators n JOIN families f ON f.id = n.family_id "
+        "WHERE n.phone_e164 IS NOT NULL AND f.slug != ? ORDER BY n.id",
+        (GUESTBOOK_SLUG,),
     ).fetchall()
     matches = [r for r in rows if phone_key(r["phone_e164"]) == phone]
     if not matches:

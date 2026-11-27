@@ -19,7 +19,7 @@ from dataclasses import dataclass
 
 from ibid import db
 from ibid.config import Settings, get_settings, load_secrets
-from ibid.familyfile import flat
+from ibid.familyfile import RESERVED_RELATIONS, flat
 from ibid.gateway import GatewayClient, GatewayError, current_family
 from ibid.pipeline.rows import GUESTBOOK_SLUG
 from ibid.providers.box import Box
@@ -111,14 +111,35 @@ def ensure_family(conn: sqlite3.Connection, spec: FamilySpec, *, update: bool = 
         return family_id, False
 
 
+def clear_guestbook_numbers(conn: sqlite3.Connection, family_id: int) -> int:
+    """Nobody is phoned from the guestbook: drop numbers and call slots left on its narrators (other than the
+    guest and household stand-ins Ibid makes), so no stale row can name a caller or be scheduled."""
+    rows = conn.execute(
+        "SELECT id, relation FROM narrators WHERE family_id=? AND (phone_e164 IS NOT NULL OR phone_verified_at IS NOT NULL "
+        "OR tz IS NOT NULL OR call_day IS NOT NULL OR call_hour IS NOT NULL)",
+        (family_id,),
+    ).fetchall()
+    ids = [int(r["id"]) for r in rows if str(r["relation"] or "").casefold() not in RESERVED_RELATIONS]
+    conn.executemany(
+        "UPDATE narrators SET phone_e164=NULL, phone_verified_at=NULL, tz=NULL, call_day=NULL, call_hour=NULL WHERE id=?",
+        [(i,) for i in ids],
+    )
+    return len(ids)
+
+
 def _box_folder_of(conn: sqlite3.Connection, family_id: int) -> str | None:
     row = conn.execute("SELECT box_folder_id FROM families WHERE id=?", (family_id,)).fetchone()
     return None if row is None or not row[0] else str(row[0])
 
 
 def add_family(settings: Settings, conn: sqlite3.Connection, spec: FamilySpec, *, update: bool = True) -> int:
-    """ensure_family, then (when asked and still missing) a Box folder made for it."""
+    """ensure_family, then (when asked and still missing) a Box folder made for it. For the guestbook, any
+    phone number or call slot on its narrators is cleared."""
     family_id, _ = ensure_family(conn, spec, update=update)
+    if spec.slug == GUESTBOOK_SLUG:
+        cleared = clear_guestbook_numbers(conn, family_id)
+        if cleared:
+            print(f"cleared phone numbers and call times of {cleared} narrator(s) in the guestbook")
     if spec.create_box_folder and _box_folder_of(conn, family_id) is None:
         marker = current_family.set(family_id)
         try:

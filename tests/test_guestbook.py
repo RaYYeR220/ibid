@@ -244,3 +244,77 @@ async def test_boxsync_reads_no_narrators_from_the_guestbook_family_file(ctx: Ct
 def test_book_with_title_compiles() -> None:
     pdf = typeset.build("Guestbook", ["# A\n\nwords\n"], label="Stories from callers", title=publishing.GUESTBOOK_TITLE)
     assert pdf.startswith(b"%PDF")
+
+
+def stale_guestbook_narrator(conn: sqlite3.Connection) -> None:
+    """A narrator row left in the guestbook from before its family.md stopped being read: verified number,
+    weekly call slot."""
+    conn.execute(
+        "INSERT INTO narrators(id, family_id, name, relation, phone_e164, phone_verified_at, tz, call_day, call_hour) "
+        "VALUES(40, 2, 'Mallory', 'aunt', '+15705550199', '2026-11-01T16:00:00Z', 'America/New_York', 6, 11)"
+    )
+
+
+async def test_guestbook_narrator_phone_never_matches(ctx: Ctx, halloran: dict[str, int]) -> None:
+    from ibid.pipeline.rows import match_phone
+
+    add_guestbook(ctx.conn)
+    stale_guestbook_narrator(ctx.conn)
+    assert match_phone(ctx.conn, "+1 570 555 0199").kind == "none"
+    answer = calls.init_response(ctx, calls.InitRequest(caller_id="+15705550199"))
+    assert answer["dynamic_variables"]["narrator_name"] == calls.GUEST_NAME
+    turns = [Turn("agent", "Hello?", 0.0), Turn("user", BARN, 5.0)]
+    ctx.elevenlabs.add(Conversation("conv_ph", turns, {}, "+15705550199", "done", direction="inbound"))
+    ctx.jev.answers["privacy"] = 0.1
+    ctx.ollama.queue(units("The barn dance"), [])
+    call_id = await ingest.ingest_conversation(ctx, "conv_ph")
+    row = ctx.conn.execute(
+        "SELECT n.id, n.relation FROM calls c JOIN narrators n ON n.id=c.narrator_id WHERE c.id=?", (call_id,)
+    ).fetchone()
+    assert row["id"] != 40 and row["relation"] == "guest"
+
+
+async def test_guestbook_narrators_never_scheduled(ctx: Ctx, halloran: dict[str, int], clock: Any) -> None:
+    from datetime import UTC, datetime
+
+    from ibid import schedule
+
+    add_guestbook(ctx.conn)
+    stale_guestbook_narrator(ctx.conn)
+    sunday_11_new_york = datetime(2026, 11, 29, 16, 0, tzinfo=UTC)
+    clock.now = sunday_11_new_york
+    assert schedule.due(ctx.conn, sunday_11_new_york) == []
+    db.kv_set(ctx.conn, calls.AGENT_KEY, "agent_1")
+    db.kv_set(ctx.conn, calls.PHONE_NUMBER_KEY, "pn_1")
+    assert await calls.place_outbound(ctx, 40, int(sunday_11_new_york.timestamp())) is None
+    assert ctx.elevenlabs.outbound == []
+
+
+def test_family_commands_clear_guestbook_phones(tmp_path: Any, monkeypatch: pytest.MonkeyPatch) -> None:
+    from ibid import cli
+    from ibid.config import get_settings
+
+    data = tmp_path / "data"
+    monkeypatch.setenv("IBID_DATA", str(data))
+    get_settings.cache_clear()
+    try:
+        assert cli.main(["init"]) == 0
+        conn = db.connect(data / "ibid.db")
+        try:
+            conn.execute(
+                "INSERT INTO narrators(id, family_id, name, relation, phone_e164, phone_verified_at, tz, call_day, "
+                "call_hour) VALUES(40, 1, 'Mallory', 'aunt', '+15705550199', '2026-11-01', 'America/New_York', 6, 11)"
+            )
+        finally:
+            conn.close()
+        for args in (["init"], ["family", "add", "guestbook", "Guestbook", "--public"], ["init"]):
+            assert cli.main(args) == 0
+            conn = db.connect(data / "ibid.db")
+            try:
+                row = conn.execute("SELECT * FROM narrators WHERE id=40").fetchone()
+            finally:
+                conn.close()
+            fields = ("phone_e164", "phone_verified_at", "tz", "call_day", "call_hour")
+            assert [row[f] for f in fields] == [None] * 5 and row["name"] == "Mallory"
+    finally:
+        get_settings.cache_clear()

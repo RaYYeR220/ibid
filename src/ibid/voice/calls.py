@@ -24,7 +24,7 @@ from typing import Any
 from ibid import calltoken, db, familyfile, jobs, schedule
 from ibid.context import Ctx
 from ibid.gateway import GatewayError
-from ibid.pipeline.rows import guestbook_id, household_id, load_family, load_narrator, match_phone
+from ibid.pipeline.rows import guestbook_id, household_id, is_guestbook, load_family, load_narrator, match_phone
 from ibid.providers.elevenlabs import Conversation, ElevenLabsCallFailed
 from ibid.voice import agentcfg
 from ibid.voice.agentcfg import Opening
@@ -134,6 +134,9 @@ async def place_outbound(ctx: Ctx, narrator_id: int, due_unix: int | None = None
         return None
     if schedule.paused(conn, narrator_id):
         log.info("outbound call to narrator %s skipped: paused until the family edits their line", narrator_id)
+        return None
+    if is_guestbook(load_family(conn, narrator.family_id)):
+        log.info("outbound call to narrator %s skipped: nobody is phoned from the guestbook", narrator_id)
         return None
     agent_id = db.kv_get(conn, AGENT_KEY)
     number_id = db.kv_get(conn, PHONE_NUMBER_KEY)

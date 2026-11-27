@@ -12,7 +12,7 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 from ibid import db, jobs
 from ibid.familyfile import RESERVED_RELATIONS
 from ibid.models import Narrator
-from ibid.pipeline.rows import load_narrator, paused_key
+from ibid.pipeline.rows import GUESTBOOK_SLUG, load_narrator, paused_key
 
 log = logging.getLogger(__name__)
 
@@ -89,12 +89,13 @@ def paused(conn: sqlite3.Connection, narrator_id: int) -> bool:
 
 def due(conn: sqlite3.Connection, now_utc: datetime) -> list[Narrator]:
     """Narrators whose call hour it is now on their call day, in their time zone, who have a number, are a
-    real family member (not the guest or household stand-ins), were not called in the last six days and
-    are not paused after unconfirmed identity calls."""
+    real family member (not the guest or household stand-ins, nobody in the guestbook), were not called in
+    the last six days and are not paused after unconfirmed identity calls."""
     rows = conn.execute(
-        "SELECT id, relation, tz, call_day, call_hour FROM narrators "
-        "WHERE phone_e164 IS NOT NULL AND phone_e164 != '' AND call_day IS NOT NULL AND call_hour IS NOT NULL "
-        "ORDER BY id"
+        "SELECT n.id, n.relation, n.tz, n.call_day, n.call_hour FROM narrators n JOIN families f ON f.id = n.family_id "
+        "WHERE n.phone_e164 IS NOT NULL AND n.phone_e164 != '' AND n.call_day IS NOT NULL AND n.call_hour IS NOT NULL "
+        "AND f.slug != ? ORDER BY n.id",
+        (GUESTBOOK_SLUG,),
     ).fetchall()
     out: list[Narrator] = []
     for r in rows:
