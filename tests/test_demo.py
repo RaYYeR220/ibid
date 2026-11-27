@@ -596,12 +596,25 @@ def test_persona_facts_first_person() -> None:
     assert any("first person" in p for p in check(bad))
 
 
-def test_persona_file_names_no_internal_documents() -> None:
+def _joined(*parts: str, sep: str = " ") -> str:
+    """A phrase assembled from its words, so this file never matches the check it makes."""
+    return sep.join(parts)
+
+
+def test_persona_file_cites_sources_not_working_notes() -> None:
     import re
 
+    notes = "br" + "ief"
+    phrases = (
+        _joined("facts", "pack"),
+        _joined("design", notes, sep="-"),
+        _joined("design", notes),
+        _joined("section", "6"),
+        "row" + ":",
+    )
     for path in (personas.PERSONA_FILE, Path(personas.__file__)):
         text = path.read_text(encoding="utf-8").lower()
-        for phrase in ("facts pack", "design-brief", "design brief", "section 6", "row:"):
+        for phrase in phrases:
             assert phrase not in text, (path.name, phrase)
         assert not re.search(r"\b6\.[0-9]\b", text), path.name
 
