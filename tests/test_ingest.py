@@ -204,7 +204,7 @@ async def test_ingest_rejects_unsafe_conversation_id(ctx: Ctx) -> None:
         await ingest.ingest_conversation(ctx, "../../etc/passwd")
 
 
-async def test_guest_call_goes_to_public_family(ctx: Ctx, halloran: dict[str, int]) -> None:
+async def test_guest_call_goes_to_guestbook_family(ctx: Ctx, halloran: dict[str, int]) -> None:
     ctx.conn.execute(
         "INSERT INTO families(id, slug, name, box_folder_id, pinecone_ns, public) "
         "VALUES(2, 'guestbook', 'Guestbook', '0', 'guestbook', 1)"
@@ -218,7 +218,7 @@ async def test_guest_call_goes_to_public_family(ctx: Ctx, halloran: dict[str, in
     assert ctx.conn.execute("SELECT narrator_id FROM calls WHERE id=?", (call_id,)).fetchone()[0] == guest["id"]
     story = ctx.conn.execute("SELECT * FROM stories WHERE created_call_id=?", (call_id,)).fetchone()
     assert story["family_id"] == 2
-    assert ctx.pinecone.searches[0]["ns"] == "guestbook"
+    assert ctx.pinecone.searches == []
     assert ctx.pinecone.upserts[0][0] == "guestbook"
 
 

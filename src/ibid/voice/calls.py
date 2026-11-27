@@ -1,9 +1,9 @@
 """Ibid's side of a call: the weekly outbound call, the answer to ElevenLabs' question about who is calling
-in, and browser sessions for the public demo.
+in, and browser sessions for the public demo line.
 
 Identity always rides on a token Ibid signs (dynamic variable ibid_call). A narrator token goes out only on
 a call Ibid places to that narrator, or to an inbound caller whose number a narrator confirmed on such a
-call; everyone else gets a guest token, which reaches only the public demo family.
+call; everyone else gets a guest token, which reaches only the guestbook family (slug 'guestbook').
 
 Honest limits:
 - The init webhook is necessarily a narrator-token oracle for verified numbers: whoever calls Ibid's number
@@ -24,7 +24,7 @@ from typing import Any
 from ibid import calltoken, db, familyfile, jobs, schedule
 from ibid.context import Ctx
 from ibid.gateway import GatewayError
-from ibid.pipeline.rows import household_id, load_family, load_narrator, match_phone
+from ibid.pipeline.rows import guestbook_id, household_id, load_family, load_narrator, match_phone
 from ibid.providers.elevenlabs import Conversation, ElevenLabsCallFailed
 from ibid.voice import agentcfg
 from ibid.voice.agentcfg import Opening
@@ -231,16 +231,16 @@ def init_response(ctx: Ctx, req: InitRequest) -> dict[str, Any]:
     return init_data(found if found is not None else guest_variables(ctx))
 
 
-# browser sessions for the public demo
+# browser sessions for the public demo line
 
 
-def public_family_id(conn: sqlite3.Connection) -> int | None:
-    row = conn.execute("SELECT id FROM families WHERE public=1 ORDER BY id LIMIT 1").fetchone()
-    return None if row is None else int(row[0])
+def guestbook_family_id(conn: sqlite3.Connection) -> int | None:
+    """The family guests are filed under: the one with slug 'guestbook', never just any public family."""
+    return guestbook_id(conn)
 
 
 async def browser_session(ctx: Ctx, agent_id: str) -> dict[str, Any]:
-    """A signed ElevenLabs URL plus a fresh guest token: the caller can only reach the public demo family."""
+    """A signed ElevenLabs URL plus a fresh guest token: the caller can only reach the guestbook family."""
     signed_url = await ctx.elevenlabs.signed_url(agent_id)
     return {"signed_url": signed_url, "dynamic_variables": guest_variables(ctx)}
 

@@ -14,11 +14,12 @@ from ibid.pipeline import book as typeset
 from ibid.pipeline import chapter as chapter_md
 from ibid.pipeline.chapter import HumanEditPending, HumanRemoved
 from ibid.pipeline.retell import Disagreement
-from ibid.pipeline.rows import load_family, load_story, teller_name
+from ibid.pipeline.rows import is_guestbook, load_family, load_story, teller_name
 from ibid.pipeline.verify import SOURCE_NAMES, FootnoteDraft
 from ibid.providers.box import BoxConflict, BoxItem
 
 BOOK_NAME = "Book.pdf"
+GUESTBOOK_TITLE = "The Ibid guestbook"
 BASELINE_FOLDER = "chapters"
 FALLBACK_BYLINE = "A narrator"
 FALLBACK_NAME_A = "One narrator"
@@ -296,6 +297,11 @@ async def _put_file(ctx: Ctx, family: Family, name: str, data: bytes) -> BoxItem
     return item
 
 
+def book_title(family: Family) -> str | None:
+    """The title page for a family's book: the guestbook is not "The Guestbook family"."""
+    return GUESTBOOK_TITLE if is_guestbook(family) else None
+
+
 def chapter_story_id(name: str, text: str) -> int | None:
     """Story a chapters/ file belongs to: its Ibid trailer, else an NNN- file name prefix."""
     trailers = _STORY_TRAILER.findall(text)
@@ -332,9 +338,13 @@ async def book(ctx: Ctx, family_id: int) -> None:
             chapters.append(text)
     if not chapters and tracked is None:
         return
-    pdf = await asyncio.to_thread(
-        typeset.build, family.name, chapters, **({"label": family.label} if family.label else {})
-    )
+    extra: dict[str, str] = {}
+    if family.label:
+        extra["label"] = family.label
+    title = book_title(family)
+    if title:
+        extra["title"] = title
+    pdf = await asyncio.to_thread(typeset.build, family.name, chapters, **extra)
     try:
         await _put_file(ctx, family, BOOK_NAME, pdf)
     except HumanEditPending:

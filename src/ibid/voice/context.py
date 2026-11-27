@@ -11,7 +11,7 @@ from ibid.config import Thresholds
 from ibid.context import Ctx
 from ibid.models import Family, Narrator
 from ibid.pipeline import memory
-from ibid.pipeline.rows import load_family, load_narrator, survivor
+from ibid.pipeline.rows import guestbook_id, is_guestbook, load_family, load_narrator, survivor
 
 log = logging.getLogger(__name__)
 
@@ -176,14 +176,25 @@ def user_turns(messages: list[dict[str, Any]]) -> int:
     return sum(1 for role, _ in spoken_turns(messages) if role == "user")
 
 
-def _public_family(conn: sqlite3.Connection) -> Family | None:
-    row = conn.execute("SELECT id FROM families WHERE public=1 ORDER BY id LIMIT 1").fetchone()
-    return None if row is None else load_family(conn, int(row[0]))
+def _guestbook(conn: sqlite3.Connection) -> Family | None:
+    """The family guests belong to (slug 'guestbook'); None when it does not exist, never another family."""
+    found = guestbook_id(conn)
+    return None if found is None else load_family(conn, found)
+
+
+def is_public_guest(caller: Caller) -> bool:
+    """Only guests of the public guestbook family are ever shown on the live call view."""
+    family = caller.family
+    return (
+        caller.mode == "guest" and caller.ref is not None and family is not None and family.public
+        and is_guestbook(family)
+    )
 
 
 def resolve(ctx: Ctx, token: str | None) -> Caller:
     """Who is on the call: only a narrator token Ibid signed names a narrator. A guest token Ibid signed
-    gives a guest with per-call state; anything else is a guest with no state at all."""
+    gives a guest of the guestbook family with per-call state; anything else is a guest with no state at
+    all."""
     conn = ctx.conn
     if token:
         key = calltoken.derive_key(ctx.secrets.init)
@@ -196,8 +207,8 @@ def resolve(ctx: Ctx, token: str | None) -> Caller:
             mode: Mode = "household" if relation == familyfile.HOUSEHOLD_RELATION else "narrator"
             return Caller(mode, calltoken.ref(token), load_family(conn, narrator.family_id), narrator)
         if nid is None and calltoken.verify_guest(key, token, now) is not None:
-            return Caller("guest", calltoken.ref(token), _public_family(conn))
-    return Caller("guest", None, _public_family(conn))
+            return Caller("guest", calltoken.ref(token), _guestbook(conn))
+    return Caller("guest", None, _guestbook(conn))
 
 
 def query_text(messages: list[dict[str, Any]]) -> str:

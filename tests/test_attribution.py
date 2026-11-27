@@ -59,14 +59,16 @@ async def test_gateway_rows_stamped_with_family_from_job_and_brain(ctx: Ctx, hal
 async def test_unsettled_call_job_unattributed(ctx: Ctx, halloran: dict[str, int]) -> None:
     conn = ctx.conn
     conn.execute("INSERT INTO families(id, slug, name, pinecone_ns, public) VALUES(2, 'guestbook', 'G', 'guestbook', 1)")
+    conn.execute("INSERT INTO narrators(id, family_id, name, relation) VALUES(20, 2, 'Guest', 'guest')")
     conn.execute(
         "INSERT INTO calls(id, narrator_id, el_conversation_id, direction, status) VALUES"
         "(11, NULL, 'c_new', 'inbound', 'inbound'),"
         "(12, NULL, 'c_parked', 'inbound', 'parked'),"
-        "(13, NULL, 'c_guest', 'inbound', 'ingested'),"
-        "(14, 2, 'c_june', 'outbound', 'inbound')"
+        "(13, 20, 'c_guest', 'inbound', 'ingested'),"
+        "(14, 2, 'c_june', 'outbound', 'inbound'),"
+        "(15, NULL, 'c_unfiled', 'browser', 'ingested')"
     )
-    expected = {"c_missing": None, "c_new": None, "c_parked": None, "c_guest": 2, "c_june": 1}
+    expected = {"c_missing": None, "c_new": None, "c_parked": None, "c_guest": 2, "c_june": 1, "c_unfiled": None}
     for conv, family in expected.items():
         assert worker.job_family(conn, {"conv_id": conv}) == family, conv
 

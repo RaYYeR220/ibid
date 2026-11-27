@@ -93,9 +93,7 @@ def forwarded(messages: list[dict[str, Any]], note: str) -> list[dict[str, Any]]
     return [ours, *out]
 
 
-def is_public_guest(caller: Caller) -> bool:
-    """Only guests of the public demo family are ever shown on the live call view."""
-    return caller.mode == "guest" and caller.ref is not None and caller.family is not None and caller.family.public
+is_public_guest = context.is_public_guest
 
 
 def _publish_turn(caller: Caller, role: str, text: str) -> None:

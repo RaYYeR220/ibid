@@ -86,6 +86,13 @@ def family_template(family_name: str) -> str:
     )
 
 
+GUESTBOOK_TEMPLATE = (
+    "# The Ibid guestbook\n\n"
+    "Stories from callers to Ibid's public demo line. Ibid never phones anyone from this folder, so it reads "
+    "no names or numbers from this file.\n"
+)
+
+
 def visible_lines(text: str) -> list[str]:
     """Each line of text with HTML comments (also multi-line ones) removed."""
     out: list[str] = []

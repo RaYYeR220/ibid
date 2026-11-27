@@ -10,7 +10,16 @@ from ibid import db, dbwriter, familyfile, jobs
 from ibid.context import Ctx
 from ibid.voice.broadcast import broadcaster
 from ibid.providers.jev import ChoiceResult, NoulResult
-from ibid.voice.context import Caller, Queued, Recalled, asked_ids, spoken_turns, steer_key, user_turns
+from ibid.voice.context import (
+    Caller,
+    Queued,
+    Recalled,
+    asked_ids,
+    is_public_guest,
+    spoken_turns,
+    steer_key,
+    user_turns,
+)
 
 log = logging.getLogger(__name__)
 
@@ -158,7 +167,7 @@ async def _run(
         db.kv_set(conn, steer_key(ref), json.dumps(note))
 
     await dbwriter.write(ctx.writer, ctx.conn, record)
-    if caller.mode == "guest" and caller.family is not None and caller.family.public:
+    if is_public_guest(caller):
         broadcaster.publish(
             ref,
             {

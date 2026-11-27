@@ -1,5 +1,6 @@
-#let ibid-book(family, body, label: none) = {
-  set document(title: "The " + family + " family: stories")
+#let ibid-book(family, body, label: none, title: none) = {
+  let cover-title = if title != none { title } else { "The " + family + " family \u{2014} stories" }
+  set document(title: if title != none { title } else { "The " + family + " family: stories" })
   set page(
     paper: "a5",
     margin: (x: 18mm, y: 22mm),
@@ -23,7 +24,7 @@
 
   page(numbering: none)[
     #align(center + horizon)[
-      #text(size: 28pt, weight: "bold")[The #family family \u{2014} stories]
+      #text(size: 28pt, weight: "bold")[#cover-title]
       #v(6mm)
       #text(size: 14pt, style: "italic")[Told to Ibid]
       #if label != none [

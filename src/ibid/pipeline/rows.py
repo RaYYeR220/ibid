@@ -19,6 +19,19 @@ def _known(cls: type, row: sqlite3.Row) -> dict[str, Any]:
     return {k: row[k] for k in row.keys() if k in names}
 
 
+GUESTBOOK_SLUG = "guestbook"
+
+
+def guestbook_id(conn: sqlite3.Connection) -> int | None:
+    """The family every guest call is filed under (slug 'guestbook'); None when it has not been created."""
+    row = conn.execute("SELECT id FROM families WHERE slug=?", (GUESTBOOK_SLUG,)).fetchone()
+    return None if row is None else int(row[0])
+
+
+def is_guestbook(family: Family) -> bool:
+    return family.slug == GUESTBOOK_SLUG
+
+
 def load_family(conn: sqlite3.Connection, family_id: int) -> Family:
     r = _row(conn, "families", family_id)
     return Family(r["id"], r["slug"], r["name"], r["box_folder_id"], r["pinecone_ns"], bool(r["public"]), r["label"])

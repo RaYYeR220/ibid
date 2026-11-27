@@ -37,9 +37,9 @@ deploy/setup_sprite.sh ibid              # production: URL auth public
 
 It creates the Sprite if missing, sets `sprite url update --auth public` for `ibid`, installs uv, creates
 `/data/ibid`, uploads HEAD, runs `uv sync --frozen`, writes `/data/ibid/ibid.env` (`IBID_DATA`,
-`IBID_SPRITE_URL`, `IBID_VERSION`), runs `python -m ibid.cli init` once (creates the database and
-`secrets.json` before the services start; prints the operator steps with the derived el-init bearer),
-and creates the `web` and `worker` services.
+`IBID_SPRITE_URL`, `IBID_VERSION`), runs `python -m ibid.cli init` once (creates the database,
+`secrets.json` and the `guestbook` family before the services start; prints the operator steps with the
+derived el-init bearer), and creates the `web` and `worker` services.
 
 Later releases: `deploy/deploy.sh <name>` (push HEAD, sync, re-create services). Services only:
 `deploy/services.sh <name>`. Services docs: https://docs.fly.io/sprites/concepts/services.md.
@@ -87,12 +87,30 @@ curl -X POST $URL/api/setup/waker -H "Authorization: Bearer <admin>" -H 'Content
      -d '{"org_slug":"<fly org>"}'
 ```
 
-## 7. Box folder for the demo family
+## 7. Families and the guestbook
 
-1. In Box, create `Ibid - Guestbook` (any parent) and share it with the Box connector's account as editor.
-2. Put its folder id in the family's `box_folder_id` (SQLite: `UPDATE families SET box_folder_id='<id>' WHERE slug='guestbook'`),
-   or start it from a `family.md` in that folder. The public demo family is the row with `public = 1`.
-3. The first wake queues a Box sync; chapters, `review.md` and `Book.pdf` appear in the folder.
+Every guest (a browser session from the public page, or a phone caller Ibid does not know) is filed under the
+family with slug `guestbook`, and nowhere else: while it is missing, guest calls fail to ingest (and are retried
+on later polls) instead of landing in another public family. `ibid.cli init` creates it (public, label "Stories from callers to the public
+demo line", memory namespace `guestbook`); it only needs a Box folder:
+
+```
+uv run python -m ibid.cli family add guestbook Guestbook --public --create-box-folder
+```
+
+`--create-box-folder` makes `Ibid — <name>` at the root of the Box connector's account (reused if it exists);
+`--box-folder <id>` uses a folder you made and shared with that account as editor instead. Other families the
+same way, private unless `--public`:
+
+```
+uv run python -m ibid.cli family add smiths "Smith" --create-box-folder
+uv run python -m ibid.cli family list
+```
+
+`family add` is safe to repeat: it fills in what is missing (memory namespace = slug, the Box folder) and never
+moves a family to another Box folder. The guestbook's `family.md` is not read for narrators (nobody is phoned from
+it), and its book is titled "The Ibid guestbook". The first wake after that queues a Box sync; chapters,
+`review.md` and `Book.pdf` appear in the folder.
 
 ## 7b. The Halloran demo family (fictional, simulated narrators)
 
@@ -114,11 +132,10 @@ sprite-env services start worker
 - `uv run python -m demo.seed` only re-ingests transcripts already saved in `demo/transcripts/`.
 - Afterwards check the Box folder `Ibid — The Hallorans (fictional demo)`: chapters, a merged retelling, a two-versions
   block, the ERA5 footnotes, `Book.pdf` (its title page carries the fictional label).
-- Guest calls go to the first public family by id; if the demo family is created before the guestbook family, guests
-  land in the Hallorans. Create the guestbook family first.
 
 ## 8. Checks after a deploy
 
 - `GET $URL/healthz` returns `{"ok": true}`.
 - `GET $URL/api/computer` lists the connectors by name, job counts, checkpoints, last wake.
-- `GET $URL/api/families/guestbook` returns the public demo family; any other family is a 404 without the admin bearer.
+- `GET $URL/api/families/guestbook` returns the guestbook family (and `/api/families/hallorans` the fictional demo
+  family once seeded); any private family is a 404 without the admin bearer.

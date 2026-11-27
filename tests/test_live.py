@@ -170,7 +170,9 @@ async def test_session_registers_the_guest_ref(ctx: Ctx, monkeypatch: pytest.Mon
     from ibid import db
     from ibid.voice import calls
 
-    ctx.conn.execute("INSERT INTO families(id, slug, name, pinecone_ns, public) VALUES(2, 'g', 'G', 'g', 1)")
+    ctx.conn.execute(
+        "INSERT INTO families(id, slug, name, pinecone_ns, public) VALUES(2, 'guestbook', 'G', 'guestbook', 1)"
+    )
     db.kv_set(ctx.conn, calls.AGENT_KEY, "agent_1")
     app = server.create_app(ctx)
     try:

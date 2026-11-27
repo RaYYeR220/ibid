@@ -37,10 +37,13 @@ def seed_public(conn: sqlite3.Connection) -> None:
         f"VALUES(5, 2, 'Pat', 'guest', '{GUEST_PHONE}', 'America/New_York', 6, 11)"
     )
     conn.execute(
+        "INSERT INTO narrators(id, family_id, name, relation) VALUES(6, 2, 'Guest', 'guest'), (7, 2, 'Guest', 'guest')"
+    )
+    conn.execute(
         "INSERT INTO calls(id, narrator_id, el_conversation_id, direction, status, started_at) VALUES"
-        "(2, NULL, 'conv_guest', 'inbound', 'ingested', '2026-11-20T15:00:00Z'),"
+        "(2, 6, 'conv_guest', 'inbound', 'ingested', '2026-11-20T15:00:00Z'),"
         "(3, NULL, 'conv_parked', 'inbound', 'parked', '2026-11-21T15:00:00Z'),"
-        "(4, NULL, 'conv_g2', 'inbound', 'ingested', '2026-11-22T15:00:00Z')"
+        "(4, 7, 'conv_g2', 'inbound', 'ingested', '2026-11-22T15:00:00Z')"
     )
     conn.execute(
         "INSERT INTO stories(id, family_id, title, summary, status, created_call_id) VALUES"
@@ -49,7 +52,7 @@ def seed_public(conn: sqlite3.Connection) -> None:
     )
     conn.execute(
         "INSERT INTO tellings(id, story_id, call_id, narrator_id, text) VALUES"
-        "(6, 20, 2, NULL, 'We ate pie by the lake in August 1955.'),(7, 21, 4, NULL, 'Private words.')"
+        "(6, 20, 2, 6, 'We ate pie by the lake in August 1955.'),(7, 21, 4, 7, 'Private words.')"
     )
     conn.execute("INSERT INTO details(id, story_id, telling_id, text, source) VALUES(1, 20, 6, 'It was warm', 'agent')")
     conn.execute(
@@ -135,9 +138,10 @@ async def test_admin_sees_private_family(client: httpx.AsyncClient) -> None:
 async def test_family_overview_shape(client: httpx.AsyncClient) -> None:
     body = (await get(client, "/api/families/guestbook")).json()
     assert body["family"] == {"slug": "guestbook", "name": "Guestbook", "public": True, "label": None}
-    assert body["narrators"] == [
-        {"id": 5, "name": "Pat", "relation": "guest", "call_day": 6, "call_hour": 11, "tz": "America/New_York"}
-    ]
+    assert body["narrators"] == []
+    admin = (await get(client, "/api/families/guestbook", admin=True)).json()["narrators"]
+    assert admin[0] == {"id": 5, "name": "Pat", "relation": "guest", "call_day": 6, "call_hour": 11, "tz": "America/New_York"}
+    assert [n["id"] for n in admin] == [5, 6, 7]
     assert body["counts"] == {"stories": 2, "tellings": 1, "footnotes": 1, "open_reviews": 2}
     assert body["book"]["url"].endswith("/777")
     stories = (await get(client, "/api/families/guestbook/stories")).json()

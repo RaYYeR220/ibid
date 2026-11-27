@@ -1,5 +1,6 @@
-"""Read API for the family archive. Anonymous viewers see only the public demo family; anything else is a
-404 (never a 403) unless the request carries the admin bearer secret. Reads only, on the loop connection."""
+"""Read API for the family archive. Anonymous viewers see only public families (the guestbook and the
+fictional demo family); anything else is a 404 (never a 403) unless the request carries the admin bearer
+secret. Reads only, on the loop connection."""
 
 import sqlite3
 from typing import Any
@@ -7,6 +8,7 @@ from typing import Any
 from fastapi import APIRouter, Request, Response
 from fastapi.responses import JSONResponse
 
+from ibid.familyfile import RESERVED_RELATIONS
 from ibid.pipeline.publishing import BOOK_NAME, book_key
 from ibid.routes import NO_STORE, authorized, ctx_of, error
 
@@ -20,10 +22,7 @@ CASE {a}.subject_type
   WHEN 'narrator' THEN (SELECT family_id FROM narrators WHERE id={a}.subject_id)
   WHEN 'story' THEN (SELECT family_id FROM stories WHERE id={a}.subject_id)
   WHEN 'claim' THEN (SELECT s.family_id FROM claims c JOIN stories s ON s.id=c.story_id WHERE c.id={a}.subject_id)
-  WHEN 'call' THEN COALESCE(
-    (SELECT n.family_id FROM calls c JOIN narrators n ON n.id=c.narrator_id WHERE c.id={a}.subject_id),
-    (SELECT f.id FROM calls c, families f WHERE c.id={a}.subject_id AND c.narrator_id IS NULL
-       AND c.status != 'parked' AND f.public=1 ORDER BY f.id LIMIT 1))
+  WHEN 'call' THEN (SELECT n.family_id FROM calls c JOIN narrators n ON n.id=c.narrator_id WHERE c.id={a}.subject_id)
 END
 """
 
@@ -100,8 +99,10 @@ async def family(request: Request, slug: str) -> Response:
     if fam is None:
         return not_found()
     fid = int(fam["id"])
+    stand_ins = "" if admin else " AND lower(COALESCE(relation, '')) NOT IN (?, ?)"
     narrators = conn.execute(
-        "SELECT id, name, relation, call_day, call_hour, tz FROM narrators WHERE family_id=? ORDER BY id", (fid,)
+        f"SELECT id, name, relation, call_day, call_hour, tz FROM narrators WHERE family_id=?{stand_ins} ORDER BY id",
+        (fid,) if admin else (fid, *sorted(RESERVED_RELATIONS)),
     ).fetchall()
     stories = story_filter(admin)
     counts = conn.execute(

@@ -1,7 +1,7 @@
 """Post-call ingest: who was on the call, then stories, details, claims and reviews from the transcript.
 
 Who was on the call comes from a token Ibid signed, else from caller ID, else the caller is a guest of the
-public demo family. Caller ID only counts for numbers a narrator confirmed: a number in family.md starts
+guestbook family (slug 'guestbook', never another public family). Caller ID only counts for numbers a narrator confirmed: a number in family.md starts
 unverified, and becomes verified only when Ibid placed a call to it for that narrator and Jev, reading the
 whole call, judges that the person who answered confirmed being that narrator (confirm_identity p >=
 identity_confirm). The number is dropped only on a clear wrong number: someone said the narrator cannot be
@@ -10,7 +10,7 @@ identity_deny_max_confirm). Then the number is cleared, the call is parked (its 
 never ingested) and the family gets a note. A spouse or carer answering, voicemail, or a puzzled "who?" is
 not a wrong number. Everything else leaves the number unverified and the call is ingested normally: Ibid
 itself dialled that number for that narrator at the family's request, so what was said belongs to that
-family's archive. An inbound call from an unverified number is parked, never filed in the public guestbook.
+family's archive. An inbound call from an unverified number is parked, never filed in the guestbook.
 After identity_attempts such calls in a row to the same number with no result (voicemail every week), Ibid
 pauses that narrator until the family edits their line in family.md.
 
@@ -35,7 +35,9 @@ from ibid.pipeline import claims, memory, privacy, retell, route, segment, verif
 from ibid.pipeline.memory import Candidate
 from ibid.pipeline.rows import (
     denied_key,
+    guestbook_id,
     household_id,
+    is_guestbook,
     load_claim,
     load_family,
     load_narrator,
@@ -139,11 +141,12 @@ def _call_time(ctx: Ctx, conv: Conversation) -> int:
 
 
 def _resolve_narrator(conn: sqlite3.Connection, conv: Conversation, key: str, started: int) -> int:
-    """Signed call token, else caller ID on a phone call, else a guest of the public family.
+    """Signed call token, else caller ID on a phone call, else a guest of the guestbook family.
 
     Plain dynamic variables are client-controlled on browser calls, so only a token Ibid signed counts.
     A token Ibid signed that had expired when the call started, or names a narrator that is gone,
-    parks the call: it belongs to some family, never to the public guestbook. Caller ID counts only for
+    parks the call: it belongs to some family, never to the guestbook. Without a guestbook family a guest
+    call raises LookupError (retried later); it never falls back to another family. Caller ID counts only for
     verified numbers: a number shared inside one family maps to that family's household narrator; an
     unverified number, or one held in several families, raises CallParked.
     """
@@ -166,12 +169,12 @@ def _resolve_narrator(conn: sqlite3.Connection, conv: Conversation, key: str, st
         return match.narrator_id
     if match.kind == "shared" and match.family_id is not None:
         return _household(conn, match.family_id)
-    family = conn.execute("SELECT id FROM families WHERE public=1 ORDER BY id LIMIT 1").fetchone()
-    if family is None:
-        raise LookupError("no public family to receive a guest call")
+    family_id = guestbook_id(conn)
+    if family_id is None:
+        raise LookupError("no guestbook family to receive a guest call")
     cur = conn.execute(
         "INSERT INTO narrators(family_id, name, relation) VALUES(?,?,?)",
-        (family[0], GUEST_NAME, GUEST_RELATION),
+        (family_id, GUEST_NAME, GUEST_RELATION),
     )
     return int(cur.lastrowid or 0)
 
@@ -574,6 +577,9 @@ async def ingest_transcript(
 async def _ingest_unit(
     ctx: Ctx, call_id: int, index: int, unit: StoryUnit, narrator: Narrator, family: Family
 ) -> int:
+    """One story unit: merged into a story the family already has, asked about, or a new story. In the
+    guestbook every unit is a new story: guests are strangers to each other, so one guest's telling is never
+    merged with, or set against, another's."""
     conn = ctx.conn
     done = db.kv_get(conn, _unit_key(call_id, index))
     if done is not None:
@@ -582,7 +588,9 @@ async def _ingest_unit(
         return int(mark["story_id"])
 
     model = ctx.settings.models.extract
-    found = _survivors(conn, await memory.candidates(ctx.pinecone, family, unit.text, ctx.thresholds))
+    found: list[Candidate] = []
+    if not is_guestbook(family):
+        found = _survivors(conn, await memory.candidates(ctx.pinecone, family, unit.text, ctx.thresholds))
     decision = await retell.decide(conn, ctx.jev, ctx.thresholds, unit, found, narrator, call_id)
     existing_id: int | None = None
     details: list[str] = []

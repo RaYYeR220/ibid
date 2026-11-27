@@ -27,7 +27,15 @@ from ibid.pipeline import chapter as chapter_md
 from ibid.pipeline import memory, reviews
 from ibid.pipeline.book import is_held
 from ibid.pipeline.publishing import baselines, blocked_key, book_key
-from ibid.pipeline.rows import denied_key, load_story, paused_key, phone_key, survivor, unconfirmed_key
+from ibid.pipeline.rows import (
+    denied_key,
+    is_guestbook,
+    load_story,
+    paused_key,
+    phone_key,
+    survivor,
+    unconfirmed_key,
+)
 from ibid.providers.box import BoxConflict, BoxItem
 
 log = logging.getLogger(__name__)
@@ -140,9 +148,14 @@ async def _read(ctx: Ctx, item: BoxItem) -> _Read | None:
     return _Read(data.decode("utf-8", errors="replace"), sha)
 
 
+def family_file_template(family: Family) -> str:
+    """family.md as Ibid first writes it; the guestbook's names nobody (guests are never phoned)."""
+    return familyfile.GUESTBOOK_TEMPLATE if is_guestbook(family) else familyfile.family_template(family.name)
+
+
 def _templates(family: Family) -> dict[str, str]:
     return {
-        familyfile.FAMILY_FILE: familyfile.family_template(family.name),
+        familyfile.FAMILY_FILE: family_file_template(family),
         familyfile.QUESTIONS_FILE: familyfile.QUESTIONS_TEMPLATE,
         familyfile.REVIEW_FILE: familyfile.render_review([]),
     }
@@ -191,6 +204,10 @@ async def sync(ctx: Ctx, family: Family) -> SyncReport:
 
 
 async def _sync_family(ctx: Ctx, family: Family, folder: FamilyFolder, report: SyncReport) -> None:
+    """Narrator lines from family.md. Never for the guestbook: its callers are guests and nobody is phoned
+    from it, so a name or number written there is not read at all."""
+    if is_guestbook(family):
+        return
     name = familyfile.FAMILY_FILE
     path = book_key(family.id, name)
     item = folder.files.get(name)

@@ -29,7 +29,7 @@ def client_ip(request: Request, trust_proxy: bool) -> str:
 
 @router.get("/api/call/session")
 async def session(request: Request) -> Response:
-    """No auth: this is the judges' path. Guests only ever reach the public demo family."""
+    """No auth: this is the judges' path. Guests only ever reach the guestbook family."""
     ctx = ctx_of(request)
     limiter: calls.SessionLimiter = request.app.state.session_limiter
     if not limiter.allow(client_ip(request, ctx.settings.trust_proxy_ip)):
@@ -38,8 +38,8 @@ async def session(request: Request) -> Response:
             status_code=429,
             headers={**NO_STORE, "Retry-After": str(RETRY_AFTER_S)},
         )
-    if calls.public_family_id(ctx.conn) is None:
-        return error(404, "there is no public demo family")
+    if calls.guestbook_family_id(ctx.conn) is None:
+        return error(404, "there is no guestbook family for guest calls")
     agent_id = db.kv_get(ctx.conn, calls.AGENT_KEY)
     if not agent_id:
         return error(503, "the voice agent is not set up yet")
