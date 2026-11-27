@@ -19,6 +19,7 @@ CHAPTERS_FOLDER = "chapters"
 HELD_FOLDER = "Held for review"
 _FILLER = re.compile(r"\b(?:um+|uh+|erm|er)\b[,.]?\s*", re.IGNORECASE)
 _SENTENCE_END = re.compile(r"[.!?]+[\"'”)]*(?=\s|$)")
+_CLAUSE_END = re.compile(r"[,;:\u2013\u2014]|\s-{1,2}\s|--")
 _CAP = re.compile(r"(^|[.!?]\s+)([a-z])")
 _FOOTNOTE_REF = re.compile(r"\[\^(\d+)\]")
 _TRAILER_LINE = re.compile(r"^<!--\s*ibid:.*-->$")
@@ -60,9 +61,13 @@ _WORD = re.compile(r"[\w']+", re.UNICODE)
 
 @dataclass
 class _Scan:
+    """Source tokens with, per token: filler or not, its sentence and its clause (sentences split further
+    at , ; : and dashes)."""
+
     tokens: list[str]
     filler: list[bool]
     sentence: list[int]
+    clause: list[int]
 
 
 def _word_spans(text: str) -> list[tuple[str, int, int]]:
@@ -79,21 +84,27 @@ def _tokens(text: str) -> list[str]:
 
 
 def _scan(text: str) -> _Scan:
+    """like/well count as fillers only when set off by commas on both sides ("it was, like, cold"), or as
+    "Well," opening a sentence; "the well, and" keeps its noun."""
     spans = _word_spans(text)
     tokens = [w for w, _, _ in spans]
     ends = [m.end() for m in _SENTENCE_END.finditer(text)]
+    breaks = sorted(ends + [m.end() for m in _CLAUSE_END.finditer(text)])
     filler = [t in FILLERS for t in tokens]
     sentence: list[int] = []
+    clause: list[int] = []
     for k, (w, start, end) in enumerate(spans):
         sentence.append(sum(1 for e in ends if e <= start))
+        clause.append(sum(1 for e in breaks if e <= start))
         if w in COMMA_FILLERS:
             before = text[:start].rstrip()[-1:] == ","
             after = text[end:].lstrip()[:1] == ","
-            filler[k] = before or after
+            opens = w == "well" and (k == 0 or sentence[k] != sentence[k - 1])
+            filler[k] = after and (before or opens)
     for k in range(len(tokens) - 1):
         if (tokens[k], tokens[k + 1]) in FILLER_BIGRAMS:
             filler[k] = filler[k + 1] = True
-    return _Scan(tokens, filler, sentence)
+    return _Scan(tokens, filler, sentence, clause)
 
 
 def _protected(token: str) -> bool:
@@ -113,15 +124,23 @@ def _next_kept(scan: _Scan, k: int) -> int | None:
 
 
 def _deletion(scan: _Scan, i1: int, i2: int) -> int | None:
-    """Tokens dropped as false starts if the run src[i1:i2] may be removed, else None."""
+    """Tokens dropped as false starts if the run src[i1:i2] may be removed, else None.
+
+    A repeated single word ("the the") may go when the copy that stays is in the same sentence as the run
+    ("Ed. Ed was tall" keeps both). A run that is not an immediate repeat may go only as a false start: at
+    most MAX_FALSE_START words, no joiners, followed in the same clause by the word it started with ("My
+    brother, my cousin" is a list, not a false start)."""
     src = scan.tokens
     rest = [src[k] for k in range(i1, i2) if not scan.filler[k]]
     if any(_protected(t) for t in rest):
         return None
     if not rest:
         return 0
-    neighbours = {src[i1 - 1]} if i1 > 0 else set()
-    if i2 < len(src):
+    run_sentences = {scan.sentence[k] for k in range(i1, i2) if not scan.filler[k]}
+    neighbours: set[str] = set()
+    if i1 > 0 and {scan.sentence[i1 - 1]} == run_sentences:
+        neighbours.add(src[i1 - 1])
+    if i2 < len(src) and {scan.sentence[i2]} == run_sentences:
         neighbours.add(src[i2])
     if len(set(rest)) == 1 and rest[0] in neighbours:
         return 0
@@ -147,6 +166,7 @@ def _deletion(scan: _Scan, i1: int, i2: int) -> int | None:
             or src[nxt] != words[0]
             or len({scan.sentence[k] for k in seg}) != 1
             or scan.sentence[nxt] != scan.sentence[seg[-1]]
+            or len({scan.clause[k] for k in (*seg, nxt)}) != 1
         ):
             return None
         total += len(seg)

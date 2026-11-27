@@ -373,3 +373,25 @@ def test_render_flattens_disagreement_and_narrator_fields() -> None:
     md = render(narrator_name="Ro\nsa", disagreements=[(d, "Ro\nsa", "M\nax")])
     assert "*Ro sa · told 2 times*" in md
     assert "> **Two versions.** Ro sa remembers the year as 19 52. M ax remembers it as 1953. Both kept." in md
+
+
+def test_guard_rejects_dropping_a_comma_separated_list_item() -> None:
+    src = "My brother, my cousin and my aunt came up the hill with us that night."
+    assert not chapter.words_preserved("My cousin and my aunt came up the hill with us that night.", src)
+    assert not chapter.words_preserved("We met; Ed came.", "We met; we sat, Ed came.")
+
+
+def test_guard_like_and_well_are_fillers_only_when_set_off() -> None:
+    src = "We went down to the well, and the water was black."
+    assert not chapter.words_preserved("We went down to the, and the water was black.", src)
+    assert not chapter.words_preserved("It was cold.", "It was like, cold.")
+    assert not chapter.words_preserved("It was cold.", "It was, like cold.")
+    assert chapter.words_preserved("It was cold.", "It was, like, cold.")
+    assert chapter.words_preserved("It was fine. It rained.", "It was fine. Well, it rained.")
+    assert not chapter.words_preserved("We drew water from the.", "We drew water from the well.")
+
+
+def test_guard_single_token_repeat_stays_inside_its_sentence() -> None:
+    src = "Ed. Ed was tall and he carried my sister up the hill."
+    assert not chapter.words_preserved("Ed was tall and he carried my sister up the hill.", src)
+    assert chapter.words_preserved("We drove to the lake.", "We drove to the the lake.")
