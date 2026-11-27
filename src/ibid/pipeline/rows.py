@@ -1,3 +1,4 @@
+import json
 import re
 import sqlite3
 from dataclasses import dataclass, fields
@@ -72,6 +73,71 @@ def paused_key(narrator_id: int) -> str:
 def unconfirmed_key(narrator_id: int) -> str:
     """kv: the identity calls in a row to this narrator's number that ended neither confirmed nor denied."""
     return f"{UNCONFIRMED_PREFIX}{narrator_id}"
+
+
+PARKED_PREFIX = "call.parked:"
+PARKED_FOR_PREFIX = "call.parked_for:"
+UNPARKED_PREFIX = "call.unparked:"
+
+
+def parked_key(conv_id: str) -> str:
+    """kv: why a call was set aside (parked) instead of being filed under a narrator."""
+    return f"{PARKED_PREFIX}{conv_id}"
+
+
+def parked_for_key(conv_id: str) -> str:
+    """kv: whose a parked call may be (family and narrator when known, and what kind of park), as JSON."""
+    return f"{PARKED_FOR_PREFIX}{conv_id}"
+
+
+def unparked_key(conv_id: str) -> str:
+    """kv: the narrator the operator filed a parked call under; ingest then skips the identity check."""
+    return f"{UNPARKED_PREFIX}{conv_id}"
+
+
+@dataclass(frozen=True)
+class Parked:
+    conv_id: str
+    reason: str
+    kind: str | None = None
+    family_id: int | None = None
+    narrator_id: int | None = None
+    started_at: str | None = None
+    direction: str | None = None
+
+
+def _int(value: object) -> int | None:
+    return value if isinstance(value, int) and not isinstance(value, bool) else None
+
+
+def parked_calls(conn: sqlite3.Connection) -> list[Parked]:
+    """Every call set aside and not filed yet, oldest key first."""
+    out: list[Parked] = []
+    rows = conn.execute("SELECT key, value FROM kv WHERE substr(key, 1, ?) = ? ORDER BY key", (len(PARKED_PREFIX), PARKED_PREFIX))
+    for r in rows.fetchall():
+        conv_id = str(r[0])[len(PARKED_PREFIX) :]
+        raw = conn.execute("SELECT value FROM kv WHERE key=?", (parked_for_key(conv_id),)).fetchone()
+        try:
+            meta = json.loads(raw[0]) if raw is not None and raw[0] else {}
+        except ValueError:
+            meta = {}
+        meta = meta if isinstance(meta, dict) else {}
+        call = conn.execute(
+            "SELECT started_at, direction FROM calls WHERE el_conversation_id=?", (conv_id,)
+        ).fetchone()
+        kind = meta.get("kind")
+        out.append(
+            Parked(
+                conv_id,
+                str(r[1] or ""),
+                kind if isinstance(kind, str) else None,
+                _int(meta.get("family_id")),
+                _int(meta.get("narrator_id")),
+                None if call is None else call[0],
+                None if call is None else call[1],
+            )
+        )
+    return out
 
 
 @dataclass(frozen=True)

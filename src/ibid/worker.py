@@ -40,7 +40,8 @@ PRUNE_AGES = {
 
 
 async def _ingest(ctx: Ctx, payload: dict[str, Any]) -> None:
-    await ingest.ingest_conversation(ctx, str(payload["conv_id"]))
+    chosen = payload.get("narrator_id")
+    await ingest.ingest_conversation(ctx, str(payload["conv_id"]), int(chosen) if chosen is not None else None)
 
 
 async def _research(ctx: Ctx, payload: dict[str, Any]) -> None:

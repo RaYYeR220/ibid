@@ -3,9 +3,13 @@
 Phone numbers in family.md start unverified (and a changed or re-entered number starts over): Ibid routes
 inbound calls by a number only after the narrator confirmed their name on a call Ibid placed to it (see
 pipeline.ingest). A number another family already holds is refused. When a call reached a wrong number, or
-identity calls kept ending without a result, Ibid stops calling that narrator and says so in the sync
-report. Only an edit to that narrator's own line in family.md (compared with the text Ibid last synced)
-re-enters the number or lifts the pause; an edit elsewhere in the file does not.
+identity calls kept ending without a result, Ibid stops calling that narrator and says so. Only an edit to
+that narrator's own line in family.md (compared with the text Ibid last synced) re-enters the number or lifts
+the pause; an edit elsewhere in the file does not.
+
+What Ibid has to tell the family (lines it could not use, a wrong number, a paused narrator, a call it set
+aside, a chapter or book it would not overwrite) goes under "Notes from Ibid" at the end of review.md,
+written with the same If-Match as the rest of that file.
 """
 
 import hashlib
@@ -26,12 +30,13 @@ from ibid.models import Family
 from ibid.pipeline import chapter as chapter_md
 from ibid.pipeline import memory, reviews
 from ibid.pipeline.book import is_held
-from ibid.pipeline.publishing import baselines, blocked_key, book_key
+from ibid.pipeline.publishing import baselines, blocked_key, book_blocked_key, book_key
 from ibid.pipeline.rows import (
     GUESTBOOK_SLUG,
     denied_key,
     is_guestbook,
     load_story,
+    parked_calls,
     paused_key,
     phone_key,
     survivor,
@@ -51,6 +56,21 @@ PAUSED_NOTE = (
     "Ibid tried {name}'s number {tries} in a row and could not confirm it reaches {name}, so Ibid has stopped "
     "calling it for now. Edit {name}'s line in family.md to try again."
 )
+UNUSED_LINE_NOTE = "Ibid could not use this line in {file}: {line}"
+PARKED_NOTES = {
+    "unverified": (
+        "A call on {day} came from a number in family.md that nobody has confirmed yet on a call Ibid placed, "
+        "so Ibid set it aside instead of adding it to the book."
+    ),
+    "expired": (
+        "A call on {day}{who} reached Ibid after its sign-in had expired, so Ibid set it aside instead of adding "
+        "it to the book."
+    ),
+}
+PARKED_NOTE = "A call on {day} was set aside instead of being added to the book: {reason}."
+PARKED_TAIL = " Ibid's operator can file it under the right person."
+BLOCKED_CHAPTER_NOTE = 'Chapter "{title}": {reason}.'
+BLOCKED_BOOK_NOTE = "The book: {reason}."
 DAY_NAMES = {number: day.capitalize() for day, number in familyfile.DAYS.items()}
 NARRATOR_FIELDS = ("relation", "phone_e164", "tz", "call_day", "call_hour")
 _CHAPTER_PATH = re.compile(rf"^{re.escape(chapter_md.CHAPTERS_FOLDER)}/(\d+)-")
@@ -110,6 +130,11 @@ def family_text_key(family_id: int) -> str:
 
 def marked_key(family_id: int) -> str:
     return f"questions.marked:{family_id}"
+
+
+def unused_lines_key(family_id: int) -> str:
+    """kv: the lines of family.md and questions.md Ibid could not use, per file, as last read."""
+    return f"boxsync.unused:{family_id}"
 
 
 def _sha1(data: bytes) -> str:
@@ -226,6 +251,7 @@ async def _sync_family(ctx: Ctx, family: Family, folder: FamilyFolder, report: S
     report.narrators_upserted += changed
     report.changed_files.append(name)
     report.unparsed_lines.extend(f"{name}: {line}" for line in [*parsed.unparsed, *rejected])
+    _remember_unused(ctx.conn, family, name, [*parsed.unparsed, *rejected])
 
 
 def _family_rows(conn: sqlite3.Connection, family: Family) -> list[sqlite3.Row]:
@@ -281,6 +307,62 @@ def denied_notes(conn: sqlite3.Connection, family: Family) -> list[str]:
         day = str(note.get("at") or "")[:10]
         out.append(DENIED_NUMBER.format(name=flat(str(r["name"])), when=f" on {day}" if day else ""))
     return out
+
+
+def _remember_unused(conn: sqlite3.Connection, family: Family, name: str, lines: list[str]) -> None:
+    stored = _note(conn, unused_lines_key(family.id)) or {}
+    stored[name] = list(dict.fromkeys(lines))
+    db.kv_set(conn, unused_lines_key(family.id), json.dumps(stored))
+
+
+def _unused_notes(conn: sqlite3.Connection, family: Family) -> list[str]:
+    stored = _note(conn, unused_lines_key(family.id)) or {}
+    out: list[str] = []
+    for name in (familyfile.FAMILY_FILE, familyfile.QUESTIONS_FILE):
+        lines = stored.get(name)
+        if isinstance(lines, list):
+            out += [UNUSED_LINE_NOTE.format(file=name, line=str(line)) for line in lines]
+    return out
+
+
+def _parked_notes(conn: sqlite3.Connection, family: Family) -> list[str]:
+    """Calls Ibid set aside that may be this family's (a wrong number has its own note)."""
+    out: list[str] = []
+    for p in parked_calls(conn):
+        if p.family_id != family.id or p.kind == "denied":
+            continue
+        day = str(p.started_at or "")[:10] or "an earlier day"
+        who = ""
+        if p.narrator_id is not None:
+            row = conn.execute("SELECT name FROM narrators WHERE id=?", (p.narrator_id,)).fetchone()
+            who = "" if row is None else f" with {flat(str(row[0]))}"
+        text = PARKED_NOTES.get(p.kind or "", PARKED_NOTE).format(day=day, who=who, reason=p.reason)
+        out.append(text + PARKED_TAIL)
+    return out
+
+
+def _blocked_notes(conn: sqlite3.Connection, family: Family) -> list[str]:
+    out: list[str] = []
+    for r in conn.execute("SELECT id, title FROM stories WHERE family_id=? ORDER BY id", (family.id,)).fetchall():
+        reason = db.kv_get(conn, blocked_key(int(r["id"])))
+        if reason:
+            out.append(BLOCKED_CHAPTER_NOTE.format(title=flat(str(r["title"])), reason=flat(reason).rstrip(".")))
+    reason = db.kv_get(conn, book_blocked_key(family.id))
+    if reason:
+        out.append(BLOCKED_BOOK_NOTE.format(reason=flat(reason).rstrip(".")))
+    return out
+
+
+def family_notes(conn: sqlite3.Connection, family: Family) -> list[str]:
+    """Everything Ibid has to tell this family, and only this family, each once."""
+    notes = [
+        *_unused_notes(conn, family),
+        *denied_notes(conn, family),
+        *paused_notes(conn, family),
+        *_parked_notes(conn, family),
+        *_blocked_notes(conn, family),
+    ]
+    return list(dict.fromkeys(notes))
 
 
 def _claimed_elsewhere(conn: sqlite3.Connection, family: Family, phone: str) -> bool:
@@ -491,6 +573,7 @@ async def _sync_questions(ctx: Ctx, family: Family, folder: FamilyFolder, report
             report.questions_withdrawn += _withdraw_questions(conn, narrators, lines)
         report.changed_files.append(name)
         report.unparsed_lines.extend(f"{name}: {line}" for line in unparsed)
+        _remember_unused(conn, family, name, unparsed)
     marks, marked, gone = _marks(ctx, narrators, lines, pending)
     text = familyfile.mark_asked(got.text, marks)
     if text != got.text and item.etag:
@@ -531,7 +614,7 @@ async def _sync_reviews(ctx: Ctx, family: Family, folder: FamilyFolder, report: 
         report.reviews_resolved += await reviews.apply_answers(ctx, family, answers, shown)
         _track(ctx, path, item.id, item.etag, got.sha1, got.text)
         current = got.sha1
-    desired = familyfile.render_review(reviews.open_reviews(conn, family))
+    desired = familyfile.render_review(reviews.open_reviews(conn, family), family_notes(conn, family))
     data = desired.encode("utf-8")
     if _sha1(data) == current or not item.etag:
         return

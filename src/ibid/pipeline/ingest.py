@@ -35,6 +35,9 @@ from ibid.pipeline import claims, memory, privacy, retell, route, segment, verif
 from ibid.pipeline.memory import Candidate
 from ibid.pipeline.rows import (
     denied_key,
+    parked_for_key,
+    parked_key,
+    unparked_key,
     guestbook_id,
     household_id,
     is_guestbook,
@@ -59,6 +62,7 @@ log = logging.getLogger(__name__)
 INGESTING = "ingesting"
 INGESTED = "ingested"
 PARKED = "parked"
+UNPARKED = "unparked"
 NOT_READY = frozenset({"initiated", "in-progress", "processing"})
 FINISHED = frozenset({"done", "failed"})
 SIMULATED_PREFIX = "sim:"
@@ -87,16 +91,40 @@ UNVERIFIED_NOTE = "the caller's number is not verified: no narrator has confirme
 _SAFE_ID = re.compile(r"^[A-Za-z0-9_-]{1,128}$")
 
 
+def is_safe_id(value: str) -> bool:
+    """A conversation id Ibid will use in a file name and an API path."""
+    return bool(_SAFE_ID.match(value))
+
+
 class ConversationNotReady(Exception):
     pass
 
 
 class CallParked(Exception):
-    """The caller could belong to more than one family; nobody's archive gets the call."""
+    """Ibid cannot tell whose the call is; nobody's archive gets it until the operator files it. family_id and
+    narrator_id say whose it may be (for the family's note and the operator), when Ibid knows."""
+
+    def __init__(
+        self, reason: str, kind: str = "other", family_id: int | None = None, narrator_id: int | None = None
+    ) -> None:
+        super().__init__(reason)
+        self.kind = kind
+        self.family_id = family_id
+        self.narrator_id = narrator_id
 
 
-def parked_key(conv_id: str) -> str:
-    return f"call.parked:{conv_id}"
+def _record_park(
+    conn: sqlite3.Connection, conv_id: str, reason: str, kind: str, family_id: int | None, narrator_id: int | None
+) -> None:
+    db.kv_set(conn, parked_key(conv_id), reason)
+    db.kv_set(
+        conn, parked_for_key(conv_id), json.dumps({"kind": kind, "family_id": family_id, "narrator_id": narrator_id})
+    )
+
+
+def _family_of(conn: sqlite3.Connection, narrator_id: int) -> int | None:
+    row = conn.execute("SELECT family_id FROM narrators WHERE id=?", (narrator_id,)).fetchone()
+    return None if row is None else int(row[0])
 
 
 def _units_key(call_id: int) -> str:
@@ -153,9 +181,11 @@ def _resolve_narrator(conn: sqlite3.Connection, conv: Conversation, key: str, st
     token = conv.dynamic_vars.get(CALL_TOKEN_VAR)
     signed = calltoken.read(key, token) if isinstance(token, str) else None
     if signed is not None:
+        family_id = _family_of(conn, signed.narrator_id)
         if started >= signed.expires:
-            raise CallParked("expired token")
-        if conn.execute("SELECT 1 FROM narrators WHERE id=?", (signed.narrator_id,)).fetchone() is None:
+            known = signed.narrator_id if family_id is not None else None
+            raise CallParked("expired token", "expired", family_id, known)
+        if family_id is None:
             raise CallParked("token names an unknown narrator")
         return signed.narrator_id
     if token is not None and not (isinstance(token, str) and calltoken.read_guest(key, token)):
@@ -164,7 +194,7 @@ def _resolve_narrator(conn: sqlite3.Connection, conv: Conversation, key: str, st
     if match.kind == "families":
         raise CallParked(f"the caller's number belongs to narrators in {match.families} families")
     if match.kind == "unverified":
-        raise CallParked(UNVERIFIED_NOTE)
+        raise CallParked(UNVERIFIED_NOTE, "unverified", match.family_id)
     if match.kind == "narrator" and match.narrator_id is not None:
         return match.narrator_id
     if match.kind == "shared" and match.family_id is not None:
@@ -203,19 +233,24 @@ def _open_call(
     existing: sqlite3.Row | None,
     transcript_path: str,
     audio_path: str | None,
+    chosen: int | None = None,
 ) -> tuple[int, bool]:
-    """The call row, and whether the call was parked instead of being given to a narrator."""
+    """The call row, and whether the call was parked instead of being given to a narrator. chosen: the
+    narrator the operator filed a parked call under."""
     conn = ctx.conn
     key = calltoken.derive_key(ctx.secrets.init)
     started = _call_time(ctx, conv)
     with transaction(conn):
-        if existing is not None and existing["narrator_id"] is not None:
+        if chosen is not None:
+            load_narrator(conn, chosen)
+            narrator_id = chosen
+        elif existing is not None and existing["narrator_id"] is not None:
             narrator_id = int(existing["narrator_id"])
         else:
             try:
                 narrator_id = _resolve_narrator(conn, conv, key, started)
             except CallParked as exc:
-                db.kv_set(conn, parked_key(conv_id), str(exc))
+                _record_park(conn, conv_id, str(exc), exc.kind, exc.family_id, exc.narrator_id)
                 return _park(conn, conv_id, conv, existing, transcript_path, audio_path), True
         if existing is None:
             cur = conn.execute(
@@ -355,9 +390,9 @@ async def _identity_ps(
 
 
 def _deny(ctx: Ctx, conv_id: str, call_id: int, narrator: Narrator, caller: str, decisions: list[int]) -> None:
-    """A wrong number: stop using it, park the call (its transcript and audio stay on disk for the operator
-    and are never ingested), un-mark questions the brain thought it asked, and leave the family a note
-    (shown in the next Box sync report)."""
+    """A wrong number: stop using it, park the call (its transcript and audio stay on disk for the operator,
+    who can file it under a narrator; it is never ingested otherwise), un-mark questions the brain thought it
+    asked, and leave the family a note (under "Notes from Ibid" in review.md from the next Box sync)."""
     conn = ctx.conn
     with transaction(conn):
         if phone_key(narrator.phone_e164) == phone_key(caller):
@@ -366,7 +401,7 @@ def _deny(ctx: Ctx, conv_id: str, call_id: int, narrator: Narrator, caller: str,
         conn.execute("UPDATE questions SET asked_call_id=NULL WHERE asked_call_id=?", (call_id,))
         conn.execute("UPDATE calls SET narrator_id=NULL, status=? WHERE id=?", (PARKED, call_id))
         conn.executemany("UPDATE decisions SET action='hold' WHERE id=?", [(d,) for d in decisions])
-        db.kv_set(conn, parked_key(conv_id), DENIED_NOTE)
+        _record_park(conn, conv_id, DENIED_NOTE, "denied", narrator.family_id, narrator.id)
 
 
 def _load_json(conn: sqlite3.Connection, key: str) -> dict[str, Any]:
@@ -475,13 +510,24 @@ def _drop_orphan_reviews(conn: sqlite3.Connection, call_id: int) -> None:
     )
 
 
-async def ingest_conversation(ctx: Ctx, conv_id: str) -> int:
+def _chosen(conn: sqlite3.Connection, conv_id: str, narrator_id: int | None) -> int | None:
+    """The narrator the operator filed this call under (the job's own, else the one recorded at un-park)."""
+    if narrator_id is not None:
+        return narrator_id
+    raw = db.kv_get(conn, unparked_key(conv_id))
+    return int(raw) if raw is not None and raw.isdigit() else None
+
+
+async def ingest_conversation(ctx: Ctx, conv_id: str, narrator_id: int | None = None) -> int:
+    """Ingest one ElevenLabs conversation. narrator_id: the narrator the operator filed a parked call under
+    (POST /api/admin/calls/<id>/unpark); such a call skips caller identification and the identity check."""
     if not _SAFE_ID.match(conv_id):
         raise ValueError(f"refusing unsafe conversation id {conv_id!r}")
     conn = ctx.conn
     row = conn.execute("SELECT * FROM calls WHERE el_conversation_id=?", (conv_id,)).fetchone()
     if row is not None and row["status"] in (INGESTED, PARKED):
         return int(row["id"])
+    chosen = _chosen(conn, conv_id, narrator_id)
     resuming = row is not None and row["status"] == INGESTING
     units = _saved_units(conn, int(row["id"])) if resuming else None
     if units is None:
@@ -492,11 +538,11 @@ async def ingest_conversation(ctx: Ctx, conv_id: str) -> int:
         if resuming:
             call_id = int(row["id"])
         else:
-            call_id, parked = _open_call(ctx, conv_id, conv, row, transcript_path, audio_path)
+            call_id, parked = _open_call(ctx, conv_id, conv, row, transcript_path, audio_path, chosen)
             if parked:
                 log.warning("call %s parked: %s", conv_id, db.kv_get(conn, parked_key(conv_id)))
                 return call_id
-        if await _confirm_identity(ctx, conv_id, conv, call_id):
+        if chosen is None and await _confirm_identity(ctx, conv_id, conv, call_id):
             log.warning("call %s parked: %s", conv_id, DENIED_NOTE)
             return call_id
         if not resuming:

@@ -112,6 +112,23 @@ moves a family to another Box folder. The guestbook's `family.md` is not read fo
 it), and its book is titled "The Ibid guestbook". The first wake after that queues a Box sync; chapters,
 `review.md` and `Book.pdf` appear in the folder.
 
+Notes Ibid leaves for a family (a line in `family.md` or `questions.md` it could not use, a wrong number, a
+paused narrator, a call it set aside, a chapter or book it would not overwrite) appear under "Notes from Ibid" at
+the end of that family's `review.md`. The operator's view of the same across families, plus outbound calls that
+may have rung:
+
+```
+curl $URL/api/admin/notes -H "Authorization: Bearer <admin>"
+```
+
+A call Ibid set aside (parked) can be filed under a narrator you choose; ingest then runs as for any call,
+without the caller-ID and identity checks:
+
+```
+curl -X POST $URL/api/admin/calls/<conversation id>/unpark -H "Authorization: Bearer <admin>" \
+     -H 'Content-Type: application/json' -d '{"narrator_id": <id>}'
+```
+
 ## 7b. The Halloran demo family (fictional, simulated narrators)
 
 Run on the Sprite from the repo root, after the Sprite works end to end (section 4). Stop the worker first: the

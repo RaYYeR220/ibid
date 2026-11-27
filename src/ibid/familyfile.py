@@ -34,6 +34,9 @@ _CHECKBOX = re.compile(r"^(?P<lead>\s*[-*+]\s*)\[(?P<mark>[^\]]?)\](?P<rest>.*)$
 _ASKED_SUFFIX = re.compile(r"\s*\(asked [^)]*\)\s*$", re.IGNORECASE)
 _MARKER = re.compile(r"^\s*<!--\s*ibid:review=(\d+)\s*-->\s*$")
 _TICK = re.compile(r"^\s*[-*+]?\s*\[(?P<mark>[^\]]?)\]\s*(?P<label>yes|no)\b", re.IGNORECASE)
+NOTES_HEADING = "## Notes from Ibid"
+_NOTES = re.compile(r"^\s*#{1,6}\s*notes from ibid\s*$", re.IGNORECASE)
+_MARKDOWN = re.compile(r"([\\`*_\[\]<>#|])")
 
 QUESTIONS_TEMPLATE = (
     "# Questions for the next call\n\n"
@@ -291,16 +294,37 @@ def same_prompt(shown: str, prompt: str) -> bool:
     return key(shown) == key(prompt_line(prompt))
 
 
-def render_review(items: list[tuple[int, str]]) -> str:
+def note_line(note: str) -> str:
+    """A note as one inert line: no HTML comment, no markup (a line from a family file could carry tick boxes,
+    review markers or HTML), so it can never be read back as an answer."""
+    return _MARKDOWN.sub(r"\\\1", prompt_line(note))
+
+
+def render_review(items: list[tuple[int, str]], notes: list[str] | tuple[str, ...] = ()) -> str:
+    """review.md: the open questions, then (when there are any) Ibid's notes for the family, each once.
+    Answers are read only above the notes heading."""
     blocks = [f"<!-- ibid:review={rid} -->\n{prompt_line(prompt)}\n- [ ] yes\n- [ ] no\n" for rid, prompt in items]
+    lines = [line for line in dict.fromkeys(note_line(n) for n in notes) if line]
+    if lines:
+        blocks.append(f"{NOTES_HEADING}\n\n" + "".join(f"- {line}\n" for line in lines))
     return "\n".join([REVIEW_HEADER, *blocks])
+
+
+def _answer_lines(text: str) -> list[tuple[str, str]]:
+    """(raw, visible) lines of review.md above Ibid's notes heading."""
+    out: list[tuple[str, str]] = []
+    for raw, line in zip(text.splitlines(), visible_lines(text)):
+        if _NOTES.match(line):
+            break
+        out.append((raw, line))
+    return out
 
 
 def review_prompts(text: str) -> dict[int, str]:
     """The question line shown under each review marker (the first other line before its tick boxes)."""
     out: dict[int, str] = {}
     current: int | None = None
-    for raw, line in zip(text.splitlines(), visible_lines(text)):
+    for raw, line in _answer_lines(text):
         marker = _MARKER.match(raw)
         if marker:
             current = int(marker.group(1))
@@ -314,10 +338,10 @@ def review_prompts(text: str) -> dict[int, str]:
 
 
 def parse_review(text: str) -> dict[int, Answer | None]:
-    """Answer per review block: exactly one of yes/no ticked, else None."""
+    """Answer per review block: exactly one of yes/no ticked, else None. Nothing below the notes heading counts."""
     ticks: dict[int, set[str]] = {}
     current: int | None = None
-    for raw, line in zip(text.splitlines(), visible_lines(text)):
+    for raw, line in _answer_lines(text):
         marker = _MARKER.match(raw)
         if marker:
             current = int(marker.group(1))

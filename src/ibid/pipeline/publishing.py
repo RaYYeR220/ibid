@@ -28,12 +28,16 @@ _STORY_TRAILER = re.compile(r"<!--\s*ibid:story=(\d+)")
 _STORY_PREFIX = re.compile(r"^(\d+)-")
 
 
+CHAPTER_BLOCKED_PREFIX = "chapter.blocked:"
+BOOK_BLOCKED_PREFIX = "book.blocked:"
+
+
 def blocked_key(story_id: int) -> str:
-    return f"chapter.blocked:{story_id}"
+    return f"{CHAPTER_BLOCKED_PREFIX}{story_id}"
 
 
 def book_blocked_key(family_id: int) -> str:
-    return f"book.blocked:{family_id}"
+    return f"{BOOK_BLOCKED_PREFIX}{family_id}"
 
 
 def book_key(family_id: int, name: str) -> str:

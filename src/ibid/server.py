@@ -16,7 +16,7 @@ from ibid.dbwriter import Writer
 from ibid.gateway import GatewayClient, GatewayError, LogRow, write_log
 from ibid.routes import bearer_ok
 from ibid.routes import calls as call_routes
-from ibid.routes import computer, debug, families, hooks, ledger, live, setup
+from ibid.routes import admin, computer, debug, families, hooks, ledger, live, setup
 from ibid.voice import brain
 from ibid.voice.calls import SessionLimiter
 
@@ -113,7 +113,7 @@ def create_app(ctx: Ctx | None = None) -> FastAPI:
     app.include_router(hooks.router)
     app.include_router(setup.router)
     app.include_router(call_routes.router)
-    for router in (families.router, ledger.router, computer.router, live.router, debug.router):
+    for router in (families.router, ledger.router, computer.router, live.router, debug.router, admin.router):
         app.include_router(router)
 
     @app.get("/healthz")
