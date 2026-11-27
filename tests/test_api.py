@@ -134,7 +134,7 @@ async def test_admin_sees_private_family(client: httpx.AsyncClient) -> None:
 
 async def test_family_overview_shape(client: httpx.AsyncClient) -> None:
     body = (await get(client, "/api/families/guestbook")).json()
-    assert body["family"] == {"slug": "guestbook", "name": "Guestbook", "public": True}
+    assert body["family"] == {"slug": "guestbook", "name": "Guestbook", "public": True, "label": None}
     assert body["narrators"] == [
         {"id": 5, "name": "Pat", "relation": "guest", "call_day": 6, "call_hour": 11, "tz": "America/New_York"}
     ]
@@ -407,3 +407,9 @@ async def test_anonymous_gateway_paths_are_redacted(client: httpx.AsyncClient, c
     anon = (await get(client, "/api/ledger/gateway")).json()
     assert "/v2/actor-runs/:id" in {r["path"] for r in anon}
     assert "AbCdEfGh" not in json.dumps(anon)
+
+
+async def test_public_family_api_returns_label(client: httpx.AsyncClient, ctx: Ctx) -> None:
+    label = "Fictional demo family: every person and line is invented"
+    ctx.conn.execute("UPDATE families SET label=? WHERE slug='guestbook'", (label,))
+    assert (await get(client, "/api/families/guestbook")).json()["family"]["label"] == label

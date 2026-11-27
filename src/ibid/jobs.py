@@ -72,6 +72,30 @@ def claim_next(conn: sqlite3.Connection, now: datetime | None = None) -> Job | N
     return Job(int(r[0]), str(r[1]), json.loads(r[2] or "{}"), int(r[3]))
 
 
+def due(conn: sqlite3.Connection, now: datetime | None = None) -> list[Job]:
+    """Queued jobs whose time has come, oldest first (not claimed)."""
+    rows = conn.execute(
+        "SELECT id, kind, payload_json, attempts FROM jobs WHERE status='queued' "
+        "AND (run_after IS NULL OR run_after <= ?) ORDER BY id",
+        (ts(_now(now)),),
+    ).fetchall()
+    return [Job(int(r[0]), str(r[1]), json.loads(r[2] or "{}"), int(r[3])) for r in rows]
+
+
+def claim_job(conn: sqlite3.Connection, job_id: int) -> Job | None:
+    """Claim one specific queued job (None when someone else got it first)."""
+    with transaction(conn):
+        rows = conn.execute(
+            "UPDATE jobs SET status='running', attempts=attempts+1 WHERE id=? AND status='queued' "
+            "RETURNING id, kind, payload_json, attempts",
+            (job_id,),
+        ).fetchall()
+    if not rows:
+        return None
+    r = rows[0]
+    return Job(int(r[0]), str(r[1]), json.loads(r[2] or "{}"), int(r[3]))
+
+
 def finish(conn: sqlite3.Connection, job_id: int) -> None:
     conn.execute("UPDATE jobs SET status='done', error=NULL, run_after=NULL WHERE id=?", (job_id,))
 

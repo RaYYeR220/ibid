@@ -5,6 +5,7 @@ from typing import Any
 
 import pytest
 import yaml
+from pydantic import TypeAdapter
 
 from demo import cost, personas, seed, simulate
 from demo.family import ensure_family
@@ -49,7 +50,7 @@ def test_personas_load_and_match_the_brief() -> None:
 def test_every_fact_is_tagged_and_sourced() -> None:
     for n in SHEET.narrators:
         for f in n.facts:
-            assert f.tag in ("real", "fictional") and f.row.strip() and f.text.strip()
+            assert f.tag in ("real", "fictional", "derived") and f.row.strip() and f.text.strip()
 
 
 def test_untagged_fact_is_rejected() -> None:
@@ -325,6 +326,7 @@ async def test_seed_order_box_folder_and_summary(
     assert [c[2] for c in rec.calls] == [s.started_at for s in SHEET.plan]
     family = ctx.conn.execute("SELECT * FROM families WHERE slug='hallorans'").fetchone()
     assert family["public"] == 1 and family["box_folder_id"]
+    assert family["label"] == SHEET.family.label
     assert ctx.conn.execute("SELECT COUNT(*) FROM narrators WHERE phone_e164 IS NOT NULL").fetchone()[0] == 0
     box = ctx.box
     assert box.folders[family["box_folder_id"]] == ("0", "Ibid — The Hallorans (fictional demo)")
@@ -363,17 +365,39 @@ async def test_seed_leaves_family_edited_files_alone(ctx: Ctx, folder: Path, mon
     assert ctx.box.files[item]["data"] == b"# edited by the family\n- Walt (grandfather)\n"
 
 
-async def test_seed_refuses_missing_or_unlabelled_transcripts(ctx: Ctx, folder: Path) -> None:
+async def test_seed_processes_existing_transcripts_and_refuses_none_or_unlabelled(
+    ctx: Ctx, folder: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    rec = Recorder(ctx)
+    monkeypatch.setattr(ingest, "ingest_transcript", rec)
     (folder / "03-june-met.json").unlink()
-    with pytest.raises(seed.SeedError, match="03-june-met.json"):
-        await seed.seed(ctx, SHEET, folder, say=lambda _: None)
-    write_transcripts(folder)
+    (folder / "05-gene-flood.json").unlink()
+    await seed.seed(ctx, SHEET, folder, say=lambda _: None)
+    assert [c[0] for c in rec.calls] == ["01-walt-flood", "02-walt-thanksgiving", "04-walt-flood-retold"]
+    empty = folder.parent / "empty"
+    empty.mkdir()
+    with pytest.raises(seed.SeedError, match="no transcripts"):
+        await seed.seed(ctx, SHEET, empty, say=lambda _: None)
     doc = json.loads((folder / "01-walt-flood.json").read_text("utf-8"))
     doc["simulated"] = False
     (folder / "01-walt-flood.json").write_text(json.dumps(doc), encoding="utf-8")
     with pytest.raises(seed.SeedError, match="simulated"):
         await seed.seed(ctx, SHEET, folder, say=lambda _: None)
-    assert ctx.conn.execute("SELECT COUNT(*) FROM families").fetchone()[0] == 0
+
+
+async def test_seed_skips_refs_already_ingested(ctx: Ctx, folder: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    rec = Recorder(ctx)
+    monkeypatch.setattr(ingest, "ingest_transcript", rec)
+    await seed.seed(ctx, SHEET, folder, say=lambda _: None)
+    assert len(rec.calls) == 5
+    await seed.seed(ctx, SHEET, folder, say=lambda _: None)
+    assert len(rec.calls) == 5
+
+
+async def test_seed_refuses_next_to_a_running_worker(ctx: Ctx, folder: Path) -> None:
+    ctx.conn.execute("INSERT INTO jobs(kind, status, payload_json) VALUES('poll_conversations','running','{}')")
+    with pytest.raises(seed.SeedError, match="sprite-env services stop worker"):
+        await seed.seed(ctx, SHEET, folder, say=lambda _: None)
 
 
 async def test_seed_refuses_over_budget_before_touching_anything(
@@ -448,6 +472,13 @@ async def test_seed_with_reset_reseeds_cleanly(ctx: Ctx, folder: Path, monkeypat
 # drain
 
 
+def demo_chapter_job(ctx: Ctx) -> tuple[int, int]:
+    family_id = ensure_family(ctx.conn, SHEET)[0]
+    story = ctx.conn.execute("INSERT INTO stories(family_id, title) VALUES(?, 'The flood')", (family_id,)).lastrowid
+    jobs.enqueue(ctx.conn, jobs.CHAPTER, {"story_id": story}, dedupe_key=f"chapter:{story}")
+    return family_id, int(story or 0)
+
+
 async def test_drain_runs_the_queue_and_waits_out_a_retry(ctx: Ctx, clock: FakeClock, monkeypatch: pytest.MonkeyPatch) -> None:
     attempts: list[int] = []
 
@@ -457,14 +488,14 @@ async def test_drain_runs_the_queue_and_waits_out_a_retry(ctx: Ctx, clock: FakeC
             raise RuntimeError("try again")
 
     monkeypatch.setitem(seed.worker.HANDLERS, jobs.CHAPTER, flaky)
-    jobs.enqueue(ctx.conn, jobs.CHAPTER, {"story_id": 1})
+    family_id, _ = demo_chapter_job(ctx)
     now = [0.0]
 
     async def sleep(s: float) -> None:
         now[0] += s
         clock.advance(s * 60)  # the 30 s backoff passes in one poll
 
-    assert await seed.drain(ctx, 900, lambda: now[0], sleep)
+    assert await seed.drain(ctx, family_id, 900, lambda: now[0], sleep)
     assert len(attempts) == 2
     assert ctx.conn.execute("SELECT status FROM jobs").fetchone()[0] == "done"
 
@@ -474,13 +505,44 @@ async def test_drain_stops_at_the_cap(ctx: Ctx, clock: FakeClock, monkeypatch: p
         raise RuntimeError("never")
 
     monkeypatch.setitem(seed.worker.HANDLERS, jobs.CHAPTER, always)
-    jobs.enqueue(ctx.conn, jobs.CHAPTER, {"story_id": 1})
+    family_id, _ = demo_chapter_job(ctx)
     now = [0.0]
 
     async def sleep(s: float) -> None:
         now[0] += s
 
-    assert await seed.drain(ctx, 20, lambda: now[0], sleep) is False
+    assert await seed.drain(ctx, family_id, 20, lambda: now[0], sleep) is False
+
+
+async def test_drain_never_runs_other_family_jobs(ctx: Ctx, monkeypatch: pytest.MonkeyPatch) -> None:
+    other_family(ctx.conn)
+    ran: list[tuple[str, dict[str, Any]]] = []
+
+    async def record(ctx: Ctx, payload: dict[str, Any]) -> None:
+        ran.append(("job", payload))
+
+    for kind in (jobs.CHAPTER, jobs.RESEARCH, jobs.BOXSYNC, jobs.BOOK):
+        monkeypatch.setitem(seed.worker.HANDLERS, kind, record)
+    jobs.enqueue(ctx.conn, jobs.RESEARCH, {"claim_id": 100}, dedupe_key="research:100")
+    jobs.enqueue(ctx.conn, jobs.BOXSYNC, {"family_id": 50}, dedupe_key="boxsync:50")
+    jobs.enqueue(ctx.conn, jobs.BOOK, {"family_id": 50}, dedupe_key="book:50")
+    jobs.enqueue(ctx.conn, jobs.POLL, {})  # no family at all
+    family_id, story = demo_chapter_job(ctx)
+
+    assert await seed.drain(ctx, family_id, 60)
+
+    assert ran == [("job", {"story_id": story})]
+    left = ctx.conn.execute("SELECT kind, status FROM jobs WHERE status!='done' ORDER BY id").fetchall()
+    assert [tuple(r) for r in left] == [("chapter", "queued"), ("research", "queued"), ("boxsync", "queued"), ("book", "queued"), ("poll_conversations", "queued")]
+
+
+async def test_summary_counts_demo_family_only(ctx: Ctx, folder: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    other_family(ctx.conn)
+    ctx.conn.execute("INSERT INTO jobs(kind, status, payload_json) VALUES('chapter','failed','{\"story_id\": 80}')")
+    monkeypatch.setattr(ingest, "ingest_transcript", Recorder(ctx))
+    summary = await seed.seed(ctx, SHEET, folder, say=lambda _: None)
+    assert (summary.stories, summary.jobs_failed, summary.jobs_waiting) == (5, 0, 0)
+    assert summary.footnotes == {"supports": 5}  # not 6: the other family's footnote is not counted
 
 
 def test_family_md_parses_with_no_phones() -> None:
@@ -491,3 +553,162 @@ def test_family_md_parses_with_no_phones() -> None:
         ("Walt", "grandfather", None), ("June", "grandmother", None), ("Gene", "Walt's brother", None),
     ]
     assert parsed.unparsed == []
+
+
+# persona hygiene (fix round)
+
+
+def test_persona_prompt_has_no_fictional_word() -> None:
+    for n in SHEET.narrators:
+        for topic in n.topics:
+            low = personas.system_prompt(SHEET, n, topic).lower()
+            for word in ("fictional", "demo", "simulat"):
+                assert word not in low
+            assert "Your memories (notes, not lines to read):" in personas.system_prompt(SHEET, n, topic)
+
+
+def test_persona_facts_first_person() -> None:
+    for n in SHEET.narrators:
+        for f in n.facts:
+            if not f.tell:
+                continue
+            assert not f.text.startswith((f"{n.name} ", "He ", "She ", "His ", "Her ", "They "))
+            assert "remembers" not in f.text and "He will tell" not in f.text
+    bad = raw_doc()
+    bad["narrators"][0]["facts"][1]["text"] = "Walt remembers the store."
+    assert any("first person" in p for p in check(bad))
+
+
+def test_persona_sheet_sticks_to_the_pack() -> None:
+    raw = personas.PERSONA_FILE.read_text(encoding="utf-8")
+    assert "Poconos" not in raw and "held both boys" not in raw
+    gene = SHEET.narrator("gene")
+    assert any(f.tag == "derived" and "1946" in f.text for f in gene.facts)
+    june = " ".join(f.text for f in SHEET.narrator("june").facts)
+    assert "day of the picnic" not in june and "yellow dress" in june
+
+
+# run: interleave
+
+
+class RunOllama(Scripted):
+    """Persona and brain lines by role; the splitter returns one unit per conversation; claims and follow-ups are empty."""
+
+    def __init__(self, events: list[str]) -> None:
+        super().__init__([], [])
+        self.events = events
+        self.systems: list[str] = []
+        self.n = 0
+
+    async def chat(self, messages: list[dict[str, Any]], model: str) -> str:
+        assert "Your memories" in messages[0]["content"]
+        self.events.append("persona")
+        self.n += 1
+        return f"{FLOOD_WORDS} Number {self.n}."
+
+    async def stream_chat(self, messages: list[dict[str, Any]], model: str, tools: Any = None) -> Any:
+        self.systems.append(" ".join(m["content"] for m in messages if m["role"] == "system"))
+        yield content_chunk("Tell me more about that.")
+
+    async def chat_json(self, messages: list[dict[str, Any]], model: str, schema: Any) -> Any:
+        name = str(schema)
+        if "StoryUnitOut" in name:
+            unit = [{"title": "The '55 flood", "text": "x", "start_s": 0.0, "end_s": 10000.0}]
+            return TypeAdapter(schema).validate_python(unit)
+        if "FollowUps" in name:
+            raise LLMFormatError("none", "")
+        return TypeAdapter(schema).validate_python([])
+
+
+def run_setup(ctx: Ctx, monkeypatch: pytest.MonkeyPatch) -> list[str]:
+    from ibid.providers.pinecone import Hit
+
+    events: list[str] = []
+    ctx.ollama = RunOllama(events)  # type: ignore[assignment]
+    ctx.jev.answers.update({"privacy": 0.1, "retell_": 0.1, "wrap_up": 0.1, "next_question": ("stay", 0.9)})
+    ctx.pinecone.by_ns = {"hallorans": [Hit("telling-1", 0.9, {"story_id": 1})]}
+    real = ingest.ingest_transcript
+
+    async def spy(*args: Any, **kwargs: Any) -> int:
+        events.append("ingest")
+        return await real(*args, **kwargs)
+
+    monkeypatch.setattr(ingest, "ingest_transcript", spy)
+
+    async def chapter(ctx: Ctx, payload: dict[str, Any]) -> None:
+        events.append("drain")
+
+    for kind in (jobs.CHAPTER, jobs.RESEARCH, jobs.BOOK):
+        monkeypatch.setitem(seed.worker.HANDLERS, kind, chapter)
+    return events
+
+
+def collapse(events: list[str]) -> list[str]:
+    out: list[str] = []
+    for e in events:
+        if not out or out[-1] != e:
+            out.append(e)
+    return out
+
+
+async def test_run_interleaves_simulate_ingest_drain(ctx: Ctx, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from demo import run as demo_run
+
+    events = run_setup(ctx, monkeypatch)
+    folder = tmp_path / "t"
+    summary = await demo_run.run(ctx, SHEET, folder, turns=2, say=lambda _: None)
+
+    assert collapse(events)[:9] == ["persona", "ingest", "drain", "persona", "ingest", "drain", "persona", "ingest", "drain"]
+    assert collapse(events).count("ingest") == 5
+    assert sorted(p.name for p in folder.iterdir()) == sorted(s.file for s in SHEET.plan)
+    assert summary.drained
+    systems = ctx.ollama.systems  # type: ignore[attr-defined]
+    # conversation 1 (first brain call) knows nothing; conversation 4's brain recalls conversation 1's story
+    assert "The '55 flood" not in systems[0]
+    fourth = systems[3]  # one brain reply per conversation after the first narrator line (turns=2)
+    assert "The '55 flood" in fourth
+
+
+async def test_run_skips_done_refs(ctx: Ctx, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from demo import run as demo_run
+
+    events = run_setup(ctx, monkeypatch)
+    await demo_run.run(ctx, SHEET, tmp_path / "t", only=1, turns=2, say=lambda _: None)
+    assert events.count("ingest") == 1
+    personas_before = events.count("persona")
+    await demo_run.run(ctx, SHEET, tmp_path / "t", only=1, turns=2, say=lambda _: None)
+    assert events.count("ingest") == 1 and events.count("persona") == personas_before
+    await demo_run.run(ctx, SHEET, tmp_path / "t", turns=2, say=lambda _: None)
+    assert events.count("ingest") == 5  # conversation 1 was not redone
+    assert ctx.conn.execute("SELECT COUNT(*) FROM calls WHERE el_conversation_id LIKE 'sim:%'").fetchone()[0] == 5
+
+
+async def test_run_reuses_a_saved_transcript_instead_of_paying_again(
+    ctx: Ctx, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from demo import run as demo_run
+
+    events = run_setup(ctx, monkeypatch)
+    write_transcripts(tmp_path / "t")
+    await demo_run.run(ctx, SHEET, tmp_path / "t", only=2, turns=2, say=lambda _: None)
+    assert "persona" not in events and events.count("ingest") == 1
+
+
+async def test_question_queued_before_first_call(ctx: Ctx, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from demo import run as demo_run
+
+    seen: list[list[tuple[Any, ...]]] = []
+
+    async def fake_simulate(ctx: Ctx, sheet: Any, narrator: str, topic: str, turns: int, started_at: str) -> dict[str, Any]:
+        rows = ctx.conn.execute(
+            "SELECT n.name, q.text, q.source FROM questions q JOIN narrators n ON n.id=q.narrator_id"
+        ).fetchall()
+        seen.append([tuple(r) for r in rows])
+        return json.loads((FIXTURE / "x.json").read_text("utf-8"))
+
+    write_transcripts(FIXTURE := tmp_path / "fx")
+    (FIXTURE / "x.json").write_text((FIXTURE / "01-walt-flood.json").read_text("utf-8"), encoding="utf-8")
+    run_setup(ctx, monkeypatch)
+    ctx.ollama.queue()  # nothing: the simulator is faked
+    await demo_run.run(ctx, SHEET, tmp_path / "out", only=1, simulate_fn=fake_simulate, say=lambda _: None)
+    assert seen == [[("Walt", "Ask about the first car he owned", "family")]]

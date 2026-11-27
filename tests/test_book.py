@@ -66,3 +66,25 @@ def test_held_chapter_absent_from_compiled_source(monkeypatch: pytest.MonkeyPatc
     book.build("Fox", [CH, placeholder])
     assert "The Flood" in seen[0]
     assert "Secret Title" not in seen[0] and "held for family review" not in seen[0]
+
+
+def test_book_title_page_prints_label(monkeypatch: pytest.MonkeyPatch) -> None:
+    label = "Fictional demo family: every person and line is invented"
+    seen: list[tuple[str, str]] = []
+
+    def fake_compile(path: str) -> bytes:
+        root = path.rsplit("main.typ", 1)[0]
+        seen.append((open(path, encoding="utf-8").read(), open(root + "template.typ", encoding="utf-8").read()))
+        return b"%PDF-fake"
+
+    monkeypatch.setattr(book.typst, "compile", fake_compile)
+    book.build("Halloran", [CH], None, label)
+    main, template = seen[0]
+    assert f'label: "{label}"' in main
+    assert "#label" in template  # printed on the title page
+    book.build("Fox", [CH])
+    assert "label: none" in seen[1][0]
+
+
+def test_book_with_label_compiles() -> None:
+    assert book.build("Halloran", [CH], None, 'Fictional "demo" #1 $5').startswith(b"%PDF")

@@ -190,6 +190,7 @@ ADDED_COLUMNS: dict[str, dict[str, str]] = {
         "telling_b": "INTEGER REFERENCES tellings(id)",
     },
     "claims": {"error": "TEXT"},
+    "families": {"label": "TEXT"},
     "details": {"source": "TEXT NOT NULL DEFAULT 'agent' CHECK (source IN ('agent','family'))"},
     "jobs": {"dedupe_key": "TEXT"},
     "narrators": {"phone_verified_at": "TEXT"},

@@ -109,7 +109,9 @@ def chapter_to_typst(md: str) -> str:
     return "\n\n".join(blocks)
 
 
-def build(family_name: str, chapters: list[str], clippings: dict[str, bytes] | None = None) -> bytes:
+def build(
+    family_name: str, chapters: list[str], clippings: dict[str, bytes] | None = None, label: str | None = None
+) -> bytes:
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp)
         (root / "template.typ").write_text(TEMPLATE.read_text(encoding="utf-8"), encoding="utf-8")
@@ -118,7 +120,7 @@ def build(family_name: str, chapters: list[str], clippings: dict[str, bytes] | N
         body = "\n\n".join(chapter_to_typst(c) for c in chapters)
         main = (
             '#import "template.typ": ibid-book\n'
-            f"#show: ibid-book.with({_string(family_name)})\n\n{body}\n"
+            f"#show: ibid-book.with({_string(family_name)}, label: {_string(label) if label else 'none'})\n\n{body}\n"
         )
         src = root / "main.typ"
         src.write_text(main, encoding="utf-8")

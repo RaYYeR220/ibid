@@ -332,7 +332,9 @@ async def book(ctx: Ctx, family_id: int) -> None:
             chapters.append(text)
     if not chapters and tracked is None:
         return
-    pdf = await asyncio.to_thread(typeset.build, family.name, chapters)
+    pdf = await asyncio.to_thread(
+        typeset.build, family.name, chapters, **({"label": family.label} if family.label else {})
+    )
     try:
         await _put_file(ctx, family, BOOK_NAME, pdf)
     except HumanEditPending:

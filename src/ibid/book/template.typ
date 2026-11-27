@@ -1,4 +1,4 @@
-#let ibid-book(family, body) = {
+#let ibid-book(family, body, label: none) = {
   set document(title: "The " + family + " family: stories")
   set page(
     paper: "a5",
@@ -26,6 +26,10 @@
       #text(size: 28pt, weight: "bold")[The #family family \u{2014} stories]
       #v(6mm)
       #text(size: 14pt, style: "italic")[Told to Ibid]
+      #if label != none [
+        #v(10mm)
+        #text(size: 10pt)[#label]
+      ]
     ]
   ]
   page(numbering: none)[

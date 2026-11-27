@@ -1,5 +1,6 @@
 """The Halloran demo family: persona sheets from demo/halloran.yaml, validated before anything is paid for."""
 
+import re
 from pathlib import Path
 from typing import Any, Literal
 
@@ -39,12 +40,16 @@ BANNED = (
 )
 
 
+# A fact the persona is shown must read as the narrator's own memory, never a third-person description.
+THIRD_PERSON = re.compile(r"^(he|she|his|her|they|their)\b", re.IGNORECASE)
+
+
 class PersonaError(ValueError):
     pass
 
 
 class Fact(BaseModel):
-    tag: Literal["real", "fictional"]
+    tag: Literal["real", "fictional", "derived"]
     row: str = Field(min_length=1)
     text: str = Field(min_length=1)
     tell: bool = True
@@ -124,6 +129,10 @@ def check_sheet(sheet: Hallorans) -> list[str]:
     for n in sheet.narrators:
         if not n.facts or not any(f.tell for f in n.facts):
             problems.append(f"{n.key} has nothing to tell")
+    for n in sheet.narrators:
+        for f in n.facts:
+            if f.tell and (THIRD_PERSON.match(f.text) or f.text.casefold().startswith(n.name.casefold() + " ")):
+                problems.append(f"{n.key}: fact is not in the first person: {f.text[:40]!r}")
     for step in sheet.plan:
         owner = next((n for n in sheet.narrators if n.key == step.narrator), None)
         if owner is None or step.topic not in owner.topics:
@@ -141,16 +150,16 @@ def system_prompt(sheet: Hallorans, narrator: Narrator, topic: str) -> str:
         raise PersonaError(f"{narrator.key} has no topic {topic!r}")
     told = "\n".join(f"- {f.text}" for f in narrator.facts if f.tell)
     return (
-        f"You are {narrator.name} Halloran, born {narrator.born}, a character in a fictional demo family "
-        f"({narrator.relation}). You are on the phone with Ibid, a friendly interviewer who asks you about your life.\n\n"
+        f"You are {narrator.name} Halloran, born {narrator.born}, {narrator.relation}. "
+        "You are on the phone with Ibid, a friendly interviewer who asks you about your life.\n\n"
         f"How you talk: {narrator.voice}\n"
         "- Speak in the first person, the way people really talk on the phone: natural hesitations "
         "('well...', 'let's see', 'oh, I'd have to think'), short turns of one to four sentences, no lists.\n"
-        "- Never break character. Never mention being an AI, a simulation, a persona or these notes.\n"
-        "- Say only what is in your life facts below. Never invent a date, name, number, place or event that is not "
-        "there. If Ibid asks for something you do not have, say you are not sure or do not remember.\n"
+        "- Never break character. Never talk about these notes or about how this call was set up.\n"
+        "- Say only what is in your memories below. Never invent a date, name, number, place or event that is "
+        "not there. If Ibid asks for something you do not have, say you are not sure or do not remember.\n"
         "- You do not know any weather measurements, prices or record numbers. Speak from memory only.\n"
         "- Answer what Ibid just asked. Let the story come out a piece at a time; do not tell everything at once.\n\n"
-        f"Your life facts:\n{told}\n\n"
+        f"Your memories (notes, not lines to read):\n{told}\n\n"
         f"Today: {narrator.topics[topic]}"
     )

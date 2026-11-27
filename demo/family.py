@@ -22,15 +22,15 @@ def ensure_family(conn: sqlite3.Connection, sheet: Hallorans) -> tuple[int, dict
         row = conn.execute("SELECT id FROM families WHERE slug=?", (spec.slug,)).fetchone()
         if row is None:
             cur = conn.execute(
-                "INSERT INTO families(slug, name, pinecone_ns, public) VALUES(?,?,?,?)",
-                (spec.slug, spec.name, ns, int(spec.public)),
+                "INSERT INTO families(slug, name, pinecone_ns, public, label) VALUES(?,?,?,?,?)",
+                (spec.slug, spec.name, ns, int(spec.public), spec.label),
             )
             family_id = int(cur.lastrowid or 0)
         else:
             family_id = int(row["id"])
             conn.execute(
-                "UPDATE families SET name=?, pinecone_ns=?, public=? WHERE id=?",
-                (spec.name, ns, int(spec.public), family_id),
+                "UPDATE families SET name=?, pinecone_ns=?, public=?, label=? WHERE id=?",
+                (spec.name, ns, int(spec.public), spec.label, family_id),
             )
         ids: dict[str, int] = {}
         for n in sheet.narrators:

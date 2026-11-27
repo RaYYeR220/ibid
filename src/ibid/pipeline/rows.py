@@ -21,7 +21,7 @@ def _known(cls: type, row: sqlite3.Row) -> dict[str, Any]:
 
 def load_family(conn: sqlite3.Connection, family_id: int) -> Family:
     r = _row(conn, "families", family_id)
-    return Family(r["id"], r["slug"], r["name"], r["box_folder_id"], r["pinecone_ns"], bool(r["public"]))
+    return Family(r["id"], r["slug"], r["name"], r["box_folder_id"], r["pinecone_ns"], bool(r["public"]), r["label"])
 
 
 def load_narrator(conn: sqlite3.Connection, narrator_id: int) -> Narrator:

@@ -344,3 +344,20 @@ async def test_family_corrections_not_rendered_as_told_again(ctx: Ctx, halloran:
     await publishing.chapter(ctx, 10)
     md = files_in(ctx.box, CHAPTERS_FOLDER)["010-the-55-flood.md"]["data"].decode()
     assert "### Told again\n\n- The Henry house floated." in md and "July" not in md
+
+
+async def test_book_passes_the_family_label_to_the_title_page(
+    ctx: Ctx, halloran: dict[str, int], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    labels: list[str | None] = []
+
+    def build(name: str, chapters: list[str], clippings: object = None, label: str | None = None) -> bytes:
+        labels.append(label)
+        return b"%PDF"
+
+    monkeypatch.setattr(publishing.typeset, "build", build)
+    folder = await ctx.box.ensure_folder(FakeBox.ROOT, CHAPTERS_FOLDER)
+    await ctx.box.upload(folder, "Recipes.md", b"# Recipes\n\nsecond")
+    ctx.conn.execute("UPDATE families SET label='Fictional demo family' WHERE id=1")
+    await publishing.book(ctx, 1)
+    assert labels == ["Fictional demo family"]

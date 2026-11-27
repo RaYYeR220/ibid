@@ -10,6 +10,7 @@ class Family:
     box_folder_id: str | None = None
     pinecone_ns: str | None = None
     public: bool = False
+    label: str | None = None
 
 
 @dataclass

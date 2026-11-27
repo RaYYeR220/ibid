@@ -5,8 +5,8 @@ import os
 DEFAULT_MAX_USD = 1.50
 ENV_VAR = "IBID_DEMO_MAX_USD"
 SIM_TURN_USD = 0.01  # one persona reply plus one brain reply (with recall and steering)
-INGEST_USD = 0.12  # split, retell, claims, privacy, two-versions per transcript
-DRAIN_USD = 0.10  # research, chapter and book work that follows each transcript
+INGEST_USD = 0.08  # split, retell, claims, privacy, two-versions per transcript
+DRAIN_USD = 0.08  # research, chapter and book work that follows each transcript
 
 
 class OverBudget(SystemExit):

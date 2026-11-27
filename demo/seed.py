@@ -2,9 +2,11 @@
 
     uv run python -m demo.seed [--reset]
 
-Creates or updates the public demo family and its narrators (no phones), makes the Box folder and its
-family.md / questions.md, ingests the five simulated transcripts in demo/transcripts/ in plan order, then runs
-the job queue in this process (research, chapters, book) until it is empty or the time cap is hit.
+For re-ingesting transcripts already saved in demo/transcripts/ (demo.run is the normal way to build the demo:
+it simulates and ingests the conversations one at a time). Creates or updates the public demo family and its
+narrators (no phones), makes the Box folder and its family.md / questions.md, ingests the saved transcripts in
+plan order (skipping any already ingested), then runs the demo family's own jobs in this process (research,
+chapters, book) until none are left or the time cap is hit. Other families' jobs are never touched.
 --reset first deletes only the demo family's database rows; Box files are never touched (the connector cannot
 delete them, so they are reused through new versions).
 """
@@ -80,23 +82,47 @@ class Summary:
 # transcripts
 
 
-def load_transcripts(sheet: Hallorans, folder: Path) -> list[tuple[personas.PlanStep, str, list[Turn], str]]:
-    """(plan step, ref, turns, started_at) per plan step, in plan order. Every file must be labelled simulated."""
-    missing = [s.file for s in sheet.plan if not (folder / s.file).is_file()]
-    if missing:
-        raise SeedError(
-            f"missing transcripts in {folder}: {', '.join(missing)}; run demo.simulate for each plan step first"
-        )
-    out = []
-    for step in sheet.plan:
-        doc: Any = json.loads((folder / step.file).read_text(encoding="utf-8"))
-        if not isinstance(doc, dict) or doc.get("simulated") is not True:
-            raise SeedError(f"{step.file} is not labelled simulated")
-        turns = [Turn(str(t["role"]), str(t["text"]), float(t["t_s"])) for t in doc["transcript"]]
-        if not turns or any(t.role not in ROLES for t in turns):
-            raise SeedError(f"{step.file} has no usable transcript")
-        out.append((step, Path(step.file).stem, turns, str(doc.get("started_at") or step.started_at)))
+@dataclass(frozen=True)
+class Saved:
+    step: personas.PlanStep
+    ref: str
+    turns: list[Turn]
+    started_at: str
+
+
+def read_transcript(path: Path, step: personas.PlanStep) -> Saved:
+    doc: Any = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(doc, dict) or doc.get("simulated") is not True:
+        raise SeedError(f"{step.file} is not labelled simulated")
+    turns = [Turn(str(t["role"]), str(t["text"]), float(t["t_s"])) for t in doc["transcript"]]
+    if not turns or any(t.role not in ROLES for t in turns):
+        raise SeedError(f"{step.file} has no usable transcript")
+    return Saved(step, Path(step.file).stem, turns, str(doc.get("started_at") or step.started_at))
+
+
+def load_transcripts(sheet: Hallorans, folder: Path) -> list[Saved]:
+    """The saved transcripts that exist, in plan order. Every file must be labelled simulated."""
+    out = [read_transcript(folder / s.file, s) for s in sheet.plan if (folder / s.file).is_file()]
+    if not out:
+        raise SeedError(f"no transcripts in {folder}; run demo.run (or demo.simulate) first")
     return out
+
+
+def is_ingested(conn: sqlite3.Connection, ref: str) -> bool:
+    row = conn.execute(
+        "SELECT status FROM calls WHERE el_conversation_id=?", (f"{ingest.SIMULATED_PREFIX}{ref}",)
+    ).fetchone()
+    return row is not None and row["status"] == ingest.INGESTED
+
+
+def ensure_idle(conn: sqlite3.Connection) -> None:
+    """Refuse to run next to a live worker: it would race this process for the same queue."""
+    busy = conn.execute("SELECT kind FROM jobs WHERE status='running' LIMIT 1").fetchone()
+    if busy is not None:
+        raise SeedError(
+            f"a worker is running a {busy['kind']} job right now. Stop it first "
+            "(`sprite-env services stop worker`), run the demo, then start it again."
+        )
 
 
 # reset
@@ -200,23 +226,38 @@ def family_md(sheet: Hallorans) -> str:
 # queue
 
 
-def _queued(conn: sqlite3.Connection) -> bool:
-    return conn.execute("SELECT 1 FROM jobs WHERE status IN ('queued','running') LIMIT 1").fetchone() is not None
+def family_jobs(conn: sqlite3.Connection, family_id: int, statuses: tuple[str, ...]) -> list[jobs.Job]:
+    marks = ",".join("?" * len(statuses))
+    rows = conn.execute(
+        f"SELECT id, kind, payload_json, attempts FROM jobs WHERE status IN ({marks}) ORDER BY id", statuses
+    ).fetchall()
+    found = [jobs.Job(int(r[0]), str(r[1]), json.loads(r[2] or "{}"), int(r[3])) for r in rows]
+    return [j for j in found if worker.job_family(conn, j.payload) == family_id]
 
 
 async def drain(
-    ctx: Ctx, cap_s: float = DRAIN_CAP_S, now: Clock = time.monotonic, sleep: Sleep = asyncio.sleep
+    ctx: Ctx,
+    family_id: int,
+    cap_s: float = DRAIN_CAP_S,
+    now: Clock = time.monotonic,
+    sleep: Sleep = asyncio.sleep,
 ) -> bool:
-    """Run queued jobs through the worker's own step until none are left or cap_s passes. A job waiting out
-    its retry backoff is waited for. True when the queue emptied."""
+    """Run the demo family's queued jobs through the worker's own run_job until none are left or cap_s
+    passes. Jobs of any other family are never claimed. A job waiting out its retry backoff is waited for.
+    True when the demo family has nothing left to do."""
+    conn = ctx.conn
     deadline = now() + cap_s
     while now() < deadline:
-        if await worker.step(ctx):
+        mine = {j.id for j in family_jobs(conn, family_id, ("queued",))}
+        ready = next((j for j in jobs.due(conn, ctx.clock()) if j.id in mine), None)
+        claimed = jobs.claim_job(conn, ready.id) if ready is not None else None
+        if claimed is not None:
+            await worker.run_job(ctx, claimed)
             continue
-        if not _queued(ctx.conn):
+        if ready is None and not mine:
             return True
         await sleep(min(RETRY_POLL_S, max(0.0, deadline - now())))
-    return not _queued(ctx.conn)
+    return not family_jobs(conn, family_id, ("queued", "running"))
 
 
 # summary
@@ -243,8 +284,8 @@ async def summarise(ctx: Ctx, family_id: int, drained: bool) -> Summary:
         (family_id,),
     ).fetchall()
     out.footnotes = {r[0]: r[1] for r in rows}
-    out.jobs_failed = conn.execute("SELECT COUNT(*) FROM jobs WHERE status='failed'").fetchone()[0]
-    out.jobs_waiting = conn.execute("SELECT COUNT(*) FROM jobs WHERE status IN ('queued','running')").fetchone()[0]
+    out.jobs_failed = len(family_jobs(conn, family_id, ("failed",)))
+    out.jobs_waiting = len(family_jobs(conn, family_id, ("queued", "running")))
     if family.box_folder_id:
         top = await ctx.box.list_folder(family.box_folder_id)
         names = [i.name for i in top if i.type == "file"]
@@ -260,6 +301,21 @@ async def summarise(ctx: Ctx, family_id: int, drained: bool) -> Summary:
 # run
 
 
+async def prepare(
+    ctx: Ctx, sheet: Hallorans, do_reset: bool = False, say: Callable[[str], None] = print
+) -> tuple[int, dict[str, int]]:
+    """Family, narrators, Box folder, family.md and the queued question: everything a call needs to exist."""
+    conn = ctx.conn
+    ensure_idle(conn)
+    family_id, ids = ensure_family(conn, sheet)
+    if do_reset:
+        reset(conn, family_id)
+        say("reset: deleted the demo family's database rows (Box files untouched)")
+        family_id, ids = ensure_family(conn, sheet)
+    await ensure_box(ctx, sheet, family_id)
+    return family_id, ids
+
+
 async def seed(
     ctx: Ctx,
     sheet: Hallorans,
@@ -272,20 +328,21 @@ async def seed(
 ) -> Summary:
     loaded = load_transcripts(sheet, transcripts)
     cost.guard(cost.seed_estimate(len(loaded)), "the demo seed")
-    conn = ctx.conn
-    family_id, ids = ensure_family(conn, sheet)
-    if do_reset:
-        reset(conn, family_id)
-        say("reset: deleted the demo family's database rows (Box files untouched)")
-        family_id, ids = ensure_family(conn, sheet)
+    ensure_idle(ctx.conn)
+    family_id = ensure_family(ctx.conn, sheet)[0]
     marker = current_family.set(family_id)
     try:
-        await ensure_box(ctx, sheet, family_id)
-        for step, ref, turns, started_at in loaded:
-            call_id = await ingest.ingest_transcript(ctx, turns, ids[step.narrator], started_at, ref)
-            say(f"ingested {step.file} as call {call_id}")
-        jobs.enqueue(conn, jobs.BOXSYNC, {"family_id": family_id}, dedupe_key=f"boxsync:{family_id}")
-        drained = await drain(ctx, cap_s, now, sleep)
+        family_id, ids = await prepare(ctx, sheet, do_reset, say)
+        for item in loaded:
+            if is_ingested(ctx.conn, item.ref):
+                say(f"skipped {item.step.file}: already ingested")
+                continue
+            call_id = await ingest.ingest_transcript(
+                ctx, item.turns, ids[item.step.narrator], item.started_at, item.ref
+            )
+            say(f"ingested {item.step.file} as call {call_id}")
+        jobs.enqueue(ctx.conn, jobs.BOXSYNC, {"family_id": family_id}, dedupe_key=f"boxsync:{family_id}")
+        drained = await drain(ctx, family_id, cap_s, now, sleep)
     finally:
         current_family.reset(marker)
     summary = await summarise(ctx, family_id, drained)

@@ -114,7 +114,7 @@ async def family(request: Request, slug: str) -> Response:
     book = conn.execute("SELECT box_id FROM box_files WHERE path=?", (book_key(fid, BOOK_NAME),)).fetchone()
     return ok(
         {
-            "family": {"slug": fam["slug"], "name": fam["name"], "public": bool(fam["public"])},
+            "family": {"slug": fam["slug"], "name": fam["name"], "public": bool(fam["public"]), "label": fam["label"]},
             "narrators": [dict(n) for n in narrators],
             "counts": {
                 "stories": counts["stories"],
