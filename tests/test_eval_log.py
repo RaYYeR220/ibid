@@ -94,13 +94,13 @@ def test_cost_cap_is_configured_cap() -> None:
 def test_preflight_rejects_junk_pilot(tmp_path: Path) -> None:
     ledger = common.Ledger.load(tmp_path / "b.json", 2.0, "x")
     pilot = tmp_path / "p.json"
-    good = {"estimated_full_run_usd": 0.5, "n": 3, "partial": False, "aborted": None, "git_sha": "abc"}
+    good = {"estimated_full_run_usd": 0.5, "n": 3, "partial": False, "aborted": None, "git_sha": "abc1234"}
     pilot.write_text(json.dumps(good), encoding="utf-8")
-    common.preflight(ledger, pilot, full_run=True, sha="abc")
-    for patch in ({"partial": True}, {"aborted": "x"}, {"n": 0}, {"git_sha": "other"}):
+    common.preflight(ledger, pilot, full_run=True, sha="abc1234")
+    for patch in ({"partial": True}, {"aborted": "x"}, {"n": 0}, {"git_sha": "fedcba9"}):
         pilot.write_text(json.dumps({**good, **patch}), encoding="utf-8")
         with pytest.raises(common.BudgetError):
-            common.preflight(ledger, pilot, full_run=True, sha="abc")
+            common.preflight(ledger, pilot, full_run=True, sha="abc1234")
 
 
 async def test_aborted_run_exit_code(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
@@ -156,3 +156,40 @@ def test_wording_and_in_sample_disclosure(tmp_path: Path) -> None:
     text = readme.read_text(encoding="utf-8")
     assert "Ibid steps failed (route, lookup or verdict)" in text and "lookups failed" not in text
     assert "in-sample" in render.NOTES
+
+
+def test_git_info_falls_back_to_ibid_version(monkeypatch: pytest.MonkeyPatch) -> None:
+    def no_git(*a: Any, **k: Any) -> Any:
+        raise FileNotFoundError("git")
+
+    monkeypatch.setattr(common.subprocess, "run", no_git)
+    monkeypatch.setenv("IBID_VERSION", "abc1234")
+    assert common.git_info() == ("abc1234", None)
+    monkeypatch.delenv("IBID_VERSION")
+    assert common.git_info() == ("unknown", None)
+
+
+def pilot_with(tmp_path: Path, sha: str) -> Path:
+    pilot = tmp_path / "p.json"
+    pilot.write_text(
+        json.dumps({"estimated_full_run_usd": 0.5, "n": 3, "partial": False, "aborted": None, "git_sha": sha}),
+        encoding="utf-8",
+    )
+    return pilot
+
+
+def test_preflight_rejects_unknown_sha(tmp_path: Path) -> None:
+    ledger = common.Ledger.load(tmp_path / "b.json", 2.0, "x")
+    for pilot_sha, current in (("unknown", "unknown"), ("", ""), ("abc1234", "unknown"), ("unknown", "abc1234")):
+        with pytest.raises(common.BudgetError):
+            common.preflight(ledger, pilot_with(tmp_path, pilot_sha), full_run=True, sha=current)
+
+
+def test_preflight_matches_short_and_full_sha(tmp_path: Path) -> None:
+    ledger = common.Ledger.load(tmp_path / "b.json", 2.0, "x")
+    full = "0123456789abcdef0123456789abcdef01234567"
+    common.preflight(ledger, pilot_with(tmp_path, full), full_run=True, sha=full[:7])
+    common.preflight(ledger, pilot_with(tmp_path, full[:9]), full_run=True, sha=full)
+    for pilot_sha, current in ((full[:6], full[:6]), (full[:7], "fedcba9" + full[7:]), ("abc1234", "abc1235")):
+        with pytest.raises(common.BudgetError):
+            common.preflight(ledger, pilot_with(tmp_path, pilot_sha), full_run=True, sha=current)

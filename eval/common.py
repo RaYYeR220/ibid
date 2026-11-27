@@ -145,18 +145,32 @@ def preflight(ledger: Ledger, pilot_path: Path, full_run: bool, sha: str | None 
     if pilot.get("partial") or pilot.get("aborted") or not pilot.get("n"):
         raise BudgetError(f"the pilot in {pilot_path} did not complete cleanly: run --pilot again")
     current = sha if sha is not None else git_info()[0]
-    if pilot.get("git_sha") != current:
+    if not same_commit(str(pilot.get("git_sha") or ""), current):
         raise BudgetError(f"the pilot in {pilot_path} was run on a different commit: run --pilot again")
     ledger.require(need)
 
 
-def git_info() -> tuple[str, bool]:
+MIN_SHA = 7
+
+
+def same_commit(a: str, b: str) -> bool:
+    """Equal when one is a prefix of the other and the shorter has at least 7 characters; unknown never matches."""
+    a, b = a.strip().lower(), b.strip().lower()
+    if a in ("", "unknown") or b in ("", "unknown"):
+        return False
+    short, long = sorted((a, b), key=len)
+    return len(short) >= MIN_SHA and long.startswith(short)
+
+
+def git_info() -> tuple[str, bool | None]:
+    """HEAD and whether the tree is dirty. Without git (the Sprite runs a git archive) the deployed IBID_VERSION
+    stands in and dirty is unknown (None)."""
     root = Path(__file__).resolve().parent.parent
     try:
         sha = subprocess.run(["git", "rev-parse", "HEAD"], cwd=root, capture_output=True, text=True, check=True).stdout.strip()
         dirty = bool(subprocess.run(["git", "status", "--porcelain"], cwd=root, capture_output=True, text=True, check=True).stdout.strip())
     except (OSError, subprocess.CalledProcessError):
-        return "unknown", True
+        return os.environ.get("IBID_VERSION", "").strip() or "unknown", None
     return sha, dirty
 
 
@@ -173,7 +187,7 @@ class RunInfo:
     prior_attempts: int
     rerun_reason: str | None
     git_sha: str
-    git_dirty: bool
+    git_dirty: bool | None
 
     def meta(self) -> dict[str, Any]:
         return {

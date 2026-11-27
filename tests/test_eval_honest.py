@@ -140,11 +140,11 @@ def test_budget_shared_across_runners(tmp_path: Path) -> None:
     with pytest.raises(common.BudgetError):  # a full run needs a pilot estimate first
         common.preflight(b, pilot, full_run=True)
     pilot.write_text(
-        json.dumps({"estimated_full_run_usd": 1.0, "n": 3, "partial": False, "aborted": None, "git_sha": "abc"}),
+        json.dumps({"estimated_full_run_usd": 1.0, "n": 3, "partial": False, "aborted": None, "git_sha": "abc1234"}),
         encoding="utf-8",
     )
     with pytest.raises(common.BudgetError):
-        common.preflight(b, pilot, full_run=True, sha="abc")
+        common.preflight(b, pilot, full_run=True, sha="abc1234")
     common.preflight(b, pilot, full_run=False)
 
 
