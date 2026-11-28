@@ -9,5 +9,7 @@ __pycache__/
 .env
 node_modules/
 dist/
+# the built web app ships with the code: the Sprite deploy pushes git archive HEAD and runs no node
+!web/dist/
 results/.eval-budget.json
 results/scratch-*.json
