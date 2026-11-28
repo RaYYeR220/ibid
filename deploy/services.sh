@@ -18,10 +18,10 @@ envs="$(grep -v '^#' /data/ibid/ibid.env | grep -v '^$' | paste -sd, -)"
 recreate() {
   svc="$1"; shift
   sprite-env services delete "$svc" >/dev/null 2>&1 || true
-  sprite-env services create "$svc" --cmd "$python_bin" --dir "$app" --env "$envs" "$@"
+  sprite-env services create "$svc" --cmd "$python_bin" --dir "$app" --env "$envs" --no-stream "$@"
 }
 
-recreate web --args=-m,uvicorn,ibid.server:app,--host,0.0.0.0,--port,8080 --http-port 8080
-recreate worker --args=-m,ibid.worker
+recreate web --args "-m,uvicorn,ibid.server:app,--host,0.0.0.0,--port,8080" --http-port 8080
+recreate worker --args "-m,ibid.worker"
 sprite-env services list
 SH
