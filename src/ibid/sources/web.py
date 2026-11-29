@@ -52,7 +52,7 @@ async def lookup(claim: Claim, deps: SourceDeps) -> list[Found]:
             Found(
                 source="web",
                 url=str(url),
-                title=str(meta.get("title") or url),
+                title=" ".join(str(meta.get("title") or url).split()),
                 published=None,
                 excerpt=focus(markdown, claim.text)[:EXCERPT_CHARS],
                 image_url=None,
