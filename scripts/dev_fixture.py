@@ -254,7 +254,7 @@ def build(conn: sqlite3.Connection) -> dict[str, int]:
     for kind, status in (("ingest", "done"), ("ingest", "done"), ("research", "done"), ("research", "done"),
                          ("chapter", "done"), ("chapter", "queued"), ("book", "queued")):
         insert(conn, "jobs", kind=kind, payload_json="{}", status=status, attempts=1 if status == "done" else 0)
-    providers = ("apify", "box", "elevenlabs", "flymachines", "ollama", "pinecone", "typesafe")
+    providers = ("apify", "box", "elevenlabs", "custom_api", "ollama", "pinecone", "typesafe")
     db.kv_set(conn, "gateway.connection_ids", json.dumps({p: f"fixture-{p}" for p in providers}))
     db.kv_set(conn, "wake.last_unix", "1795363200")  # Sun 22 Nov 2026 16:00 UTC
 
@@ -272,7 +272,7 @@ def build(conn: sqlite3.Connection) -> dict[str, int]:
         ("pinecone", "POST", "/indexes/ibid-stories/records/namespaces/hallorans/upsert", 200, 71, hal),
         ("ollama", "POST", "/v1/chat/completions", 200, 3120, hal),
         ("box", "POST", "/upload/files/content", 201, 410, hal),
-        ("flymachines", "GET", "/v1/apps/ibid-clock/machines", 200, 120, None),
+        ("custom_api", "GET", "/v1/apps/ibid-clock/machines", 200, 120, None),
         ("ollama", "POST", "/v1/chat/completions", 200, 412, hal),
     )):
         insert(conn, "gateway_log", provider=provider, method=method, path=path, status=status, ms=ms,

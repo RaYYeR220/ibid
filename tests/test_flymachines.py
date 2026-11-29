@@ -6,14 +6,14 @@ import respx
 from ibid.gateway import GATEWAY_BASE, GatewayClient, GatewayError
 from ibid.providers.flymachines import FlyMachines
 
-F = f"{GATEWAY_BASE}/flymachines/fm1"
+F = f"{GATEWAY_BASE}/custom_api/fm1"
 URL = "https://ibid.example/wake"
 CMD = ["-fsS", "-X", "POST", URL, "-H", "Authorization: Bearer s3cret"]
 
 
 @pytest.fixture
 async def fly():
-    async with GatewayClient(ids={"flymachines": "fm1"}) as gw:
+    async with GatewayClient(ids={"custom_api": "fm1"}) as gw:
         yield FlyMachines(gw)
 
 
@@ -93,4 +93,4 @@ async def test_waker_error_message_redacts_secret(fly: FlyMachines) -> None:
         await fly.ensure_waker("ibid-app", "personal", URL, "s3cret")
     assert "s3cret" not in str(info.value) and "s3cret" not in info.value.message
     assert "***" in info.value.message and info.value.status == 422
-    assert info.value.provider == "flymachines"
+    assert info.value.provider == "custom_api"

@@ -23,7 +23,7 @@ Create one connector per provider and attach each to the Sprite. The slug must m
 | Box | `box` |
 | Apify | `apify` |
 | ElevenLabs | `elevenlabs` |
-| Fly Machines | `flymachines` |
+| Fly Machines (Custom API preset, base `https://api.machines.dev`, `Authorization: FlyV1 <token>`) | `custom_api` |
 
 Connection ids are discovered from `GET https://api.sprites.dev/v1/gateway/list` at boot and cached; to pin
 one, set `IBID_CONNECTION_IDS__<provider>=<id>` in `/data/ibid/ibid.env`.

@@ -4,7 +4,7 @@ import httpx
 
 from ibid.gateway import GatewayClient, GatewayError
 
-FLY_PROVIDER = "flymachines"
+FLY_PROVIDER = "custom_api"
 APPS_PATH = "/v1/apps"
 MACHINES_PATH = "/v1/apps/{app}/machines"
 MACHINE_PATH = "/v1/apps/{app}/machines/{id}"

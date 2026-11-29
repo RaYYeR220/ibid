@@ -21,6 +21,7 @@ from ibid import db
 from ibid.config import get_settings
 from ibid.context import Ctx, build_ctx
 from ibid.gateway import GatewayClient, GatewayError
+from ibid.providers.flymachines import FLY_PROVIDER
 from ibid.config import load_secrets
 from ibid.redact import mask, mask_text
 
@@ -207,7 +208,7 @@ def build_checks(ctx: Ctx, http: httpx.AsyncClient, write: bool) -> list[Check]:
     async def fly() -> str:
         if not ctx.settings.fly_org:
             raise RuntimeError("IBID_FLY_ORG is not set (the Machines list needs the org slug)")
-        resp = await gw.request("flymachines", "GET", "/v1/apps", params={"org_slug": ctx.settings.fly_org})
+        resp = await gw.request(FLY_PROVIDER, "GET", "/v1/apps", params={"org_slug": ctx.settings.fly_org})
         data = resp.json()
         apps = data.get("apps", data) if isinstance(data, dict) else data
         return f"{len(apps)} apps in org {ctx.settings.fly_org}"
@@ -246,7 +247,7 @@ def build_checks(ctx: Ctx, http: httpx.AsyncClient, write: bool) -> list[Check]:
         Check("box", "list root" + (" + upload/version" if write else ""), box),
         Check("apify", "rag-web-browser x1", apify),
         Check("elevenlabs", "agents + phone numbers", elevenlabs),
-        Check("flymachines", "list apps", fly),
+        Check(FLY_PROVIDER, "list apps", fly),
         Check("open-meteo", "archive 1955-08-18", open_meteo),
         Check("loc.gov", "reachability", loc, required=False),
     ]

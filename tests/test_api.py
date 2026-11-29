@@ -371,7 +371,7 @@ async def test_anonymous_gateway_allowlist_and_family_filter_both_apply(
     ctx.conn.execute(
         "INSERT INTO gateway_log(provider, method, path, status, ms, family_id) VALUES"
         "('box', 'GET', '/2.0/folders/0/items', 200, 1, 2),"
-        "('flymachines', 'GET', '/v1/apps', 200, 1, 2),"
+        "('custom_api', 'GET', '/v1/apps', 200, 1, 2),"
         "('elevenlabs', 'GET', '/v1/convai/conversations/conv_x', 200, 1, 2),"
         "('elevenlabs', 'POST', '/v1/convai/twilio/outbound-call', 200, 1, 2),"
         "('elevenlabs', 'GET', '/v1/convai/phone-numbers', 200, 1, 2),"
