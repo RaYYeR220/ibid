@@ -10,7 +10,7 @@ evidence behind it.
 | **MODELED** | An estimate, a design intent, or fictional demo content. Not a measurement. |
 | **NOT-CLAIMED** | Something Ibid does not do or does not say. Listed at the end. |
 
-Test paths below are under `tests/`. At the current commit the whole suite gives `862 passed, 4 skipped`
+Test paths below are under `tests/`. At the current commit the whole suite gives `863 passed, 4 skipped`
 (`uv run pytest -q`; the four skipped tests need POSIX file modes or bash).
 
 ## Fly.io Sprite, connectors and the job queue
@@ -44,7 +44,7 @@ Test paths below are under `tests/`. At the current commit the whole suite gives
 | The init secret never leaves the Sprite; the call-token key and the webhook bearer are derived subkeys | REPRODUCIBLE | `test_calltoken.py::test_derive_key_labels_separate_keys`; `test_routes.py::test_el_init_rejects_raw_init_secret`, `test_el_init_accepts_derived_webhook_secret` |
 | The agent requires signed sessions; a browser call without a valid guest token is parked | REPRODUCIBLE | `test_agentcfg.py::test_agent_requires_a_signed_session`; `test_ingest.py::test_browser_call_without_a_signed_guest_token_is_parked` |
 | The live agent runs with authentication on; `/api/call/session` returns a signed URL and the call's dynamic variables | VERIFIED-LIVE (29 Nov 2026) | a request to `/api/call/session` on the live Sprite answered with an ElevenLabs signed URL and the dynamic variables |
-| A full spoken browser call connects and its story lands in the guestbook | VERIFIED-LIVE (pending) | no spoken call recorded on the live Sprite yet: [`/api/families/guestbook/stories`](https://ibid-b64qv.sprites.app/api/families/guestbook/stories) is empty |
+| A full spoken browser call connects and its story lands in the guestbook | VERIFIED-LIVE (29 Nov 2026) | one 89 s browser call on the production Sprite with a synthetic test voice as the caller (ElevenLabs conversation `conv_4601m8m1favrf3w8jq33ha59e7pr`, ended by Ibid after the goodbye); its story is ["Snowy Thanksgiving 1950"](https://ibid-b64qv.sprites.app/story/32) in the guestbook, with an ERA5 context footnote for Pittsburgh (19.6 cm of snow on 24 Nov 1950, 30.4 cm on the 25th) |
 | A dashboard test call is refused or parked | VERIFIED-LIVE (pending) | not run on the live deployment yet; the check is deploy/README.md §5 step 5 (refused, or parked as `unsigned session` in `/api/admin/notes`) |
 | Phone numbers are verified by name on a call Ibid placed: confirm at p ≥ 0.85; wrong number only at p ≥ 0.85 with confirm below 0.50; spouse or voicemail is not a wrong number; three calls without a result pause the narrator | REPRODUCIBLE | `test_calls.py::test_confirm_identity_verifies_phone`, `test_spouse_answering_does_not_deny`, `test_voicemail_does_not_deny`, `test_wrong_number_denies_and_keeps_files`, `test_three_unconfirmed_identity_calls_pause_narrator` |
 | An identity call brings up no family stories, questions or relatives | REPRODUCIBLE | `test_brain.py::test_identity_call_context_has_no_recall_questions_or_steer`; `test_calls.py::test_verify_call_vars_carry_no_topic` |
@@ -127,7 +127,7 @@ Test paths below are under `tests/`. At the current commit the whole suite gives
 | Family data reaches the model framed as data, not instructions; tool calls pass through | REPRODUCIBLE | `test_brain.py::test_family_data_framed_as_data`, `test_tool_calls_pass_through` |
 | The agent uses the Sprite as its custom LLM with a secret reference | REPRODUCIBLE | `test_agentcfg.py::test_custom_llm_points_at_sprite_with_secret_reference` |
 | The brain answers on the live Sprite: 764 ms median to the first word of a reply | VERIFIED-LIVE (29 Nov 2026) | measured end to end from a laptop through the public URL, the Sprite and the gateway to Ollama Cloud (`glm-5.3-flash`, reasoning off), three turns: 988, 764 and 697 ms. ElevenLabs' speech recognition and speech are not included. A cold Sprite takes about 11 to 30 s to wake on the first request |
-| ElevenLabs reaches `/llm` during a spoken call | VERIFIED-LIVE (pending) | no full spoken call on the live Sprite yet (see the guestbook row under Calls and identity); the agent is configured with the Sprite as its custom LLM |
+| ElevenLabs reaches `/llm` during a spoken call | VERIFIED-LIVE (29 Nov 2026) | every reply in the call above came from the Sprite's `/llm` endpoint (the agent's custom LLM), streamed from Ollama Cloud through the gateway |
 | ElevenLabs reaches the init webhook `/hooks/el-init` | VERIFIED-LIVE (pending) | not configured: only phone calls use it, and this deployment has no phone line |
 
 ## Evals and tests
@@ -175,14 +175,15 @@ Test paths below are under `tests/`. At the current commit the whole suite gives
   kept for the family archive and never used to make speech.
 - **Transcription accuracy.** Speech-to-text is ElevenLabs'; Ibid makes no accuracy claim about it.
 - **Latency beyond the one measurement.** 764 ms median to the first word of the brain's reply (three turns) is the
-  only latency figure; it excludes ElevenLabs' speech recognition and speech, and a sleeping Sprite adds 11 to 30 s
+  only measured latency figure; it excludes ElevenLabs' speech recognition and speech (in the one live spoken call
+  the gap between the caller stopping and Ibid speaking was about two seconds), and a sleeping Sprite adds 11 to 30 s
   on the first request. The rest of the voice path has bounds in code, not measurements.
 - **That Ibid beats a plain LLM on retellings.** In retelling attempt 2 a single LLM yes/no also made 0 false merges,
   with higher recall (100% against 97.2%). Ibid's difference is a calibrated p and the ask-the-family band.
 - **That Ibid confirms most true memories.** It confirms 32% of the claims the record supports and abstains on 65%
   of the 52; it prefers a context footnote, or none, to accusing anyone.
-- **A full spoken call on the live Sprite.** Pending: the browser session is issued live, but no spoken call has
-  been recorded through ElevenLabs on the production Sprite yet.
+- **A spoken call by a real person on the live Sprite.** The one live spoken call used a synthetic test voice as the
+  caller; the agent, the Sprite and the pipeline were live.
 - **Real people in the demo.** The Hallorans and their calls are invented, and every phone number in the tests is a
   made-up 555 number.
 - **Scale or high availability.** One Sprite, one SQLite file, one worker. On 29 November the production Sprite

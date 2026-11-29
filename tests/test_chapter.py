@@ -395,3 +395,19 @@ def test_guard_single_token_repeat_stays_inside_its_sentence() -> None:
     src = "Ed. Ed was tall and he carried my sister up the hill."
     assert not chapter.words_preserved("Ed was tall and he carried my sister up the hill.", src)
     assert chapter.words_preserved("We drove to the lake.", "We drove to the the lake.")
+
+
+def test_long_two_versions_are_quoted_under_the_field() -> None:
+    from ibid.pipeline.chapter import _two_versions_line
+
+    line = _two_versions_line(
+        "Weather condition", "Walt", "It started snowing while we were eating.", "June",
+        "It rained so hard that the power went out before the turkey was in the oven.",
+    )
+    assert line == (
+        "> **Two versions: weather condition.** Walt: “It started snowing while we were eating.” "
+        "June: “It rained so hard that the power went out before the turkey was in the oven.” Both kept."
+    )
+    assert _two_versions_line("the year", "Rosa", "1952", "Max", "1953") == (
+        "> **Two versions.** Rosa remembers the year as 1952. Max remembers it as 1953. Both kept."
+    )

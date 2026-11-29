@@ -77,8 +77,8 @@ flowchart LR
 
   phone -.-> el
   browser -- "/api/call/session" --> web
-  browser -. "signed voice session" .-> el
-  el -. "custom LLM: /llm" .-> web
+  browser -- "signed voice session" --> el
+  el -- "custom LLM: /llm" --> web
   el -. "who is calling: /hooks/el-init" .-> web
   waker -- "/hooks/wake" --> web
   web --> store
@@ -102,8 +102,8 @@ flowchart LR
 deployment (29 Nov 2026). Dotted arrow: not seen working live yet. The phone arrows (the number, outbound calls, the
 `/hooks/el-init` webhook only phone calls use) have no phone number behind them on this deployment. loc.gov answers
 scripted requests with a challenge page, so the newspaper route reads its search page through Apify. The browser's
-spoken session with ElevenLabs, and ElevenLabs' turns to `/llm`, are wired with authentication on and the session is
-issued live, but a full spoken call on the live Sprite is still pending.
+spoken session with ElevenLabs and ElevenLabs' turns to `/llm` ran live on 29 Nov: one 89 s call with a synthetic
+test voice as the caller, filed in the guestbook as ["Snowy Thanksgiving 1950"](https://ibid-b64qv.sprites.app/story/32).
 
 **Live check (29 Nov 2026).** `scripts/smoke.py --write` on the Sprite
 ([deploy/README.md §4](deploy/README.md)): the gateway, Ollama Cloud, TypeSafe Jev, Pinecone (upsert and search),
@@ -256,7 +256,7 @@ A five-minute review path is in [JUDGES.md](JUDGES.md).
   `IBID_DATA=./.data/dev-fixture uv run uvicorn ibid.server:app --port 8787` and, in `web/`, `npm ci && npm run dev`
   (Vite forwards `/api` to port 8787). `npm run build` rebuilds `web/dist`.
 - **Tests:** `uv sync`, then `uv run pytest -q`. The suite needs no network and no keys: providers are fakes or
-  mocked HTTP. At the current commit: 862 passed, 4 skipped (they need POSIX file modes or bash).
+  mocked HTTP. At the current commit: 863 passed, 4 skipped (they need POSIX file modes or bash).
 
 | Setting | What it does |
 |---|---|
@@ -332,8 +332,9 @@ Eval notes: Ibid's retell state is built without a story title or summary (the e
 - **No phone line on this deployment.** Outbound weekly calls, inbound calls and phone identity are built and
   tested with mocks, but the Twilio account is a trial without a verified caller ID, so no number is attached.
   The live way in is the browser.
-- **A full spoken call on the live Sprite is still pending.** The agent runs with authentication on and the Sprite
-  issues signed sessions live; a browser call that ends with a story in the guestbook has not been recorded yet.
+- **One live spoken call, and its caller was synthetic.** The browser call on the production Sprite (29 Nov) used a
+  synthetic test voice as the caller; the agent, the Sprite and the pipeline were live, and the story it wrote is
+  ["Snowy Thanksgiving 1950"](https://ibid-b64qv.sprites.app/story/32). No real person has called the live line yet.
 - **The demo family's edits were made by the operator.** The Hallorans are fictional, so their `Home:` line and their
   yes/no ticks in `review.md` were written by the operator acting as the family, uploaded as new file versions
   through the Box API from the same Box account. Ibid read them back on its next sync as it would a real family's.
@@ -365,8 +366,9 @@ Eval notes: Ibid's retell state is built without a story title or summary (the e
 - **No self-serve forgetting yet.** Transcripts and audio stay on the Sprite under `/data/ibid/calls`; removing a
   story or a narrator is an operator task today.
 - **One latency measurement.** 764 ms median to the first word of the brain's reply, over three turns from a laptop
-  through the public URL. Speech recognition and speech synthesis are ElevenLabs' and come on top; the rest of the
-  voice path has hard bounds in code (see the architecture doc), not measurements.
+  through the public URL. Speech recognition and speech synthesis are ElevenLabs' and come on top: in the one live
+  spoken call (29 Nov, a synthetic test caller in the browser) Ibid started speaking about two seconds after the caller
+  stopped. The rest of the voice path has hard bounds in code (see the architecture doc), not measurements.
 
 ## License
 

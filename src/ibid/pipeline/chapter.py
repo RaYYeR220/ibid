@@ -257,6 +257,20 @@ def _flat(text: str) -> str:
     return " ".join(text.split())
 
 
+SHORT_VERSION_WORDS = 6
+
+
+def _two_versions_line(field: str, name_a: str, version_a: str, name_b: str, version_b: str) -> str:
+    """Short versions read as one sentence ("Rosa remembers the year as 1952"); whole remembered sentences are
+    quoted as each person said them, under the thing they differ on."""
+    if field[:1].isupper() and not field[:2].isupper():
+        field = field[:1].lower() + field[1:]
+    if max(len(version_a.split()), len(version_b.split())) <= SHORT_VERSION_WORDS:
+        return f"> **Two versions.** {name_a} remembers {field} as {version_a}. {name_b} remembers it as {version_b}. Both kept."
+    a, b = version_a.rstrip(" ."), version_b.rstrip(" .")
+    return f"> **Two versions: {field}.** {name_a}: “{a}.” {name_b}: “{b}.” Both kept."
+
+
 def render(
     story: Story,
     narrator_name: str,
@@ -278,8 +292,7 @@ def render(
         parts.append("### Told again\n\n" + "\n".join(f"- {d}" for d in details))
     for d, name_a, name_b in disagreements:
         parts.append(
-            f"> **Two versions.** {_flat(name_a)} remembers {_flat(d.field)} as {_flat(d.version_a)}. "
-            f"{_flat(name_b)} remembers it as {_flat(d.version_b)}. Both kept."
+            _two_versions_line(_flat(d.field), _flat(name_a), _flat(d.version_a), _flat(name_b), _flat(d.version_b))
         )
     defs = _definitions(footnotes, 1)
     if defs:

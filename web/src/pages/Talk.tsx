@@ -8,6 +8,9 @@ import { Footer } from "../components/Footer";
 import { PMeter } from "../components/PMeter";
 import { Link, useTitle } from "../router";
 import { p2 } from "../lib/format";
+
+/** The voice reads delivery cues like "[chuckle]" aloud as tone, not words; the transcript shows only words. */
+const spoken = (text: string): string => text.replace(/\[[a-z][a-z '-]{0,24}\]\s*/gi, "").replace(/\s{2,}/g, " ").trim();
 import { contentTokens, overlap } from "../lib/text";
 import { T } from "../lib/config";
 
@@ -174,7 +177,9 @@ export function Talk() {
         const d = JSON.parse((ev as MessageEvent).data) as { role: string; text: string };
         const role = d.role === "user" ? "user" : "agent";
         if (role === "user") heardSse.current.push(d.text);
-        setSseTurns((t) => [...t, { role, text: d.text }]);
+        const text = role === "agent" ? spoken(d.text) : d.text;
+        if (!text) return;
+        setSseTurns((t) => [...t, { role, text }]);
       } catch {
         /* ignore a malformed frame */
       }
@@ -264,7 +269,9 @@ export function Talk() {
           const role = m.role === "user" || m.source === "user" ? "user" : "agent";
           if (!m.message?.trim()) return;
           if (role === "user") heardSdk.current.push(m.message);
-          setSdkTurns((t) => [...t, { role, text: m.message }]);
+          const text = role === "agent" ? spoken(m.message) : m.message;
+          if (!text) return;
+          setSdkTurns((t) => [...t, { role, text }]);
         },
         onModeChange: ({ mode: md }) => setMode(md),
       });

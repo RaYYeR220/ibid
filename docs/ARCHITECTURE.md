@@ -7,8 +7,8 @@ except three free public sources (Open-Meteo, loc.gov and a bundled BLS table).
 Diagram convention, as in the README: every arrow is built and covered by the offline test suite
 (`uv run pytest -q`, providers mocked). A **solid** arrow has been seen working on the live deployment,
 [ibid-b64qv.sprites.app](https://ibid-b64qv.sprites.app), on 29 November 2026. A **dotted** arrow has not been
-seen working live: the phone line (this deployment has no phone number), and the spoken call itself, whose session
-is issued live but which has not yet been recorded end to end on the production Sprite. Each live check and its
+seen working live: the phone line (this deployment has no phone number). The browser call ran end to end on the
+production Sprite on 29 November (a synthetic test voice as the caller). Each live check and its
 evidence is in [CLAIMS.md](../CLAIMS.md).
 
 ## 1. Components
@@ -96,7 +96,7 @@ flowchart LR
   wake --> boxsync["boxsync<br/>(per family)"]
   wake -.-> outbound["outbound_call<br/>(per due narrator)"]
   outbound -. "no phone number live" .-> el["ElevenLabs call"]
-  el -.-> poll
+  el --> poll
   poll --> ingest["ingest<br/>(per finished call)"]
   ingest --> research["research<br/>(per claim)"]
   ingest --> chapter["chapter<br/>(per story touched)"]
@@ -107,9 +107,9 @@ flowchart LR
   boxsync --> book
 ```
 
-The dotted arrows are the calls: the wake queues weekly phone calls and ElevenLabs places them (not live: no number
-on this deployment), or ElevenLabs takes a browser call, and the worker finds the finished conversation on its next
-poll. The demo family's conversations enter at `ingest` directly (`ingest_transcript`, below), which is how the
+The dotted arrows are the phone calls: the wake queues weekly phone calls and ElevenLabs places them (not live: no
+number on this deployment). ElevenLabs also takes browser calls (live), and the worker finds the finished
+conversation on its next poll. The demo family's conversations enter at `ingest` directly (`ingest_transcript`, below), which is how the
 live stories were made.
 
 **Worker loop** (`ibid/worker.py`). Claims the oldest due job, runs it, records the outcome. A failure is retried

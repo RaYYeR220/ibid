@@ -61,7 +61,7 @@ An idle Sprite sleeps; the first request can take 11 to 30 seconds while it wake
   uv run pytest -q
   ```
 
-  At the current commit: 862 passed, 4 skipped (those need POSIX file modes or bash).
+  At the current commit: 863 passed, 4 skipped (those need POSIX file modes or bash).
 - [CLAIMS.md](CLAIMS.md): every claim in the docs with the test or live check behind it, and what Ibid does not
   claim. [MOCKS.md](MOCKS.md): what is real, simulated or invented.
   [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md): the job pipeline, identity, privacy, the Box rules and the voice path.
