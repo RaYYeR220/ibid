@@ -60,9 +60,11 @@ sprite exec -s ibid-dev --dir /home/sprite/ibid -- sh -c 'export IBID_DATA=/data
 ```
 
 Add `--write` to also exercise Pinecone upsert and Box upload/version. Every required row must read `ok`.
-Also run (admin only) `GET /api/debug/headers` through the public URL and look for `fly-client-ip` /
-`x-forwarded-for`: if the proxy sets `Fly-Client-IP`, put `IBID_TRUST_PROXY_IP=true` in `ibid.env`, otherwise
-every browser caller shares one address and the per-IP session limit becomes a global one.
+Also run (admin only) `GET /api/debug/headers` through the public URL. The Sprites proxy sets
+`sprite-client-ip` and overwrites any value a client sends (checked live by sending a forged one), while it only
+appends to `x-forwarded-for`; so put `IBID_TRUST_PROXY_IP=true` in `ibid.env` and the per-IP session limit keys on
+`Sprite-Client-IP` (or `Fly-Client-IP` behind Fly's edge). Without it every browser caller shares one address and
+the per-IP session limit becomes a global one.
 
 ## 5. ElevenLabs
 

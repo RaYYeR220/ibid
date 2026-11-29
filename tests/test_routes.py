@@ -307,6 +307,19 @@ async def test_proxy_ip_header_ignored_by_default(client: RouteClient, halloran:
     assert (await client.get("/api/call/session", headers=spoofed[2])).status_code == 200
 
 
+async def test_sprite_client_ip_keys_the_limit_only_when_trusted(client: RouteClient, halloran: dict[str, int]) -> None:
+    session_ready(client, per_ip=1)
+    alice, bob = {"Sprite-Client-IP": "203.0.113.7"}, {"Sprite-Client-IP": "198.51.100.9"}
+    assert (await client.get("/api/call/session", headers=alice)).status_code == 200
+    assert (await client.get("/api/call/session", headers=bob)).status_code == 429
+
+    client.ctx.settings.trust_proxy_ip = True
+    assert (await client.get("/api/call/session", headers=bob)).status_code == 200
+    assert (await client.get("/api/call/session", headers=bob)).status_code == 429
+    forwarded_only = {"X-Forwarded-For": "192.0.2.44"}
+    assert (await client.get("/api/call/session", headers={**bob, **forwarded_only})).status_code == 429
+
+
 async def test_per_ip_daily_cap(client: RouteClient, halloran: dict[str, int]) -> None:
     now = session_ready(client)
     client.ctx.settings.trust_proxy_ip = True

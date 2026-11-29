@@ -17,13 +17,18 @@ router = APIRouter()
 RETRY_AFTER_S = 60
 
 
+PROXY_IP_HEADERS = ("sprite-client-ip", "fly-client-ip")
+
+
 def client_ip(request: Request, trust_proxy: bool) -> str:
-    """The socket peer; Fly's edge header Fly-Client-IP only when IBID_TRUST_PROXY_IP says the proxy in front
-    of the Sprite sets it (a client could send it otherwise)."""
+    """The socket peer; the edge proxy's client-IP header only when IBID_TRUST_PROXY_IP says the proxy in front
+    of the Sprite sets it (a client could send it otherwise). The Sprites proxy overwrites Sprite-Client-IP;
+    Fly's edge sets Fly-Client-IP. X-Forwarded-For is never used: the proxy appends to what the client sent."""
     if trust_proxy:
-        fly = (request.headers.get("fly-client-ip") or "").strip()
-        if fly:
-            return fly
+        for name in PROXY_IP_HEADERS:
+            value = (request.headers.get(name) or "").strip()
+            if value:
+                return value
     return request.client.host if request.client else "unknown"
 
 
