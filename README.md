@@ -241,21 +241,21 @@ numbers. How the ground truth was gathered: [eval/DATASETS.md](eval/DATASETS.md)
 <!-- ibid:numbers:start -->
 ### Retelling: same story or a different one?
 
-78 of 78 items, generated 2026-11-29T03:58:30+00:00.
+78 of 78 items, generated 2026-11-29T12:52:46+00:00.
 
-This is full run attempt 1 of this eval — every attempt is listed in results/eval-runs.jsonl.
+This is full run attempt 2 of this eval — every attempt is listed in results/eval-runs.jsonl. Reason for the rerun: The demo showed two narrators' tellings of one Thanksgiving scored p 0.40 because they disagree on the weather; the retell question now says that a disagreement between narrators about details is still the same event when the occasion, date and people match.
 
 | Method | Scored (errors) | False merges | Merged (recall) | Sent to review |
 |---|---|---|---|---|
 | Cosine of embeddings (tuned threshold, cross-fitted) | 78 (0) | 11.9% | 86.1% | none |
-| Single LLM yes/no | 78 (0) | 4.8% | 100.0% | none |
-| Ibid (Jev, auto above the ask band) | 78 (0) | 0.0% | 94.4% | 2.6% |
+| Single LLM yes/no | 78 (0) | 0.0% | 100.0% | none |
+| Ibid (Jev, auto above the ask band) | 78 (0) | 0.0% | 97.2% | 1.3% |
 
-Cosine thresholds: 0.654 tuned on even ids (false merges 20.0% on odd ids), 0.752 tuned on odd ids (false merges 0.0% on even ids). At Ibid's auto-merge recall, cosine would make 7.1% false merges.
+Cosine thresholds: 0.654 tuned on even ids (false merges 20.0% on odd ids), 0.752 tuned on odd ids (false merges 0.0% on even ids). At Ibid's auto-merge recall, cosine would make 11.9% false merges.
 
-Ibid sends 5.6% of same-story pairs and 0.0% of different-story pairs to the family for review. Brier score of Jev's probability: 0.013. Same story told by a different narrator (6 pairs): Ibid auto-merges 66.7%, cosine 50.0%, LLM yes/no 100.0%.
+Ibid sends 2.8% of same-story pairs and 0.0% of different-story pairs to the family for review. Brier score of Jev's probability: 0.006. Same story told by a different narrator (6 pairs): Ibid auto-merges 83.3%, cosine 50.0%, LLM yes/no 100.0%.
 
-T1 (Ibid false-merge rate ≤ 5.0%): met. T2 (Ibid false-merge rate ≤ half of the cosine baseline's false-merge rate, on the 78 pairs both scored: Ibid 0.0%, cosine 11.9%): met. Retell target: met. Ibid still auto-merges 94.4% of same-story pairs and sends 2.6% of pairs to review.
+T1 (Ibid false-merge rate ≤ 5.0%): met. T2 (Ibid false-merge rate ≤ half of the cosine baseline's false-merge rate, on the 78 pairs both scored: Ibid 0.0%, cosine 11.9%): met. Retell target: met. Ibid still auto-merges 97.2% of same-story pairs and sends 1.3% of pairs to review.
 
 ### Footnotes: what the record says
 

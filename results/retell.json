@@ -5,12 +5,12 @@
   "pilot": false,
   "partial": false,
   "aborted": null,
-  "generated_at": "2026-11-29T03:58:30+00:00",
+  "generated_at": "2026-11-29T12:52:46+00:00",
   "run_id": "default",
-  "attempt": 1,
-  "prior_attempts": 0,
-  "rerun_reason": null,
-  "git_sha": "0c50a14",
+  "attempt": 2,
+  "prior_attempts": 1,
+  "rerun_reason": "The demo showed two narrators' tellings of one Thanksgiving scored p 0.40 because they disagree on the weather; the retell question now says that a disagreement between narrators about details is still the same event when the occasion, date and people match.",
+  "git_sha": "b98738a",
   "git_dirty": null,
   "models": {
     "embed": "llama-text-embed-v2",
@@ -23,8 +23,8 @@
   },
   "cost": {
     "estimated_usd": 0.4405,
-    "cap_usd": 2.0,
-    "remaining_at_start": 1.81546,
+    "cap_usd": 2.5,
+    "remaining_at_start": 0.6823589999999999,
     "by_kind": {
       "embed": 0.0156,
       "jev": 0.39,
@@ -56,34 +56,34 @@
       "n_errors": 0
     },
     "llm_judge": {
-      "false_merge": 0.047619047619047616,
+      "false_merge": 0.0,
       "recall": 1.0,
-      "accuracy": 0.9743589743589743,
+      "accuracy": 1.0,
       "n_scored": 78,
       "n_errors": 0
     },
     "ibid": {
       "false_merge": 0.0,
-      "auto_recall": 0.9444444444444444,
-      "ask_rate": 0.02564102564102564,
-      "ask_rate_pos": 0.05555555555555555,
+      "auto_recall": 0.9722222222222222,
+      "ask_rate": 0.01282051282051282,
+      "ask_rate_pos": 0.027777777777777776,
       "ask_rate_neg": 0.0,
-      "brier": 0.013425641025641028,
+      "brier": 0.0059038461538461545,
       "n_scored": 78,
       "n_errors": 0
     },
     "common": {
       "n": 78,
       "ibid_false_merge": 0.0,
-      "ibid_auto_recall": 0.9444444444444444,
+      "ibid_auto_recall": 0.9722222222222222,
       "cosine_pooled_false_merge": 0.11904761904761904,
-      "cosine_fm_at_ibid_recall": 0.07142857142857142
+      "cosine_fm_at_ibid_recall": 0.11904761904761904
     },
     "cross_narrator": {
       "n": 6,
       "llm_judge_recall": 1.0,
-      "ibid_auto_recall": 0.6666666666666666,
-      "ibid_ask_rate": 0.3333333333333333,
+      "ibid_auto_recall": 0.8333333333333334,
+      "ibid_ask_rate": 0.16666666666666666,
       "cosine_recall": 0.5
     }
   },
@@ -95,7 +95,7 @@
       "cross_narrator": false,
       "cosine": 0.5180098676213128,
       "judge": false,
-      "ibid_p": 0.06,
+      "ibid_p": 0.04,
       "ibid_decision": "new",
       "errors": {}
     },
@@ -139,7 +139,7 @@
       "cross_narrator": false,
       "cosine": 0.6110379837720383,
       "judge": false,
-      "ibid_p": 0.04,
+      "ibid_p": 0.03,
       "ibid_decision": "new",
       "errors": {}
     },
@@ -150,7 +150,7 @@
       "cross_narrator": false,
       "cosine": 0.6421041802663625,
       "judge": false,
-      "ibid_p": 0.16,
+      "ibid_p": 0.1,
       "ibid_decision": "new",
       "errors": {}
     },
@@ -161,7 +161,7 @@
       "cross_narrator": false,
       "cosine": 0.9035439798826667,
       "judge": true,
-      "ibid_p": 0.97,
+      "ibid_p": 0.98,
       "ibid_decision": "merge",
       "errors": {}
     },
@@ -172,7 +172,7 @@
       "cross_narrator": false,
       "cosine": 0.5754765763827968,
       "judge": false,
-      "ibid_p": 0.33,
+      "ibid_p": 0.16,
       "ibid_decision": "new",
       "errors": {}
     },
@@ -194,7 +194,7 @@
       "cross_narrator": false,
       "cosine": 0.5122686059507082,
       "judge": false,
-      "ibid_p": 0.04,
+      "ibid_p": 0.03,
       "ibid_decision": "new",
       "errors": {}
     },
@@ -205,7 +205,7 @@
       "cross_narrator": false,
       "cosine": 0.8594853288103486,
       "judge": true,
-      "ibid_p": 0.95,
+      "ibid_p": 0.97,
       "ibid_decision": "merge",
       "errors": {}
     },
@@ -216,7 +216,7 @@
       "cross_narrator": false,
       "cosine": 0.5443223897443469,
       "judge": false,
-      "ibid_p": 0.05,
+      "ibid_p": 0.04,
       "ibid_decision": "new",
       "errors": {}
     },
@@ -238,7 +238,7 @@
       "cross_narrator": false,
       "cosine": 0.8917174222260051,
       "judge": true,
-      "ibid_p": 0.97,
+      "ibid_p": 0.98,
       "ibid_decision": "merge",
       "errors": {}
     },
@@ -260,7 +260,7 @@
       "cross_narrator": false,
       "cosine": 0.5034426136290279,
       "judge": false,
-      "ibid_p": 0.03,
+      "ibid_p": 0.02,
       "ibid_decision": "new",
       "errors": {}
     },
@@ -271,8 +271,8 @@
       "cross_narrator": true,
       "cosine": 0.7875368192438102,
       "judge": true,
-      "ibid_p": 0.84,
-      "ibid_decision": "ask",
+      "ibid_p": 0.88,
+      "ibid_decision": "merge",
       "errors": {}
     },
     {
@@ -293,7 +293,7 @@
       "cross_narrator": false,
       "cosine": 0.8498676225329063,
       "judge": true,
-      "ibid_p": 0.96,
+      "ibid_p": 0.97,
       "ibid_decision": "merge",
       "errors": {}
     },
@@ -304,7 +304,7 @@
       "cross_narrator": false,
       "cosine": 0.8033489864148564,
       "judge": true,
-      "ibid_p": 0.95,
+      "ibid_p": 0.94,
       "ibid_decision": "merge",
       "errors": {}
     },
@@ -315,7 +315,7 @@
       "cross_narrator": false,
       "cosine": 0.8736538588218423,
       "judge": true,
-      "ibid_p": 0.96,
+      "ibid_p": 0.97,
       "ibid_decision": "merge",
       "errors": {}
     },
@@ -337,7 +337,7 @@
       "cross_narrator": false,
       "cosine": 0.6491864024927675,
       "judge": false,
-      "ibid_p": 0.1,
+      "ibid_p": 0.05,
       "ibid_decision": "new",
       "errors": {}
     },
@@ -348,7 +348,7 @@
       "cross_narrator": false,
       "cosine": 0.8188405859127311,
       "judge": true,
-      "ibid_p": 0.92,
+      "ibid_p": 0.94,
       "ibid_decision": "merge",
       "errors": {}
     },
@@ -381,7 +381,7 @@
       "cross_narrator": false,
       "cosine": 0.4094201437874275,
       "judge": false,
-      "ibid_p": 0.11,
+      "ibid_p": 0.14,
       "ibid_decision": "new",
       "errors": {}
     },
@@ -392,7 +392,7 @@
       "cross_narrator": false,
       "cosine": 0.5924890051013337,
       "judge": false,
-      "ibid_p": 0.04,
+      "ibid_p": 0.03,
       "ibid_decision": "new",
       "errors": {}
     },
@@ -403,7 +403,7 @@
       "cross_narrator": true,
       "cosine": 0.7010005830837667,
       "judge": true,
-      "ibid_p": 0.96,
+      "ibid_p": 0.97,
       "ibid_decision": "merge",
       "errors": {}
     },
@@ -425,7 +425,7 @@
       "cross_narrator": false,
       "cosine": 0.5458476590973332,
       "judge": false,
-      "ibid_p": 0.05,
+      "ibid_p": 0.04,
       "ibid_decision": "new",
       "errors": {}
     },
@@ -447,7 +447,7 @@
       "cross_narrator": false,
       "cosine": 0.5703828720979122,
       "judge": false,
-      "ibid_p": 0.15,
+      "ibid_p": 0.08,
       "ibid_decision": "new",
       "errors": {}
     },
@@ -458,7 +458,7 @@
       "cross_narrator": false,
       "cosine": 0.30552606214834777,
       "judge": false,
-      "ibid_p": 0.02,
+      "ibid_p": 0.01,
       "ibid_decision": "new",
       "errors": {}
     },
@@ -469,7 +469,7 @@
       "cross_narrator": false,
       "cosine": 0.6999512418902738,
       "judge": false,
-      "ibid_p": 0.13,
+      "ibid_p": 0.04,
       "ibid_decision": "new",
       "errors": {}
     },
@@ -491,7 +491,7 @@
       "cross_narrator": false,
       "cosine": 0.7296965286563389,
       "judge": false,
-      "ibid_p": 0.32,
+      "ibid_p": 0.23,
       "ibid_decision": "new",
       "errors": {}
     },
@@ -524,7 +524,7 @@
       "cross_narrator": false,
       "cosine": 0.876723099494461,
       "judge": true,
-      "ibid_p": 0.98,
+      "ibid_p": 0.99,
       "ibid_decision": "merge",
       "errors": {}
     },
@@ -535,7 +535,7 @@
       "cross_narrator": false,
       "cosine": 0.8814066789190584,
       "judge": true,
-      "ibid_p": 0.96,
+      "ibid_p": 0.98,
       "ibid_decision": "merge",
       "errors": {}
     },
@@ -546,7 +546,7 @@
       "cross_narrator": true,
       "cosine": 0.6536077038684576,
       "judge": true,
-      "ibid_p": 0.92,
+      "ibid_p": 0.9,
       "ibid_decision": "merge",
       "errors": {}
     },
@@ -557,7 +557,7 @@
       "cross_narrator": false,
       "cosine": 0.5343737930797361,
       "judge": false,
-      "ibid_p": 0.06,
+      "ibid_p": 0.04,
       "ibid_decision": "new",
       "errors": {}
     },
@@ -579,7 +579,7 @@
       "cross_narrator": false,
       "cosine": 0.44849502184164836,
       "judge": false,
-      "ibid_p": 0.02,
+      "ibid_p": 0.01,
       "ibid_decision": "new",
       "errors": {}
     },
@@ -590,7 +590,7 @@
       "cross_narrator": false,
       "cosine": 0.5645269477764031,
       "judge": false,
-      "ibid_p": 0.4,
+      "ibid_p": 0.22,
       "ibid_decision": "new",
       "errors": {}
     },
@@ -634,7 +634,7 @@
       "cross_narrator": false,
       "cosine": 0.6104996815101889,
       "judge": false,
-      "ibid_p": 0.1,
+      "ibid_p": 0.07,
       "ibid_decision": "new",
       "errors": {}
     },
@@ -644,8 +644,8 @@
       "same_event": false,
       "cross_narrator": false,
       "cosine": 0.43238427029323556,
-      "judge": true,
-      "ibid_p": 0.09,
+      "judge": false,
+      "ibid_p": 0.07,
       "ibid_decision": "new",
       "errors": {}
     },
@@ -656,7 +656,7 @@
       "cross_narrator": false,
       "cosine": 0.6173706360192146,
       "judge": false,
-      "ibid_p": 0.36,
+      "ibid_p": 0.25,
       "ibid_decision": "new",
       "errors": {}
     },
@@ -667,7 +667,7 @@
       "cross_narrator": false,
       "cosine": 0.6465922846599327,
       "judge": false,
-      "ibid_p": 0.12,
+      "ibid_p": 0.1,
       "ibid_decision": "new",
       "errors": {}
     },
@@ -678,7 +678,7 @@
       "cross_narrator": true,
       "cosine": 0.6814446322797322,
       "judge": true,
-      "ibid_p": 0.95,
+      "ibid_p": 0.96,
       "ibid_decision": "merge",
       "errors": {}
     },
@@ -688,8 +688,8 @@
       "same_event": false,
       "cross_narrator": false,
       "cosine": 0.6036143040278564,
-      "judge": true,
-      "ibid_p": 0.17,
+      "judge": false,
+      "ibid_p": 0.07,
       "ibid_decision": "new",
       "errors": {}
     },
@@ -700,7 +700,7 @@
       "cross_narrator": false,
       "cosine": 0.44118282208680776,
       "judge": false,
-      "ibid_p": 0.19,
+      "ibid_p": 0.11,
       "ibid_decision": "new",
       "errors": {}
     },
@@ -733,7 +733,7 @@
       "cross_narrator": false,
       "cosine": 0.548902438486985,
       "judge": false,
-      "ibid_p": 0.16,
+      "ibid_p": 0.06,
       "ibid_decision": "new",
       "errors": {}
     },
@@ -744,7 +744,7 @@
       "cross_narrator": false,
       "cosine": 0.8521674379594608,
       "judge": true,
-      "ibid_p": 0.93,
+      "ibid_p": 0.94,
       "ibid_decision": "merge",
       "errors": {}
     },
@@ -755,7 +755,7 @@
       "cross_narrator": false,
       "cosine": 0.8522178805520543,
       "judge": true,
-      "ibid_p": 0.96,
+      "ibid_p": 0.97,
       "ibid_decision": "merge",
       "errors": {}
     },
@@ -777,7 +777,7 @@
       "cross_narrator": false,
       "cosine": 0.5374447306538969,
       "judge": false,
-      "ibid_p": 0.2,
+      "ibid_p": 0.09,
       "ibid_decision": "new",
       "errors": {}
     },
@@ -788,7 +788,7 @@
       "cross_narrator": false,
       "cosine": 0.6246172939943858,
       "judge": false,
-      "ibid_p": 0.03,
+      "ibid_p": 0.02,
       "ibid_decision": "new",
       "errors": {}
     },
@@ -799,7 +799,7 @@
       "cross_narrator": false,
       "cosine": 0.788600934538192,
       "judge": false,
-      "ibid_p": 0.1,
+      "ibid_p": 0.04,
       "ibid_decision": "new",
       "errors": {}
     },
@@ -821,7 +821,7 @@
       "cross_narrator": false,
       "cosine": 0.9014877915741429,
       "judge": true,
-      "ibid_p": 0.97,
+      "ibid_p": 0.98,
       "ibid_decision": "merge",
       "errors": {}
     },
@@ -843,7 +843,7 @@
       "cross_narrator": false,
       "cosine": 0.6770404504113403,
       "judge": false,
-      "ibid_p": 0.24,
+      "ibid_p": 0.15,
       "ibid_decision": "new",
       "errors": {}
     },
@@ -854,7 +854,7 @@
       "cross_narrator": false,
       "cosine": 0.8199364877999161,
       "judge": true,
-      "ibid_p": 0.95,
+      "ibid_p": 0.94,
       "ibid_decision": "merge",
       "errors": {}
     },
@@ -865,7 +865,7 @@
       "cross_narrator": false,
       "cosine": 0.560337353535109,
       "judge": false,
-      "ibid_p": 0.1,
+      "ibid_p": 0.07,
       "ibid_decision": "new",
       "errors": {}
     },
@@ -876,7 +876,7 @@
       "cross_narrator": false,
       "cosine": 0.8151982636454284,
       "judge": true,
-      "ibid_p": 0.95,
+      "ibid_p": 0.96,
       "ibid_decision": "merge",
       "errors": {}
     },
@@ -887,7 +887,7 @@
       "cross_narrator": false,
       "cosine": 0.6314043156502033,
       "judge": false,
-      "ibid_p": 0.2,
+      "ibid_p": 0.08,
       "ibid_decision": "new",
       "errors": {}
     },
@@ -898,7 +898,7 @@
       "cross_narrator": false,
       "cosine": 0.8714791068783622,
       "judge": true,
-      "ibid_p": 0.97,
+      "ibid_p": 0.98,
       "ibid_decision": "merge",
       "errors": {}
     },
@@ -909,7 +909,7 @@
       "cross_narrator": true,
       "cosine": 0.7596058027810217,
       "judge": true,
-      "ibid_p": 0.9,
+      "ibid_p": 0.89,
       "ibid_decision": "merge",
       "errors": {}
     },
@@ -920,7 +920,7 @@
       "cross_narrator": false,
       "cosine": 0.5683866468649118,
       "judge": false,
-      "ibid_p": 0.05,
+      "ibid_p": 0.04,
       "ibid_decision": "new",
       "errors": {}
     },
@@ -942,7 +942,7 @@
       "cross_narrator": false,
       "cosine": 0.6169663327628236,
       "judge": false,
-      "ibid_p": 0.08,
+      "ibid_p": 0.05,
       "ibid_decision": "new",
       "errors": {}
     }
