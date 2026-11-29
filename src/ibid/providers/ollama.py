@@ -34,8 +34,11 @@ def _json_candidates(text: str) -> Iterator[Any]:
 
 
 class Ollama:
-    def __init__(self, gw: GatewayClient) -> None:
+    def __init__(self, gw: GatewayClient, reasoning: dict[str, str] | None = None) -> None:
         self.gw = gw
+        # reasoning_effort per model for streamed replies: the voice brain runs with "none", because a thinking
+        # model streams its reasoning first and the caller hears nothing until the answer starts.
+        self.reasoning = dict(reasoning or {})
         # What the model reported using since this client was made (the demo pilot reads it).
         self.usage: dict[str, int] = {"prompt_tokens": 0, "completion_tokens": 0, "calls": 0}
 
@@ -51,6 +54,9 @@ class Ollama:
         self, messages: list[dict[str, Any]], model: str, tools: list[dict[str, Any]] | None = None
     ) -> AsyncIterator[dict[str, Any]]:
         body: dict[str, Any] = {"model": model, "messages": messages, "stream": True}
+        effort = self.reasoning.get(model)
+        if effort:
+            body["reasoning_effort"] = effort
         if tools:
             body["tools"] = tools
         async with self.gw.stream(PROVIDER, "POST", PATH, body) as resp:

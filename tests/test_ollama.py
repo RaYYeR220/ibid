@@ -109,3 +109,21 @@ async def test_chat_json_skips_empty_object_prefix(ollama: Ollama) -> None:
     route = respx.post(URL).respond(200, json=completion('{} then {"a":2}'))
     assert (await ollama.chat_json([], "m1", Out)).a == 2
     assert route.call_count == 1
+
+
+@respx.mock
+async def test_stream_chat_turns_reasoning_down_only_for_the_models_it_is_told(conn: sqlite3.Connection) -> None:
+    sse = 'data: {"choices":[{"delta":{"content":"a"}}]}\n\ndata: [DONE]\n\n'
+    route = respx.post(URL).respond(200, content=sse, headers={"content-type": "text/event-stream"})
+    async with GatewayClient(conn=conn, ids={"ollama": "oc1"}) as gw:
+        ollama = Ollama(gw, reasoning={"brain-m": "none"})
+        [c async for c in ollama.stream_chat([], "brain-m")]
+        [c async for c in ollama.stream_chat([], "other-m")]
+    assert json.loads(route.calls[0].request.content)["reasoning_effort"] == "none"
+    assert "reasoning_effort" not in json.loads(route.calls[1].request.content)
+
+
+def test_ctx_turns_reasoning_down_for_the_voice_brain() -> None:
+    from ibid.config import Settings
+
+    assert Settings().models.brain_reasoning == "none"

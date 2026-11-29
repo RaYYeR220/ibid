@@ -11,6 +11,9 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 
 class Models(BaseModel):
     brain: str = "glm-5.3-flash"
+    # Sent as reasoning_effort on the brain's streamed turns ("" sends nothing). Measured live on 29 Nov 2026
+    # through the gateway: first spoken word 0.44 s with "none" against 1.0-1.5 s with the model's default.
+    brain_reasoning: str = "none"
     extract: str = "gpt-oss:120b"
     write: str = "kimi-k3"
 

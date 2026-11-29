@@ -61,7 +61,7 @@ def build_ctx(
         conn=conn,
         settings=settings,
         gw=gw,
-        ollama=Ollama(gw),
+        ollama=Ollama(gw, {settings.models.brain: settings.models.brain_reasoning}),
         jev=Jev(gw, conn),
         pinecone=Pinecone(gw, settings.pinecone_index),
         box=Box(gw),
