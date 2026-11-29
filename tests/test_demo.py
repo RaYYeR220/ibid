@@ -334,6 +334,8 @@ async def test_seed_order_box_folder_and_summary(
     assert box.folders[family["box_folder_id"]] == ("0", "Ibid — The Hallorans (fictional demo)")
     files = {f["name"]: f["data"].decode() for f in box.files.values()}
     assert "- Walt (grandfather)" in files["family.md"] and "Fictional demo family" in files["family.md"]
+    assert "\nHome: Stroudsburg, Pennsylvania\n" in files["family.md"]
+    assert family["home_place"] == "Stroudsburg, Pennsylvania"
     assert "- [ ] @Walt Ask about the first car he owned" in files["questions.md"]
     queued = ctx.conn.execute("SELECT text, source FROM questions").fetchall()
     assert [tuple(q) for q in queued] == [("Ask about the first car he owned", "family")]
@@ -572,6 +574,22 @@ def test_family_md_parses_with_no_phones() -> None:
         ("Walt", "grandfather", None), ("June", "grandmother", None), ("Gene", "Walt's brother", None),
     ]
     assert parsed.unparsed == []
+
+
+def test_demo_family_sheet_carries_a_fictional_home() -> None:
+    from ibid import familyfile
+
+    home = SHEET.family.home
+    assert home is not None and (home.tag, home.source, home.text) == ("fictional", "family sheet", "Stroudsburg, Pennsylvania")
+    parsed = familyfile.parse_family(seed.family_md(SHEET))
+    assert parsed.home == "Stroudsburg, Pennsylvania" and parsed.unparsed == []
+    doc = raw_doc()
+    doc["family"]["home"]["tag"] = "real"
+    assert any("home" in p for p in check(doc))
+    doc["family"]["home"] = {"tag": "fictional", "source": "family sheet", "text": "12 Main Street"}
+    assert any("home" in p for p in check(doc))
+    del doc["family"]["home"]
+    assert check(doc) == [] and "Home:" not in seed.family_md(personas.Hallorans.model_validate(doc))
 
 
 # persona hygiene (fix round)
@@ -943,6 +961,8 @@ async def test_reset_writes_into_a_fresh_box_folder(ctx: Ctx, folder: Path, monk
     assert ctx.box.folders[second] == ("0", "Ibid — The Hallorans (fictional demo) — reset 1")
     assert {i: dict(f) for i, f in ctx.box.files.items() if f["folder"] == first} == old_files
     assert {f["name"] for f in ctx.box.files.values() if f["folder"] == second} >= {"family.md", "questions.md", "review.md"}
+    family_md = next(f for f in ctx.box.files.values() if f["folder"] == second and f["name"] == "family.md")
+    assert family_md["data"].decode("utf-8") == seed.family_md(SHEET)
 
 
 def test_private_memory_is_junes_last_conversation() -> None:

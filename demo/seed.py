@@ -283,7 +283,7 @@ async def ensure_box(ctx: Ctx, sheet: Hallorans, family_id: int) -> None:
         familyfile.QUESTIONS_FILE: familyfile.QUESTIONS_TEMPLATE + f"- [ ] {spec.question}\n",
     }
     templates = {
-        familyfile.FAMILY_FILE: familyfile.family_template(spec.name),
+        familyfile.FAMILY_FILE: boxsync.family_file_template(family),
         familyfile.QUESTIONS_FILE: familyfile.QUESTIONS_TEMPLATE,
     }
     for name, text in wanted.items():
@@ -307,12 +307,14 @@ def box_folder_name(conn: sqlite3.Connection, sheet: Hallorans) -> str:
 
 
 def family_md(sheet: Hallorans) -> str:
+    """The demo's family.md: its narrators (no phones) and, when the sheet gives one, the family's Home line."""
     lines = "".join(f"- {n.name} ({n.relation})\n" for n in sheet.narrators)
+    home = f"\nHome: {sheet.family.home.text}\n" if sheet.family.home else ""
     return (
         f"# The {sheet.family.name} family\n\n"
         f"> {sheet.family.label}\n\n"
         "Who Ibid calls, one person per line. The phone number and the call time are optional.\n\n"
-        f"{lines}"
+        f"{lines}{home}"
     )
 
 

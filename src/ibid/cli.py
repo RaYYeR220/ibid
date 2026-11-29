@@ -1,12 +1,14 @@
 """Operator commands, run on the Sprite.
 
     python -m ibid.cli init [--show-el-init] [--box-folder ID | --create-box-folder]
-    python -m ibid.cli family add <slug> <name> [--public] [--label TEXT] [--box-folder ID | --create-box-folder]
+    python -m ibid.cli family add <slug> <name> [--public] [--label TEXT] [--home PLACE]
+                                  [--box-folder ID | --create-box-folder]
     python -m ibid.cli family list
 
 init prepares a fresh Sprite before its services start (database, secrets, the guestbook family) and is safe
 to run on every deploy. family add creates a family, or fills in what an existing one is missing; running it
-again changes nothing.
+again changes nothing. --home sets the family's Home (a town, e.g. "Stroudsburg, Pennsylvania"): the family.md
+Ibid writes carries it, and from then on the Home line in family.md is what counts.
 """
 
 import argparse
@@ -19,7 +21,7 @@ from dataclasses import dataclass
 
 from ibid import db
 from ibid.config import Settings, get_settings, load_secrets
-from ibid.familyfile import RESERVED_RELATIONS, flat
+from ibid.familyfile import RESERVED_RELATIONS, flat, home_place
 from ibid.gateway import GatewayClient, GatewayError, current_family
 from ibid.pipeline.rows import GUESTBOOK_SLUG
 from ibid.providers.box import Box
@@ -27,7 +29,7 @@ from ibid.routes.hooks import webhook_secret
 
 USAGE = (
     "usage: python -m ibid.cli init [--show-el-init] [--box-folder ID | --create-box-folder]\n"
-    "       python -m ibid.cli family add <slug> <name> [--public] [--label TEXT] "
+    "       python -m ibid.cli family add <slug> <name> [--public] [--label TEXT] [--home PLACE] "
     "[--box-folder ID | --create-box-folder]\n"
     "       python -m ibid.cli family list"
 )
@@ -56,6 +58,7 @@ class FamilySpec:
     label: str | None = None
     box_folder: str | None = None
     create_box_folder: bool = False
+    home: str | None = None
 
 
 def _open(settings: Settings) -> sqlite3.Connection:
@@ -77,15 +80,17 @@ async def create_box_folder(settings: Settings, conn: sqlite3.Connection, name: 
 
 
 def ensure_family(conn: sqlite3.Connection, spec: FamilySpec, *, update: bool = True) -> tuple[int, bool]:
-    """The family row for spec.slug: created when missing (pinecone_ns = slug); otherwise name and label are
-    updated when update is set, public only ever turned on, pinecone_ns and the Box folder only filled in
-    when missing. A different Box folder than the one stored is refused. Returns (id, created)."""
+    """The family row for spec.slug: created when missing (pinecone_ns = slug); otherwise name, label and home
+    are updated when update is set (label and home only when given), public only ever turned on, pinecone_ns
+    and the Box folder only filled in when missing. A different Box folder than the one stored is refused.
+    Returns (id, created)."""
     with db.transaction(conn):
         row = conn.execute("SELECT * FROM families WHERE slug=?", (spec.slug,)).fetchone()
         if row is None:
             cur = conn.execute(
-                "INSERT INTO families(slug, name, box_folder_id, pinecone_ns, public, label) VALUES(?,?,?,?,?,?)",
-                (spec.slug, spec.name, spec.box_folder, spec.slug, int(spec.public), spec.label),
+                "INSERT INTO families(slug, name, box_folder_id, pinecone_ns, public, label, home_place) "
+                "VALUES(?,?,?,?,?,?,?)",
+                (spec.slug, spec.name, spec.box_folder, spec.slug, int(spec.public), spec.label, spec.home),
             )
             return int(cur.lastrowid or 0), True
         family_id = int(row["id"])
@@ -98,6 +103,8 @@ def ensure_family(conn: sqlite3.Connection, spec: FamilySpec, *, update: bool = 
             changes["name"] = spec.name
         if update and spec.label is not None and row["label"] != spec.label:
             changes["label"] = spec.label
+        if update and spec.home is not None and row["home_place"] != spec.home:
+            changes["home_place"] = spec.home
         if spec.public and not row["public"]:
             changes["public"] = 1
         if not row["pinecone_ns"]:
@@ -228,6 +235,7 @@ def _parser() -> argparse.ArgumentParser:
     add.add_argument("name")
     add.add_argument("--public", action="store_true")
     add.add_argument("--label")
+    add.add_argument("--home")
     box = add.add_mutually_exclusive_group()
     box.add_argument("--box-folder")
     box.add_argument("--create-box-folder", action="store_true")
@@ -246,6 +254,11 @@ def _checked(args: argparse.Namespace) -> None:
             raise UsageError("the family name may not be empty")
         if args.label is not None and not flat(args.label):
             raise UsageError("the label may not be empty")
+        if args.home is not None:
+            if args.slug == GUESTBOOK_SLUG:
+                raise UsageError("the guestbook has no home: its callers come from anywhere")
+            if home_place(args.home) is None:
+                raise UsageError('the home is a town, e.g. "Stroudsburg, Pennsylvania" (no street number or zip code)')
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -268,6 +281,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             flat(args.label) if args.label is not None else None,
             args.box_folder,
             args.create_box_folder,
+            home_place(args.home) if args.home is not None else None,
         )
         settings = get_settings()
         conn = _open(settings)
@@ -278,7 +292,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             conn.close()
         print(
             f"family {row['slug']} (id {row['id']}): {row['name']}, {'public' if row['public'] else 'private'}, "
-            f"Box folder {row['box_folder_id'] or 'not set'}, memory namespace {row['pinecone_ns']}"
+            f"Box folder {row['box_folder_id'] or 'not set'}, memory namespace {row['pinecone_ns']}, "
+            f"home {row['home_place'] or 'not set'}"
         )
         return 0
     except Refused as exc:

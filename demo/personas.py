@@ -7,6 +7,8 @@ from typing import Any, Literal
 import yaml
 from pydantic import BaseModel, Field, ValidationError
 
+from ibid.familyfile import home_place
+
 DEMO_DIR = Path(__file__).resolve().parent
 PERSONA_FILE = DEMO_DIR / "halloran.yaml"
 TRANSCRIPTS_DIR = DEMO_DIR / "transcripts"
@@ -72,6 +74,7 @@ class FamilySpec(BaseModel):
     label: str
     box_folder: str
     question: str
+    home: Fact | None = None
 
 
 class PlanStep(BaseModel):
@@ -119,7 +122,10 @@ def check_sheet(sheet: Hallorans) -> list[str]:
         problems.append("family must be slug 'hallorans' and public")
     if "fictional" not in sheet.family.label.lower():
         problems.append("family label must say fictional")
-    keys = [n.key for n in sheet.narrators]
+    home = sheet.family.home
+    if home is not None and (home.tag != "fictional" or home_place(home.text) != home.text):
+        problems.append("the family's home must be tagged fictional and be a town, e.g. 'Stroudsburg, Pennsylvania'")
+    keys =[n.key for n in sheet.narrators]
     if len(set(keys)) != len(keys):
         problems.append("duplicate narrator keys")
     if {"walt", "june", "gene"} - set(keys):

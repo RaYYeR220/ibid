@@ -12,6 +12,8 @@ family:
   label: "Fictional demo family — every person and line is invented; dates, weather and prices are real records"
   box_folder: "Ibid — The Hallorans (fictional demo)"
   question: "@Walt Ask about the first car he owned"
+  # The Home line of the family's family.md: where Ibid looks up the weather when a story names no place.
+  home: {tag: fictional, source: "family sheet", text: "Stroudsburg, Pennsylvania"}
 
 # Six simulated conversations, run in this order. started_at follows the suggested call dates (Sundays).
 plan:

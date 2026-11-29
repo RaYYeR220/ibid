@@ -144,6 +144,28 @@ def test_cli_family_add_creates_the_box_folder_once(
         get_settings.cache_clear()
 
 
+def test_cli_family_add_sets_the_home(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    data = _env(tmp_path, monkeypatch)
+    try:
+        args = ["family", "add", "hallorans", "Halloran", "--home", "  Stroudsburg ,Pennsylvania "]
+        assert cli.main(args) == 0
+        assert cli.main(args) == 0
+        [row] = _families(data)
+        assert row["home_place"] == "Stroudsburg, Pennsylvania"
+        assert "home Stroudsburg, Pennsylvania" in capsys.readouterr().out
+        assert cli.main(["family", "add", "hallorans", "Halloran"]) == 0
+        assert _families(data)[0]["home_place"] == "Stroudsburg, Pennsylvania"
+        assert cli.main(["family", "add", "hallorans", "Halloran", "--home", "Scranton, PA"]) == 0
+        assert _families(data)[0]["home_place"] == "Scranton, PA"
+        assert cli.main(["family", "add", "smiths", "Smith"]) == 0
+        assert _families(data)[1]["home_place"] is None
+        assert "home not set" in capsys.readouterr().out
+    finally:
+        get_settings.cache_clear()
+
+
 @pytest.mark.parametrize(
     "args",
     [
@@ -151,6 +173,9 @@ def test_cli_family_add_creates_the_box_folder_once(
         ["family", "add", "ok", ""],
         ["family", "add", "ok", "X", "--box-folder", "1", "--create-box-folder"],
         ["family", "add", "ok", "X", "--box-folder", "abc/../1"],
+        ["family", "add", "ok", "X", "--home", ""],
+        ["family", "add", "ok", "X", "--home", "12 Main Street, Stroudsburg"],
+        ["family", "add", "guestbook", "Guestbook", "--home", "Stroudsburg, Pennsylvania"],
         ["family"],
     ],
 )
