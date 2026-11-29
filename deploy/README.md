@@ -68,7 +68,10 @@ every browser caller shares one address and the per-IP session limit becomes a g
 
 1. Import the Twilio number in ElevenLabs (Phone numbers, Import from Twilio) and note its phone number id.
 2. Create a workspace secret holding Ibid's LLM bearer: its value is the `llm` entry of `secrets.json`
-   (read it the same way as the admin secret). Note the secret id.
+   (read it the same way as the admin secret). The ElevenLabs connector does not allow the secrets
+   endpoint, so create it in the ElevenLabs dashboard, or from your own machine with your ElevenLabs key
+   (`POST https://api.elevenlabs.io/v1/convai/secrets` with `{"type":"new","name":...,"value":...}`).
+   Note the secret id.
 3. Create the agent and assign the number:
    ```
    curl -X POST $URL/api/setup/agent -H "Authorization: Bearer <admin>" -H 'Content-Type: application/json' \
