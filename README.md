@@ -239,9 +239,38 @@ to `results/eval-runs.jsonl`, and a second full run of the same eval needs a sta
 numbers. How the ground truth was gathered: [eval/DATASETS.md](eval/DATASETS.md).
 
 <!-- ibid:numbers:start -->
-Retelling eval: not run yet.
+### Retelling: same story or a different one?
 
-Footnotes eval: not run yet.
+78 of 78 items, generated 2026-11-29T03:58:30+00:00.
+
+This is full run attempt 1 of this eval — every attempt is listed in results/eval-runs.jsonl.
+
+| Method | Scored (errors) | False merges | Merged (recall) | Sent to review |
+|---|---|---|---|---|
+| Cosine of embeddings (tuned threshold, cross-fitted) | 78 (0) | 11.9% | 86.1% | none |
+| Single LLM yes/no | 78 (0) | 4.8% | 100.0% | none |
+| Ibid (Jev, auto above the ask band) | 78 (0) | 0.0% | 94.4% | 2.6% |
+
+Cosine thresholds: 0.654 tuned on even ids (false merges 20.0% on odd ids), 0.752 tuned on odd ids (false merges 0.0% on even ids). At Ibid's auto-merge recall, cosine would make 7.1% false merges.
+
+Ibid sends 5.6% of same-story pairs and 0.0% of different-story pairs to the family for review. Brier score of Jev's probability: 0.013. Same story told by a different narrator (6 pairs): Ibid auto-merges 66.7%, cosine 50.0%, LLM yes/no 100.0%.
+
+T1 (Ibid false-merge rate ≤ 5.0%): met. T2 (Ibid false-merge rate ≤ half of the cosine baseline's false-merge rate, on the 78 pairs both scored: Ibid 0.0%, cosine 11.9%): met. Retell target: met. Ibid still auto-merges 94.4% of same-story pairs and sends 2.6% of pairs to review.
+
+### Footnotes: what the record says
+
+52 of 52 items, generated 2026-11-29T04:09:24+00:00.
+
+This is full run attempt 1 of this eval — every attempt is listed in results/eval-runs.jsonl.
+
+| Method | Scored (errors) | False "contradicts" | Supported claims confirmed | Abstains |
+|---|---|---|---|---|
+| LLM from memory | 52 (0) | 9.6% | 67.9% | 26.9% |
+| Ibid (route, public record, verdict) | 52 (0) | 0.0% | 32.1% | 65.4% |
+
+Ibid catches 56.2% of the claims the record contradicts (LLM from memory: 62.5%).
+
+T3 (Ibid false-contradicts ≤ 2 of 52 AND strictly below the LLM-memory baseline; on the 52 claims both scored: Ibid 0, LLM from memory 5). Footnotes target (T3): met. Ibid still confirms 32.1% of supported claims and abstains on 65.4%.
 
 Eval notes: Ibid's retell state is built without a story title or summary (the eval stories have none), so Ibid is slightly handicapped against production. The cosine false-merge rate at Ibid's auto-merge recall is computed in-sample (threshold picked on the same pairs it is scored on), which is generous to cosine. The footnotes eval scores extracted claims, not full tellings; extracting claims from a telling is not evaluated. The "newspaper" kind includes events after 1964, and Wikipedia stands in for the newspaper archive. Costs in the results are estimates from per-call rates; check the provider balances before and after a run.
 <!-- ibid:numbers:end -->

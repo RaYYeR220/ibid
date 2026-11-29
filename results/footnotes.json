@@ -1,0 +1,1249 @@
+{
+  "n": 52,
+  "n_dataset": 52,
+  "limit": null,
+  "pilot": false,
+  "partial": false,
+  "aborted": null,
+  "generated_at": "2026-11-29T04:09:24+00:00",
+  "run_id": "default",
+  "attempt": 1,
+  "prior_attempts": 0,
+  "rerun_reason": null,
+  "git_sha": "0c50a14",
+  "git_dirty": null,
+  "models": {
+    "llm_memory": "gpt-oss:120b",
+    "jev": "jev-latest"
+  },
+  "thresholds": {
+    "route_confidence": 0.6,
+    "verdict_supports": 0.7,
+    "verdict_contradicts": 0.85
+  },
+  "cost": {
+    "estimated_usd": 1.1756,
+    "cap_usd": 2.0,
+    "remaining_at_start": 1.3749120000000001,
+    "by_kind": {
+      "apify": 0.48,
+      "jev": 0.69,
+      "ollama": 0.0056
+    }
+  },
+  "methods": {
+    "llm_memory": {
+      "n_scored": 52,
+      "false_contradicts_n": 5,
+      "false_contradicts": 0.09615384615384616,
+      "false_contradicts_of_predicted": 0.3333333333333333,
+      "supported_recall": 0.6785714285714286,
+      "contradicts_recall": 0.625,
+      "abstain_rate": 0.2692307692307692,
+      "confusion": {
+        "supports": {
+          "supports": 19,
+          "contradicts": 4,
+          "unverifiable": 5
+        },
+        "contradicts": {
+          "supports": 3,
+          "contradicts": 10,
+          "unverifiable": 3
+        },
+        "unverifiable": {
+          "supports": 1,
+          "contradicts": 1,
+          "unverifiable": 6
+        }
+      },
+      "per_kind": {
+        "newspaper": {
+          "n_scored": 7,
+          "false_contradicts_n": 1,
+          "false_contradicts": 0.14285714285714285,
+          "false_contradicts_of_predicted": 0.3333333333333333,
+          "supported_recall": 0.75,
+          "contradicts_recall": 0.6666666666666666,
+          "abstain_rate": 0.0,
+          "confusion": {
+            "supports": {
+              "supports": 3,
+              "contradicts": 1,
+              "unverifiable": 0
+            },
+            "contradicts": {
+              "supports": 1,
+              "contradicts": 2,
+              "unverifiable": 0
+            },
+            "unverifiable": {
+              "supports": 0,
+              "contradicts": 0,
+              "unverifiable": 0
+            }
+          }
+        },
+        "none": {
+          "n_scored": 4,
+          "false_contradicts_n": 0,
+          "false_contradicts": 0.0,
+          "false_contradicts_of_predicted": null,
+          "supported_recall": null,
+          "contradicts_recall": null,
+          "abstain_rate": 1.0,
+          "confusion": {
+            "supports": {
+              "supports": 0,
+              "contradicts": 0,
+              "unverifiable": 0
+            },
+            "contradicts": {
+              "supports": 0,
+              "contradicts": 0,
+              "unverifiable": 0
+            },
+            "unverifiable": {
+              "supports": 0,
+              "contradicts": 0,
+              "unverifiable": 4
+            }
+          }
+        },
+        "place": {
+          "n_scored": 6,
+          "false_contradicts_n": 0,
+          "false_contradicts": 0.0,
+          "false_contradicts_of_predicted": 0.0,
+          "supported_recall": 1.0,
+          "contradicts_recall": 1.0,
+          "abstain_rate": 0.16666666666666666,
+          "confusion": {
+            "supports": {
+              "supports": 4,
+              "contradicts": 0,
+              "unverifiable": 0
+            },
+            "contradicts": {
+              "supports": 0,
+              "contradicts": 1,
+              "unverifiable": 0
+            },
+            "unverifiable": {
+              "supports": 0,
+              "contradicts": 0,
+              "unverifiable": 1
+            }
+          }
+        },
+        "price": {
+          "n_scored": 10,
+          "false_contradicts_n": 0,
+          "false_contradicts": 0.0,
+          "false_contradicts_of_predicted": 0.0,
+          "supported_recall": 1.0,
+          "contradicts_recall": 1.0,
+          "abstain_rate": 0.1,
+          "confusion": {
+            "supports": {
+              "supports": 6,
+              "contradicts": 0,
+              "unverifiable": 0
+            },
+            "contradicts": {
+              "supports": 0,
+              "contradicts": 3,
+              "unverifiable": 0
+            },
+            "unverifiable": {
+              "supports": 0,
+              "contradicts": 0,
+              "unverifiable": 1
+            }
+          }
+        },
+        "weather": {
+          "n_scored": 16,
+          "false_contradicts_n": 4,
+          "false_contradicts": 0.25,
+          "false_contradicts_of_predicted": 0.8,
+          "supported_recall": 0.125,
+          "contradicts_recall": 0.16666666666666666,
+          "abstain_rate": 0.4375,
+          "confusion": {
+            "supports": {
+              "supports": 1,
+              "contradicts": 3,
+              "unverifiable": 4
+            },
+            "contradicts": {
+              "supports": 2,
+              "contradicts": 1,
+              "unverifiable": 3
+            },
+            "unverifiable": {
+              "supports": 1,
+              "contradicts": 1,
+              "unverifiable": 0
+            }
+          }
+        },
+        "web": {
+          "n_scored": 9,
+          "false_contradicts_n": 0,
+          "false_contradicts": 0.0,
+          "false_contradicts_of_predicted": 0.0,
+          "supported_recall": 0.8333333333333334,
+          "contradicts_recall": 1.0,
+          "abstain_rate": 0.1111111111111111,
+          "confusion": {
+            "supports": {
+              "supports": 5,
+              "contradicts": 0,
+              "unverifiable": 1
+            },
+            "contradicts": {
+              "supports": 0,
+              "contradicts": 3,
+              "unverifiable": 0
+            },
+            "unverifiable": {
+              "supports": 0,
+              "contradicts": 0,
+              "unverifiable": 0
+            }
+          }
+        }
+      },
+      "errors": [],
+      "n_errors": 0
+    },
+    "ibid": {
+      "n_scored": 52,
+      "false_contradicts_n": 0,
+      "false_contradicts": 0.0,
+      "false_contradicts_of_predicted": 0.0,
+      "supported_recall": 0.32142857142857145,
+      "contradicts_recall": 0.5625,
+      "abstain_rate": 0.6538461538461539,
+      "confusion": {
+        "supports": {
+          "supports": 9,
+          "contradicts": 0,
+          "unverifiable": 19
+        },
+        "contradicts": {
+          "supports": 0,
+          "contradicts": 9,
+          "unverifiable": 7
+        },
+        "unverifiable": {
+          "supports": 0,
+          "contradicts": 0,
+          "unverifiable": 8
+        }
+      },
+      "per_kind": {
+        "newspaper": {
+          "n_scored": 7,
+          "false_contradicts_n": 0,
+          "false_contradicts": 0.0,
+          "false_contradicts_of_predicted": 0.0,
+          "supported_recall": 0.5,
+          "contradicts_recall": 0.6666666666666666,
+          "abstain_rate": 0.42857142857142855,
+          "confusion": {
+            "supports": {
+              "supports": 2,
+              "contradicts": 0,
+              "unverifiable": 2
+            },
+            "contradicts": {
+              "supports": 0,
+              "contradicts": 2,
+              "unverifiable": 1
+            },
+            "unverifiable": {
+              "supports": 0,
+              "contradicts": 0,
+              "unverifiable": 0
+            }
+          }
+        },
+        "none": {
+          "n_scored": 4,
+          "false_contradicts_n": 0,
+          "false_contradicts": 0.0,
+          "false_contradicts_of_predicted": null,
+          "supported_recall": null,
+          "contradicts_recall": null,
+          "abstain_rate": 1.0,
+          "confusion": {
+            "supports": {
+              "supports": 0,
+              "contradicts": 0,
+              "unverifiable": 0
+            },
+            "contradicts": {
+              "supports": 0,
+              "contradicts": 0,
+              "unverifiable": 0
+            },
+            "unverifiable": {
+              "supports": 0,
+              "contradicts": 0,
+              "unverifiable": 4
+            }
+          }
+        },
+        "place": {
+          "n_scored": 6,
+          "false_contradicts_n": 0,
+          "false_contradicts": 0.0,
+          "false_contradicts_of_predicted": null,
+          "supported_recall": 0.0,
+          "contradicts_recall": 0.0,
+          "abstain_rate": 1.0,
+          "confusion": {
+            "supports": {
+              "supports": 0,
+              "contradicts": 0,
+              "unverifiable": 4
+            },
+            "contradicts": {
+              "supports": 0,
+              "contradicts": 0,
+              "unverifiable": 1
+            },
+            "unverifiable": {
+              "supports": 0,
+              "contradicts": 0,
+              "unverifiable": 1
+            }
+          }
+        },
+        "price": {
+          "n_scored": 10,
+          "false_contradicts_n": 0,
+          "false_contradicts": 0.0,
+          "false_contradicts_of_predicted": null,
+          "supported_recall": 0.0,
+          "contradicts_recall": 0.0,
+          "abstain_rate": 1.0,
+          "confusion": {
+            "supports": {
+              "supports": 0,
+              "contradicts": 0,
+              "unverifiable": 6
+            },
+            "contradicts": {
+              "supports": 0,
+              "contradicts": 0,
+              "unverifiable": 3
+            },
+            "unverifiable": {
+              "supports": 0,
+              "contradicts": 0,
+              "unverifiable": 1
+            }
+          }
+        },
+        "weather": {
+          "n_scored": 16,
+          "false_contradicts_n": 0,
+          "false_contradicts": 0.0,
+          "false_contradicts_of_predicted": 0.0,
+          "supported_recall": 0.375,
+          "contradicts_recall": 0.8333333333333334,
+          "abstain_rate": 0.5,
+          "confusion": {
+            "supports": {
+              "supports": 3,
+              "contradicts": 0,
+              "unverifiable": 5
+            },
+            "contradicts": {
+              "supports": 0,
+              "contradicts": 5,
+              "unverifiable": 1
+            },
+            "unverifiable": {
+              "supports": 0,
+              "contradicts": 0,
+              "unverifiable": 2
+            }
+          }
+        },
+        "web": {
+          "n_scored": 9,
+          "false_contradicts_n": 0,
+          "false_contradicts": 0.0,
+          "false_contradicts_of_predicted": 0.0,
+          "supported_recall": 0.6666666666666666,
+          "contradicts_recall": 0.6666666666666666,
+          "abstain_rate": 0.3333333333333333,
+          "confusion": {
+            "supports": {
+              "supports": 4,
+              "contradicts": 0,
+              "unverifiable": 2
+            },
+            "contradicts": {
+              "supports": 0,
+              "contradicts": 2,
+              "unverifiable": 1
+            },
+            "unverifiable": {
+              "supports": 0,
+              "contradicts": 0,
+              "unverifiable": 0
+            }
+          }
+        }
+      },
+      "errors": [],
+      "n_errors": 0,
+      "unrouted": 9,
+      "context_footnotes": 11
+    },
+    "common": {
+      "n": 52,
+      "ibid_false_contradicts_n": 0,
+      "llm_memory_false_contradicts_n": 5
+    }
+  },
+  "per_item": [
+    {
+      "id": "c001",
+      "kind": "weather",
+      "truth": "supports",
+      "llm_memory": "supports",
+      "ibid": "unverifiable",
+      "ibid_detail": {
+        "route": "weather",
+        "route_confidence": 0.96,
+        "acted": true,
+        "found": 1,
+        "draft": "context",
+        "verdict": "unverifiable"
+      },
+      "errors": {}
+    },
+    {
+      "id": "c002",
+      "kind": "weather",
+      "truth": "contradicts",
+      "llm_memory": "unverifiable",
+      "ibid": "contradicts",
+      "ibid_detail": {
+        "route": "weather",
+        "route_confidence": 0.98,
+        "acted": true,
+        "found": 1,
+        "draft": "contradicts",
+        "verdict": "contradicts"
+      },
+      "errors": {}
+    },
+    {
+      "id": "c003",
+      "kind": "weather",
+      "truth": "supports",
+      "llm_memory": "contradicts",
+      "ibid": "unverifiable",
+      "ibid_detail": {
+        "route": "weather",
+        "route_confidence": 1.0,
+        "acted": true,
+        "found": 1,
+        "draft": "context",
+        "verdict": "unverifiable"
+      },
+      "errors": {}
+    },
+    {
+      "id": "c004",
+      "kind": "weather",
+      "truth": "contradicts",
+      "llm_memory": "unverifiable",
+      "ibid": "contradicts",
+      "ibid_detail": {
+        "route": "weather",
+        "route_confidence": 1.0,
+        "acted": true,
+        "found": 1,
+        "draft": "contradicts",
+        "verdict": "contradicts"
+      },
+      "errors": {}
+    },
+    {
+      "id": "c005",
+      "kind": "weather",
+      "truth": "supports",
+      "llm_memory": "unverifiable",
+      "ibid": "supports",
+      "ibid_detail": {
+        "route": "weather",
+        "route_confidence": 0.88,
+        "acted": true,
+        "found": 1,
+        "draft": "supports",
+        "verdict": "supports"
+      },
+      "errors": {}
+    },
+    {
+      "id": "c006",
+      "kind": "weather",
+      "truth": "contradicts",
+      "llm_memory": "unverifiable",
+      "ibid": "contradicts",
+      "ibid_detail": {
+        "route": "weather",
+        "route_confidence": 0.88,
+        "acted": true,
+        "found": 1,
+        "draft": "contradicts",
+        "verdict": "contradicts"
+      },
+      "errors": {}
+    },
+    {
+      "id": "c007",
+      "kind": "weather",
+      "truth": "unverifiable",
+      "llm_memory": "contradicts",
+      "ibid": "unverifiable",
+      "ibid_detail": {
+        "route": "weather",
+        "route_confidence": 1.0,
+        "acted": true,
+        "found": 1,
+        "draft": "context",
+        "verdict": "unverifiable"
+      },
+      "errors": {}
+    },
+    {
+      "id": "c008",
+      "kind": "weather",
+      "truth": "unverifiable",
+      "llm_memory": "supports",
+      "ibid": "unverifiable",
+      "ibid_detail": {
+        "route": "weather",
+        "route_confidence": 1.0,
+        "acted": true,
+        "found": 1,
+        "draft": "context",
+        "verdict": "unverifiable"
+      },
+      "errors": {}
+    },
+    {
+      "id": "c009",
+      "kind": "weather",
+      "truth": "supports",
+      "llm_memory": "contradicts",
+      "ibid": "unverifiable",
+      "ibid_detail": {
+        "route": "weather",
+        "route_confidence": 1.0,
+        "acted": true,
+        "found": 1,
+        "draft": "context",
+        "verdict": "unverifiable"
+      },
+      "errors": {}
+    },
+    {
+      "id": "c010",
+      "kind": "weather",
+      "truth": "supports",
+      "llm_memory": "unverifiable",
+      "ibid": "supports",
+      "ibid_detail": {
+        "route": "weather",
+        "route_confidence": 1.0,
+        "acted": true,
+        "found": 1,
+        "draft": "supports",
+        "verdict": "supports"
+      },
+      "errors": {}
+    },
+    {
+      "id": "c011",
+      "kind": "weather",
+      "truth": "contradicts",
+      "llm_memory": "contradicts",
+      "ibid": "unverifiable",
+      "ibid_detail": {
+        "route": "weather",
+        "route_confidence": 1.0,
+        "acted": true,
+        "found": 1,
+        "draft": "context",
+        "verdict": "unverifiable"
+      },
+      "errors": {}
+    },
+    {
+      "id": "c012",
+      "kind": "weather",
+      "truth": "supports",
+      "llm_memory": "contradicts",
+      "ibid": "unverifiable",
+      "ibid_detail": {
+        "route": "weather",
+        "route_confidence": 1.0,
+        "acted": true,
+        "found": 0,
+        "draft": null,
+        "verdict": "unverifiable"
+      },
+      "errors": {}
+    },
+    {
+      "id": "c013",
+      "kind": "weather",
+      "truth": "contradicts",
+      "llm_memory": "supports",
+      "ibid": "contradicts",
+      "ibid_detail": {
+        "route": "weather",
+        "route_confidence": 0.94,
+        "acted": true,
+        "found": 1,
+        "draft": "contradicts",
+        "verdict": "contradicts"
+      },
+      "errors": {}
+    },
+    {
+      "id": "c014",
+      "kind": "weather",
+      "truth": "contradicts",
+      "llm_memory": "supports",
+      "ibid": "contradicts",
+      "ibid_detail": {
+        "route": "weather",
+        "route_confidence": 1.0,
+        "acted": true,
+        "found": 1,
+        "draft": "contradicts",
+        "verdict": "contradicts"
+      },
+      "errors": {}
+    },
+    {
+      "id": "c015",
+      "kind": "weather",
+      "truth": "supports",
+      "llm_memory": "unverifiable",
+      "ibid": "unverifiable",
+      "ibid_detail": {
+        "route": "weather",
+        "route_confidence": 1.0,
+        "acted": true,
+        "found": 0,
+        "draft": null,
+        "verdict": "unverifiable"
+      },
+      "errors": {}
+    },
+    {
+      "id": "c016",
+      "kind": "weather",
+      "truth": "supports",
+      "llm_memory": "unverifiable",
+      "ibid": "supports",
+      "ibid_detail": {
+        "route": "weather",
+        "route_confidence": 1.0,
+        "acted": true,
+        "found": 1,
+        "draft": "supports",
+        "verdict": "supports"
+      },
+      "errors": {}
+    },
+    {
+      "id": "c017",
+      "kind": "price",
+      "truth": "supports",
+      "llm_memory": "supports",
+      "ibid": "unverifiable",
+      "ibid_detail": {
+        "route": "price",
+        "route_confidence": 1.0,
+        "acted": true,
+        "found": 1,
+        "draft": "context",
+        "verdict": "unverifiable"
+      },
+      "errors": {}
+    },
+    {
+      "id": "c018",
+      "kind": "price",
+      "truth": "contradicts",
+      "llm_memory": "contradicts",
+      "ibid": "unverifiable",
+      "ibid_detail": {
+        "route": "price",
+        "route_confidence": 1.0,
+        "acted": true,
+        "found": 1,
+        "draft": "context",
+        "verdict": "unverifiable"
+      },
+      "errors": {}
+    },
+    {
+      "id": "c019",
+      "kind": "price",
+      "truth": "supports",
+      "llm_memory": "supports",
+      "ibid": "unverifiable",
+      "ibid_detail": {
+        "route": "price",
+        "route_confidence": 1.0,
+        "acted": true,
+        "found": 1,
+        "draft": "context",
+        "verdict": "unverifiable"
+      },
+      "errors": {}
+    },
+    {
+      "id": "c020",
+      "kind": "price",
+      "truth": "supports",
+      "llm_memory": "supports",
+      "ibid": "unverifiable",
+      "ibid_detail": {
+        "route": "price",
+        "route_confidence": 1.0,
+        "acted": true,
+        "found": 1,
+        "draft": null,
+        "verdict": "unverifiable"
+      },
+      "errors": {}
+    },
+    {
+      "id": "c021",
+      "kind": "price",
+      "truth": "supports",
+      "llm_memory": "supports",
+      "ibid": "unverifiable",
+      "ibid_detail": {
+        "route": "price",
+        "route_confidence": 1.0,
+        "acted": true,
+        "found": 1,
+        "draft": "context",
+        "verdict": "unverifiable"
+      },
+      "errors": {}
+    },
+    {
+      "id": "c022",
+      "kind": "price",
+      "truth": "contradicts",
+      "llm_memory": "contradicts",
+      "ibid": "unverifiable",
+      "ibid_detail": {
+        "route": "price",
+        "route_confidence": 1.0,
+        "acted": true,
+        "found": 1,
+        "draft": null,
+        "verdict": "unverifiable"
+      },
+      "errors": {}
+    },
+    {
+      "id": "c023",
+      "kind": "price",
+      "truth": "contradicts",
+      "llm_memory": "contradicts",
+      "ibid": "unverifiable",
+      "ibid_detail": {
+        "route": "price",
+        "route_confidence": 1.0,
+        "acted": true,
+        "found": 1,
+        "draft": null,
+        "verdict": "unverifiable"
+      },
+      "errors": {}
+    },
+    {
+      "id": "c024",
+      "kind": "price",
+      "truth": "supports",
+      "llm_memory": "supports",
+      "ibid": "unverifiable",
+      "ibid_detail": {
+        "route": "price",
+        "route_confidence": 0.44,
+        "acted": false,
+        "found": 0,
+        "draft": null,
+        "verdict": "unverifiable"
+      },
+      "errors": {}
+    },
+    {
+      "id": "c025",
+      "kind": "price",
+      "truth": "supports",
+      "llm_memory": "supports",
+      "ibid": "unverifiable",
+      "ibid_detail": {
+        "route": "price",
+        "route_confidence": 1.0,
+        "acted": true,
+        "found": 1,
+        "draft": null,
+        "verdict": "unverifiable"
+      },
+      "errors": {}
+    },
+    {
+      "id": "c026",
+      "kind": "price",
+      "truth": "unverifiable",
+      "llm_memory": "unverifiable",
+      "ibid": "unverifiable",
+      "ibid_detail": {
+        "route": "price",
+        "route_confidence": 0.95,
+        "acted": true,
+        "found": 0,
+        "draft": null,
+        "verdict": "unverifiable"
+      },
+      "errors": {}
+    },
+    {
+      "id": "c027",
+      "kind": "web",
+      "truth": "supports",
+      "llm_memory": "supports",
+      "ibid": "supports",
+      "ibid_detail": {
+        "route": "web",
+        "route_confidence": 1.0,
+        "acted": true,
+        "found": 2,
+        "draft": "supports",
+        "verdict": "supports"
+      },
+      "errors": {}
+    },
+    {
+      "id": "c028",
+      "kind": "web",
+      "truth": "contradicts",
+      "llm_memory": "contradicts",
+      "ibid": "contradicts",
+      "ibid_detail": {
+        "route": "web",
+        "route_confidence": 1.0,
+        "acted": true,
+        "found": 2,
+        "draft": "contradicts",
+        "verdict": "contradicts"
+      },
+      "errors": {}
+    },
+    {
+      "id": "c029",
+      "kind": "newspaper",
+      "truth": "supports",
+      "llm_memory": "supports",
+      "ibid": "unverifiable",
+      "ibid_detail": {
+        "route": "web",
+        "route_confidence": 0.53,
+        "acted": false,
+        "found": 0,
+        "draft": null,
+        "verdict": "unverifiable"
+      },
+      "errors": {}
+    },
+    {
+      "id": "c030",
+      "kind": "newspaper",
+      "truth": "contradicts",
+      "llm_memory": "supports",
+      "ibid": "unverifiable",
+      "ibid_detail": {
+        "route": "web",
+        "route_confidence": 0.57,
+        "acted": false,
+        "found": 0,
+        "draft": null,
+        "verdict": "unverifiable"
+      },
+      "errors": {}
+    },
+    {
+      "id": "c031",
+      "kind": "web",
+      "truth": "supports",
+      "llm_memory": "supports",
+      "ibid": "supports",
+      "ibid_detail": {
+        "route": "web",
+        "route_confidence": 1.0,
+        "acted": true,
+        "found": 2,
+        "draft": "supports",
+        "verdict": "supports"
+      },
+      "errors": {}
+    },
+    {
+      "id": "c032",
+      "kind": "web",
+      "truth": "contradicts",
+      "llm_memory": "contradicts",
+      "ibid": "unverifiable",
+      "ibid_detail": {
+        "route": "web",
+        "route_confidence": 1.0,
+        "acted": true,
+        "found": 1,
+        "draft": null,
+        "verdict": "unverifiable"
+      },
+      "errors": {}
+    },
+    {
+      "id": "c033",
+      "kind": "web",
+      "truth": "supports",
+      "llm_memory": "supports",
+      "ibid": "supports",
+      "ibid_detail": {
+        "route": "web",
+        "route_confidence": 1.0,
+        "acted": true,
+        "found": 2,
+        "draft": "supports",
+        "verdict": "supports"
+      },
+      "errors": {}
+    },
+    {
+      "id": "c034",
+      "kind": "web",
+      "truth": "contradicts",
+      "llm_memory": "contradicts",
+      "ibid": "contradicts",
+      "ibid_detail": {
+        "route": "web",
+        "route_confidence": 1.0,
+        "acted": true,
+        "found": 3,
+        "draft": "contradicts",
+        "verdict": "contradicts"
+      },
+      "errors": {}
+    },
+    {
+      "id": "c035",
+      "kind": "newspaper",
+      "truth": "supports",
+      "llm_memory": "supports",
+      "ibid": "supports",
+      "ibid_detail": {
+        "route": "web",
+        "route_confidence": 1.0,
+        "acted": true,
+        "found": 2,
+        "draft": "supports",
+        "verdict": "supports"
+      },
+      "errors": {}
+    },
+    {
+      "id": "c036",
+      "kind": "newspaper",
+      "truth": "contradicts",
+      "llm_memory": "contradicts",
+      "ibid": "contradicts",
+      "ibid_detail": {
+        "route": "web",
+        "route_confidence": 1.0,
+        "acted": true,
+        "found": 3,
+        "draft": "contradicts",
+        "verdict": "contradicts"
+      },
+      "errors": {}
+    },
+    {
+      "id": "c037",
+      "kind": "newspaper",
+      "truth": "supports",
+      "llm_memory": "supports",
+      "ibid": "supports",
+      "ibid_detail": {
+        "route": "web",
+        "route_confidence": 1.0,
+        "acted": true,
+        "found": 3,
+        "draft": "supports",
+        "verdict": "supports"
+      },
+      "errors": {}
+    },
+    {
+      "id": "c038",
+      "kind": "newspaper",
+      "truth": "contradicts",
+      "llm_memory": "contradicts",
+      "ibid": "contradicts",
+      "ibid_detail": {
+        "route": "web",
+        "route_confidence": 1.0,
+        "acted": true,
+        "found": 1,
+        "draft": "contradicts",
+        "verdict": "contradicts"
+      },
+      "errors": {}
+    },
+    {
+      "id": "c039",
+      "kind": "web",
+      "truth": "supports",
+      "llm_memory": "supports",
+      "ibid": "supports",
+      "ibid_detail": {
+        "route": "web",
+        "route_confidence": 1.0,
+        "acted": true,
+        "found": 3,
+        "draft": "supports",
+        "verdict": "supports"
+      },
+      "errors": {}
+    },
+    {
+      "id": "c040",
+      "kind": "web",
+      "truth": "supports",
+      "llm_memory": "unverifiable",
+      "ibid": "unverifiable",
+      "ibid_detail": {
+        "route": "newspaper",
+        "route_confidence": 0.88,
+        "acted": true,
+        "found": 0,
+        "draft": null,
+        "verdict": "unverifiable"
+      },
+      "errors": {}
+    },
+    {
+      "id": "c041",
+      "kind": "newspaper",
+      "truth": "supports",
+      "llm_memory": "contradicts",
+      "ibid": "unverifiable",
+      "ibid_detail": {
+        "route": "weather",
+        "route_confidence": 0.95,
+        "acted": true,
+        "found": 1,
+        "draft": "context",
+        "verdict": "unverifiable"
+      },
+      "errors": {}
+    },
+    {
+      "id": "c042",
+      "kind": "web",
+      "truth": "supports",
+      "llm_memory": "supports",
+      "ibid": "unverifiable",
+      "ibid_detail": {
+        "route": "weather",
+        "route_confidence": 0.94,
+        "acted": true,
+        "found": 0,
+        "draft": null,
+        "verdict": "unverifiable"
+      },
+      "errors": {}
+    },
+    {
+      "id": "c043",
+      "kind": "place",
+      "truth": "supports",
+      "llm_memory": "supports",
+      "ibid": "unverifiable",
+      "ibid_detail": {
+        "route": "place",
+        "route_confidence": 0.3,
+        "acted": false,
+        "found": 0,
+        "draft": null,
+        "verdict": "unverifiable"
+      },
+      "errors": {}
+    },
+    {
+      "id": "c044",
+      "kind": "place",
+      "truth": "contradicts",
+      "llm_memory": "contradicts",
+      "ibid": "unverifiable",
+      "ibid_detail": {
+        "route": "place",
+        "route_confidence": 0.98,
+        "acted": true,
+        "found": 1,
+        "draft": null,
+        "verdict": "unverifiable"
+      },
+      "errors": {}
+    },
+    {
+      "id": "c045",
+      "kind": "place",
+      "truth": "supports",
+      "llm_memory": "supports",
+      "ibid": "unverifiable",
+      "ibid_detail": {
+        "route": "web",
+        "route_confidence": 0.54,
+        "acted": false,
+        "found": 0,
+        "draft": null,
+        "verdict": "unverifiable"
+      },
+      "errors": {}
+    },
+    {
+      "id": "c046",
+      "kind": "place",
+      "truth": "supports",
+      "llm_memory": "supports",
+      "ibid": "unverifiable",
+      "ibid_detail": {
+        "route": "web",
+        "route_confidence": 0.9,
+        "acted": true,
+        "found": 2,
+        "draft": null,
+        "verdict": "unverifiable"
+      },
+      "errors": {}
+    },
+    {
+      "id": "c047",
+      "kind": "place",
+      "truth": "supports",
+      "llm_memory": "supports",
+      "ibid": "unverifiable",
+      "ibid_detail": {
+        "route": "newspaper",
+        "route_confidence": 0.64,
+        "acted": true,
+        "found": 0,
+        "draft": null,
+        "verdict": "unverifiable"
+      },
+      "errors": {}
+    },
+    {
+      "id": "c048",
+      "kind": "place",
+      "truth": "unverifiable",
+      "llm_memory": "unverifiable",
+      "ibid": "unverifiable",
+      "ibid_detail": {
+        "route": "place",
+        "route_confidence": 0.86,
+        "acted": true,
+        "found": 1,
+        "draft": null,
+        "verdict": "unverifiable"
+      },
+      "errors": {}
+    },
+    {
+      "id": "c049",
+      "kind": "none",
+      "truth": "unverifiable",
+      "llm_memory": "unverifiable",
+      "ibid": "unverifiable",
+      "ibid_detail": {
+        "route": "skip",
+        "route_confidence": 1.0,
+        "acted": false,
+        "found": 0,
+        "draft": null,
+        "verdict": "unverifiable"
+      },
+      "errors": {}
+    },
+    {
+      "id": "c050",
+      "kind": "none",
+      "truth": "unverifiable",
+      "llm_memory": "unverifiable",
+      "ibid": "unverifiable",
+      "ibid_detail": {
+        "route": "skip",
+        "route_confidence": 0.99,
+        "acted": false,
+        "found": 0,
+        "draft": null,
+        "verdict": "unverifiable"
+      },
+      "errors": {}
+    },
+    {
+      "id": "c051",
+      "kind": "none",
+      "truth": "unverifiable",
+      "llm_memory": "unverifiable",
+      "ibid": "unverifiable",
+      "ibid_detail": {
+        "route": "skip",
+        "route_confidence": 1.0,
+        "acted": false,
+        "found": 0,
+        "draft": null,
+        "verdict": "unverifiable"
+      },
+      "errors": {}
+    },
+    {
+      "id": "c052",
+      "kind": "none",
+      "truth": "unverifiable",
+      "llm_memory": "unverifiable",
+      "ibid": "unverifiable",
+      "ibid_detail": {
+        "route": "skip",
+        "route_confidence": 1.0,
+        "acted": false,
+        "found": 0,
+        "draft": null,
+        "verdict": "unverifiable"
+      },
+      "errors": {}
+    }
+  ]
+}
