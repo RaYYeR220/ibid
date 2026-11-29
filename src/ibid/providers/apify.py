@@ -33,7 +33,7 @@ class Apify:
         max_wait_s: float = 240.0,
     ) -> list[dict[str, Any]]:
         actor_id = actor.replace("/", "~")
-        resp = await self.gw.request(PROVIDER, "POST", f"/v2/acts/{actor_id}/runs", json=input)
+        resp = await self.gw.request(PROVIDER, "POST", f"/v2/actors/{actor_id}/runs", json=input)
         data = resp.json()["data"]
         run_id = str(data["id"])
         status = str(data.get("status", ""))

@@ -266,7 +266,7 @@ def build(conn: sqlite3.Connection) -> dict[str, int]:
         ("typesafe", "POST", "/v1/systemone", 200, 612, hal),
         ("ollama", "POST", "/v1/chat/completions", 200, 2210, hal),
         ("typesafe", "POST", "/v1/systemone", 200, 540, hal),
-        ("apify", "POST", "/v2/acts/apify~rag-web-browser/runs", 201, 302, hal),
+        ("apify", "POST", "/v2/actors/apify~rag-web-browser/runs", 201, 302, hal),
         ("apify", "GET", "/v2/actor-runs/Xk2fH8sLq0P1mN7aZ", 200, 95, hal),
         ("typesafe", "POST", "/v1/systemone", 200, 577, hal),
         ("pinecone", "POST", "/indexes/ibid-stories/records/namespaces/hallorans/upsert", 200, 71, hal),

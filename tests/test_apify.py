@@ -26,7 +26,7 @@ def run_doc(status: str) -> dict:
 
 @respx.mock
 async def test_apify_polls_until_succeeded(apify: Apify) -> None:
-    start = respx.post(f"{B}/v2/acts/apify~rag-web-browser/runs").respond(201, json=run_doc("READY"))
+    start = respx.post(f"{B}/v2/actors/apify~rag-web-browser/runs").respond(201, json=run_doc("READY"))
     poll = respx.get(f"{B}/v2/actor-runs/r1").mock(
         side_effect=[
             httpx.Response(200, json=run_doc("RUNNING")),
@@ -45,7 +45,7 @@ async def test_apify_polls_until_succeeded(apify: Apify) -> None:
 
 @respx.mock
 async def test_apify_failed_run_raises(apify: Apify) -> None:
-    respx.post(f"{B}/v2/acts/a~b/runs").respond(201, json=run_doc("RUNNING"))
+    respx.post(f"{B}/v2/actors/a~b/runs").respond(201, json=run_doc("RUNNING"))
     respx.get(f"{B}/v2/actor-runs/r1").respond(200, json=run_doc("FAILED"))
     with pytest.raises(ApifyRunFailed) as ei:
         await apify.run("a/b", {})
@@ -54,7 +54,7 @@ async def test_apify_failed_run_raises(apify: Apify) -> None:
 
 @respx.mock
 async def test_apify_timeout_raises(apify: Apify) -> None:
-    respx.post(f"{B}/v2/acts/a~b/runs").respond(201, json=run_doc("RUNNING"))
+    respx.post(f"{B}/v2/actors/a~b/runs").respond(201, json=run_doc("RUNNING"))
     respx.get(f"{B}/v2/actor-runs/r1").respond(200, json=run_doc("RUNNING"))
     with pytest.raises(ApifyRunFailed) as ei:
         await apify.run("a/b", {}, poll_s=3.0, max_wait_s=9.0)
