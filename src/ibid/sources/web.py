@@ -7,16 +7,22 @@ EXCERPT_CHARS = 1200
 _IMAGE = re.compile(r"!\[[^\]]*\]\([^)]*\)")
 _LINK = re.compile(r"\[([^\]]*)\]\([^)]*\)")
 _SKIP = re.compile(r"skip to (main )?content", re.IGNORECASE)
-_TABLE_RULE = re.compile(r"^\s*\|?\s*:?-{3,}.*$", re.MULTILINE)
+MAX_PAGE_CHARS = 200_000
+
+
+def _table_rule(line: str) -> bool:
+    """A markdown table's divider row, e.g. `|---|:---:|`."""
+    bare = line.strip()
+    return "---" in bare and not bare.strip("|:- \t")
 
 
 def readable(markdown: str) -> str:
     """Page text a footnote can quote: images and link targets, skip-links and table rules dropped, table
-    pipes and markup turned into plain spacing."""
-    text = _IMAGE.sub("", markdown)
+    pipes and markup turned into plain spacing. Linear in the page size, which is capped."""
+    text = _IMAGE.sub("", markdown[:MAX_PAGE_CHARS])
     text = _LINK.sub(r"\1", text)
     text = _SKIP.sub("", text)
-    text = _TABLE_RULE.sub("", text)
+    text = "\n".join(line for line in text.split("\n") if not _table_rule(line))
     text = re.sub(r"[|#*_>`]+", " ", text)
     text = re.sub(r"[ \t]+", " ", text)
     text = re.sub(r"\s*\n\s*", "\n", text)

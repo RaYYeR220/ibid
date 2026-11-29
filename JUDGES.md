@@ -82,7 +82,7 @@ uv sync
 uv run pytest -q
 ```
 
-No network and no keys: every provider is a fake or mocked HTTP. At the current commit: 861 passed, 4 skipped
+No network and no keys: every provider is a fake or mocked HTTP. At the current commit: 862 passed, 4 skipped
 (those need POSIX file modes or bash).
 
 ## Read next

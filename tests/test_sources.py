@@ -582,3 +582,14 @@ def test_web_excerpt_starts_at_the_line_about_the_claim() -> None:
     page = "Calendar-12.com\nHolidays\nThanksgiving Day 1971 was on Thursday, November 25, 1971.\nMore holidays"
     assert focus(page, "Thanksgiving 1971 fell on Thursday, November 25").startswith("Thanksgiving Day 1971 was on")
     assert focus("Header\nNothing related", "Thanksgiving 1971") == "Header\nNothing related"
+
+
+def test_web_readable_is_fast_on_hostile_pages() -> None:
+    import time
+
+    from ibid.sources.web import readable
+
+    hostile = "\n" * 50_000 + " " * 50_000 + "|" * 50_000
+    started = time.perf_counter()
+    readable(hostile * 3)
+    assert time.perf_counter() - started < 2.0
