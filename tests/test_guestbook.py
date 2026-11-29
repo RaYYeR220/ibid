@@ -241,6 +241,27 @@ async def test_boxsync_reads_no_narrators_from_the_guestbook_family_file(ctx: Ct
     assert ctx.conn.execute("SELECT COUNT(*) FROM narrators WHERE family_id=2").fetchone()[0] == 0
 
 
+async def test_guestbook_family_file_has_no_home(ctx: Ctx, halloran: dict[str, int]) -> None:
+    add_guestbook(ctx.conn)
+    ctx.conn.execute("UPDATE families SET home_place='Scranton, Pennsylvania' WHERE id=2")
+    guestbook = load_family(ctx.conn, 2)
+    assert boxsync.family_file_template(guestbook) == familyfile.GUESTBOOK_TEMPLATE
+    ctx.conn.execute("UPDATE families SET home_place=NULL WHERE id=2")
+    ctx.conn.execute("INSERT INTO stories(id, family_id, title) VALUES(20, 2, 'A guest Thanksgiving')")
+    ctx.conn.execute(
+        "INSERT INTO claims(id, story_id, text, kind, when_text, route, route_p, status) "
+        "VALUES(1, 20, 'It snowed', 'weather', 'Thanksgiving 1971', 'weather', 0.9, 'done')"
+    )
+    folder = await boxsync.ensure_family_folder(ctx, guestbook)
+    item = folder.files[familyfile.FAMILY_FILE]
+    await ctx.box.upload_version(item.id, b"# Guestbook\n\nHome: Stroudsburg, Pennsylvania\n")
+    report = await boxsync.sync(ctx, load_family(ctx.conn, 2))
+    assert load_family(ctx.conn, 2).home_place is None
+    assert report.research_queued == 0 and report.unparsed_lines == []
+    assert ctx.conn.execute("SELECT status FROM claims WHERE id=1").fetchone()[0] == "done"
+    assert ctx.conn.execute("SELECT COUNT(*) FROM jobs").fetchone()[0] == 0
+
+
 def test_book_with_title_compiles() -> None:
     pdf = typeset.build("Guestbook", ["# A\n\nwords\n"], label="Stories from callers", title=publishing.GUESTBOOK_TITLE)
     assert pdf.startswith(b"%PDF")

@@ -35,7 +35,10 @@ def is_guestbook(family: Family) -> bool:
 
 def load_family(conn: sqlite3.Connection, family_id: int) -> Family:
     r = _row(conn, "families", family_id)
-    return Family(r["id"], r["slug"], r["name"], r["box_folder_id"], r["pinecone_ns"], bool(r["public"]), r["label"])
+    return Family(
+        r["id"], r["slug"], r["name"], r["box_folder_id"], r["pinecone_ns"], bool(r["public"]), r["label"],
+        r["home_place"],
+    )
 
 
 def load_narrator(conn: sqlite3.Connection, narrator_id: int) -> Narrator:

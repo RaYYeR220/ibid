@@ -12,6 +12,7 @@ GEOCODE_URL = "https://geocoding-api.open-meteo.com/v1/search"
 ARCHIVE_URL = "https://archive-api.open-meteo.com/v1/archive"
 DAILY = "precipitation_sum,snowfall_sum,temperature_2m_max,temperature_2m_min"
 SUMMARY_OVER_DAYS = 7
+HOME_NOTE = "the family's home in family.md"
 
 STATE_ABBR = {
     "al": "alabama", "ak": "alaska", "az": "arizona", "ar": "arkansas", "ca": "california",
@@ -88,11 +89,16 @@ def _check(resp: httpx.Response) -> None:
 
 
 async def lookup(claim: Claim, deps: SourceDeps) -> list[Found]:
+    """ERA5 days around the claim's date at the place it names. A claim that names no place is looked up at the
+    family's Home (deps.home_place), and the excerpt opens by saying the place came from family.md, not from the
+    call; a place the narrator named is never replaced."""
     window = resolve_when(claim.when_text)
-    if window is None or not claim.where_text or not claim.where_text.strip():
+    named = (claim.where_text or "").strip()
+    where = named or (deps.home_place or "").strip()
+    if window is None or not where:
         return []
     start, end = window
-    city, state = parse_place(claim.where_text)
+    city, state = parse_place(where)
     params: dict[str, str | int] = {
         "name": city,
         "count": 1,
@@ -131,6 +137,9 @@ async def lookup(claim: Claim, deps: SourceDeps) -> list[Found]:
         return []
     place = ", ".join(str(hit[k]) for k in ("name", "admin1", "country") if hit.get(k))
     excerpt = _excerpt(place, lat, lon, start, end, body.get("daily") or {})
+    if not named:
+        town = ", ".join(str(hit[k]) for k in ("name", "admin1") if hit.get(k))
+        excerpt = f"{town} ({HOME_NOTE}):\n{excerpt}"
     return [
         Found(
             source="era5",

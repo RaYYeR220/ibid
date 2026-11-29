@@ -2,7 +2,9 @@ import sqlite3
 from dataclasses import replace
 from typing import Any
 
+import httpx
 import pytest
+import respx
 
 from ibid import calltoken, db, jobs, worker
 from ibid.context import Ctx
@@ -347,6 +349,120 @@ async def test_research_writes_evidence_and_footnote_with_real_name(
     assert "June remembers it differently." in fn["text"]
     assert ctx.conn.execute("SELECT status FROM claims WHERE id=1").fetchone()[0] == "done"
     assert [r["kind"] for r in ctx.conn.execute("SELECT kind FROM jobs")] == ["chapter"]
+
+
+GEOCODE = "https://geocoding-api.open-meteo.com/v1/search"
+ARCHIVE = "https://archive-api.open-meteo.com/v1/archive"
+STROUDSBURG = {"results": [{"name": "Stroudsburg", "latitude": 40.98686, "longitude": -75.19463, "admin1": "Pennsylvania"}]}
+THANKSGIVING_1971 = {
+    "daily": {
+        "time": ["1971-11-24", "1971-11-25", "1971-11-26"],
+        "precipitation_sum": [0.3, 47.2, 1.1],
+        "snowfall_sum": [0.0, 0.0, 0.0],
+        "temperature_2m_max": [6.1, 2.0, 3.4],
+        "temperature_2m_min": [-1.0, 1.1, -0.5],
+    }
+}
+HOME = "Stroudsburg, Pennsylvania"
+
+
+def thanksgiving_claim(conn: sqlite3.Connection, where: str | None = None, route: str = "weather") -> None:
+    """June's claim (telling 5) about Thanksgiving 1971; she named no town unless where is given."""
+    conn.execute(
+        "INSERT INTO claims(id, story_id, telling_id, text, kind, when_text, where_text, route, route_p, status) "
+        "VALUES(1, 10, 5, 'It rained so hard the power went out', 'weather', 'Thanksgiving 1971', ?, ?, 0.9, 'pending')",
+        (where, route),
+    )
+
+
+@pytest.mark.parametrize(
+    ("verdict", "opening"),
+    [("supports", "ERA5 reanalysis (Open-Meteo archive), 1971-11-24: "), ("contradicts", "The record says: ")],
+)
+async def test_research_weather_without_a_place_uses_the_family_home_and_says_so(
+    ctx: Ctx, halloran: dict[str, int], verdict: str, opening: str
+) -> None:
+    ctx.conn.execute("UPDATE families SET home_place=? WHERE id=1", (HOME,))
+    thanksgiving_claim(ctx.conn)
+    ctx.jev.answers["verdict_e"] = (verdict, 0.95)
+    with respx.mock:
+        geo = respx.get(GEOCODE).mock(return_value=httpx.Response(200, json=STROUDSBURG))
+        respx.get(ARCHIVE).mock(return_value=httpx.Response(200, json=THANKSGIVING_1971))
+        async with httpx.AsyncClient() as http:
+            ctx.source_deps = SourceDeps(http=http)
+            await ingest.research(ctx, 1)
+    assert geo.calls[0].request.url.params["name"] == "Stroudsburg"
+    ev = ctx.conn.execute("SELECT * FROM evidence WHERE claim_id=1").fetchone()
+    assert ev["excerpt"].startswith(f"{HOME} (the family's home in family.md):\n1971-11-24: precipitation 0.3 mm")
+    fn = ctx.conn.execute("SELECT * FROM footnotes WHERE claim_id=1").fetchone()
+    assert fn["verdict"] == verdict
+    assert fn["text"].startswith(f"{opening}{HOME} (the family's home in family.md): 1971-11-24: precipitation 0.3 mm")
+    assert "1971-11-25: precipitation 47.2 mm, snowfall 0.0 cm" in fn["text"]
+    claim = ctx.conn.execute("SELECT where_text, status FROM claims WHERE id=1").fetchone()
+    assert tuple(claim) == (None, "done")
+    assert [r["kind"] for r in ctx.conn.execute("SELECT kind FROM jobs")] == ["chapter"]
+
+
+async def test_research_place_the_narrator_named_wins_over_home(ctx: Ctx, halloran: dict[str, int]) -> None:
+    ctx.conn.execute("UPDATE families SET home_place=? WHERE id=1", (HOME,))
+    thanksgiving_claim(ctx.conn, where="Scranton, PA")
+    scranton = {"results": [{"name": "Scranton", "latitude": 41.41, "longitude": -75.66, "admin1": "Pennsylvania"}]}
+    ctx.jev.answers["verdict_e"] = ("supports", 0.95)
+    with respx.mock:
+        geo = respx.get(GEOCODE).mock(return_value=httpx.Response(200, json=scranton))
+        respx.get(ARCHIVE).mock(return_value=httpx.Response(200, json=THANKSGIVING_1971))
+        async with httpx.AsyncClient() as http:
+            ctx.source_deps = SourceDeps(http=http)
+            await ingest.research(ctx, 1)
+    assert [c.request.url.params["name"] for c in geo.calls] == ["Scranton"]
+    fn = ctx.conn.execute("SELECT text FROM footnotes WHERE claim_id=1").fetchone()[0]
+    assert "family.md" not in fn and "Stroudsburg" not in fn
+
+
+@pytest.mark.parametrize("label", ["newspaper", "web", "place", "price"])
+async def test_research_home_reaches_only_the_weather_route(
+    ctx: Ctx, halloran: dict[str, int], monkeypatch: pytest.MonkeyPatch, label: str
+) -> None:
+    ctx.conn.execute("UPDATE families SET home_place=? WHERE id=1", (HOME,))
+    thanksgiving_claim(ctx.conn, route=label)
+    seen: list[SourceDeps] = []
+
+    async def record(claim: Claim, deps: SourceDeps) -> list[Found]:
+        seen.append(deps)
+        return []
+
+    monkeypatch.setitem(LOOKUPS, label, record)
+    await ingest.research(ctx, 1)
+    assert seen == [ctx.source_deps] and seen[0] is ctx.source_deps and seen[0].home_place is None
+
+
+async def test_research_weather_without_home_or_in_the_guestbook_is_unchanged(
+    ctx: Ctx, halloran: dict[str, int], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    seen: list[tuple[str | None, SourceDeps]] = []
+
+    async def record(claim: Claim, deps: SourceDeps) -> list[Found]:
+        seen.append((claim.where_text, deps))
+        return []
+
+    monkeypatch.setitem(LOOKUPS, "weather", record)
+    thanksgiving_claim(ctx.conn)
+    await ingest.research(ctx, 1)
+    ctx.conn.execute(
+        "INSERT INTO families(id, slug, name, box_folder_id, pinecone_ns, public, home_place) "
+        "VALUES(2, 'guestbook', 'Guestbook', '0', 'guestbook', 1, 'Stroudsburg, Pennsylvania')"
+    )
+    ctx.conn.execute("INSERT INTO stories(id, family_id, title) VALUES(20, 2, 'A guest Thanksgiving')")
+    ctx.conn.execute(
+        "INSERT INTO claims(id, story_id, text, kind, when_text, route, route_p, status) "
+        "VALUES(2, 20, 'It snowed', 'weather', 'Thanksgiving 1971', 'weather', 0.9, 'pending')"
+    )
+    await ingest.research(ctx, 2)
+    assert seen == [(None, ctx.source_deps), (None, ctx.source_deps)]
+    assert all(deps is ctx.source_deps for _, deps in seen)
+    rows = ctx.conn.execute("SELECT status FROM claims ORDER BY id").fetchall()
+    assert [r[0] for r in rows] == ["done", "done"]
+    assert count(ctx.conn, "evidence") == 0 and count(ctx.conn, "footnotes") == 0 and count(ctx.conn, "jobs") == 0
 
 
 async def test_poll_enqueues_new_done_conversations(ctx: Ctx, halloran: dict[str, int]) -> None:

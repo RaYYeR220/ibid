@@ -22,7 +22,7 @@ import json
 import logging
 import re
 import sqlite3
-from dataclasses import asdict
+from dataclasses import asdict, replace
 from datetime import UTC, datetime
 from typing import Any
 
@@ -743,12 +743,21 @@ async def _ingest_unit(
     return story_id
 
 
+def _home_place(conn: sqlite3.Connection, family_id: int) -> str | None:
+    """The family's Home from family.md; the guestbook has none (its guests come from anywhere)."""
+    family = load_family(conn, family_id)
+    return None if is_guestbook(family) else family.home_place
+
+
 async def research(ctx: Ctx, claim_id: int) -> None:
+    """Route the claim, look it up and judge the evidence. Only the weather route is given the family's Home,
+    for a claim whose narrator named no place (sources.weather says so in the excerpt)."""
     conn = ctx.conn
     claim = load_claim(conn, claim_id)
     if claim.status in ("done", "skipped"):
         return
-    if load_story(conn, claim.story_id).status == "private":
+    story = load_story(conn, claim.story_id)
+    if story.status == "private":
         conn.execute("UPDATE claims SET status='skipped_private' WHERE id=?", (claim_id,))
         return
     subject = ("claim", claim_id)
@@ -764,9 +773,11 @@ async def research(ctx: Ctx, claim_id: int) -> None:
         conn.execute("UPDATE claims SET status='skipped', error=NULL WHERE id=?", (claim_id,))
         return
     name = teller_name(conn, claim.telling_id) or "The narrator"
+    home = _home_place(conn, story.family_id) if label == "weather" else None
+    deps = replace(ctx.source_deps, home_place=home) if home else ctx.source_deps
     try:
         found, draft = await verify.check_claim(
-            ctx.jev, ctx.thresholds, claim, label, ctx.source_deps, subject, narrator_name=name
+            ctx.jev, ctx.thresholds, claim, label, deps, subject, narrator_name=name
         )
     except Exception as exc:
         conn.execute("UPDATE claims SET status='error', error=? WHERE id=?", (jobs.describe(exc), claim_id))

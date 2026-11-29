@@ -21,9 +21,13 @@ class Found:
 
 @dataclass
 class SourceDeps:
+    """home_place: the family's Home from family.md, given only to the weather route; it looks there when a
+    claim names no place."""
+
     http: httpx.AsyncClient
     apify: Apify | None = None
     country_code: str | None = "US"
+    home_place: str | None = None
 
 
 class SourceError(Exception):

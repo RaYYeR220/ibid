@@ -11,6 +11,7 @@ class Family:
     pinecone_ns: str | None = None
     public: bool = False
     label: str | None = None
+    home_place: str | None = None
 
 
 @dataclass

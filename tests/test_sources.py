@@ -1,3 +1,4 @@
+from dataclasses import replace
 from typing import Any
 
 import httpx
@@ -120,6 +121,48 @@ async def test_weather_vague_date_or_no_place_returns_empty(http: httpx.AsyncCli
     assert await weather.lookup(claim(when_text="1955", where_text="Stroudsburg"), deps(http)) == []
     assert await weather.lookup(claim(when_text="1955-08-18", where_text=None), deps(http)) == []
     assert not g.called
+
+
+def at_home(http: httpx.AsyncClient, home: str | None = "Stroudsburg, Pennsylvania") -> SourceDeps:
+    return replace(deps(http), home_place=home)
+
+
+@pytest.mark.parametrize("where", [None, "", "   "])
+@respx.mock
+async def test_weather_without_a_place_uses_the_family_home_and_says_so(
+    http: httpx.AsyncClient, where: str | None
+) -> None:
+    geo = respx.get(GEOCODE).mock(return_value=httpx.Response(200, json=STROUDSBURG_GEO))
+    respx.get(ARCHIVE).mock(return_value=httpx.Response(200, json=STROUDSBURG_1955))
+    [f] = await weather.lookup(claim(when_text="1955-08-18", where_text=where), at_home(http))
+    q = geo.calls[0].request.url.params
+    assert q["name"] == "Stroudsburg"
+    lines = f.excerpt.splitlines()
+    assert lines[0] == "Stroudsburg, Pennsylvania (the family's home in family.md):"
+    assert lines[1].startswith("1955-08-17: precipitation") and lines[-1].startswith("ERA5 reanalysis for Stroudsburg")
+    assert "1955-08-18: precipitation 80.1 mm" in f.excerpt
+    assert (f.source, f.title, f.published) == ("era5", "ERA5 reanalysis (Open-Meteo archive)", "1955-08-17")
+
+
+@respx.mock
+async def test_weather_place_the_narrator_named_wins_over_home(http: httpx.AsyncClient) -> None:
+    scranton = {"results": [{"name": "Scranton", "latitude": 41.41, "longitude": -75.66, "admin1": "Pennsylvania"}]}
+    geo = respx.get(GEOCODE).mock(return_value=httpx.Response(200, json=scranton))
+    respx.get(ARCHIVE).mock(return_value=httpx.Response(200, json=STROUDSBURG_1955))
+    [f] = await weather.lookup(claim(when_text="1955-08-18", where_text="Scranton, PA"), at_home(http))
+    assert geo.calls[0].request.url.params["name"] == "Scranton"
+    assert "family.md" not in f.excerpt and "Stroudsburg" not in f.excerpt
+    assert f.excerpt.startswith("1955-08-17: precipitation")
+
+
+@respx.mock
+async def test_weather_home_that_does_not_geocode_finds_nothing(http: httpx.AsyncClient) -> None:
+    respx.get(GEOCODE).mock(return_value=httpx.Response(200, json=STROUDSBURG_GEO))
+    arch = respx.get(ARCHIVE).mock(return_value=httpx.Response(200, json=STROUDSBURG_1955))
+    assert await weather.lookup(claim(when_text="1955-08-18"), at_home(http, "Stroudsburg, Ohio")) == []
+    assert await weather.lookup(claim(when_text="1955-08-18"), at_home(http, None)) == []
+    assert await weather.lookup(claim(when_text="1955", where_text=None), at_home(http)) == []
+    assert not arch.called
 
 
 @respx.mock
