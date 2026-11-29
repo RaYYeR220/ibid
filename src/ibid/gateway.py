@@ -1,3 +1,4 @@
+import asyncio
 import json
 import sqlite3
 import time
@@ -12,6 +13,8 @@ import httpx
 GATEWAY_BASE = "https://api.sprites.dev/v1/gateway"
 IDS_KEY = "gateway.connection_ids"
 DEFAULT_TIMEOUT = 60.0
+RETRY_DELAYS: tuple[float, ...] = (0.3, 0.8)
+RETRY_STATUSES = frozenset({502, 503, 504})
 _LIST_KEYS = ("connected", "connectors", "connections", "data")
 
 
@@ -206,24 +209,35 @@ class GatewayClient:
         timeout: float = DEFAULT_TIMEOUT,
     ) -> httpx.Response:
         url = self._url(provider, path)
-        started = time.monotonic()
-        try:
-            resp = await self._http.request(
-                method,
-                url,
-                json=json,
-                content=content,
-                params=params,
-                headers=_without_auth(headers),
-                timeout=timeout,
-            )
-        except httpx.HTTPError as exc:
-            self._log(provider, method, path, 0, started)
-            raise GatewayUpstreamError(provider, 0, f"{type(exc).__name__}: {exc}") from exc
-        self._log(provider, method, path, resp.status_code, started)
-        if resp.status_code >= 400:
-            raise _error_for(provider, resp.status_code, _message(resp))
-        return resp
+        # The gateway now and then answers a GET with a 502/503/504 or drops the connection; a GET is safe to
+        # repeat, anything else is not (an upload or an outbound call could happen twice).
+        delays = RETRY_DELAYS if method.upper() == "GET" else ()
+        for attempt in range(len(delays) + 1):
+            started = time.monotonic()
+            try:
+                resp = await self._http.request(
+                    method,
+                    url,
+                    json=json,
+                    content=content,
+                    params=params,
+                    headers=_without_auth(headers),
+                    timeout=timeout,
+                )
+            except httpx.HTTPError as exc:
+                self._log(provider, method, path, 0, started)
+                if attempt < len(delays):
+                    await asyncio.sleep(delays[attempt])
+                    continue
+                raise GatewayUpstreamError(provider, 0, f"{type(exc).__name__}: {exc}") from exc
+            self._log(provider, method, path, resp.status_code, started)
+            if resp.status_code in RETRY_STATUSES and attempt < len(delays):
+                await asyncio.sleep(delays[attempt])
+                continue
+            if resp.status_code >= 400:
+                raise _error_for(provider, resp.status_code, _message(resp))
+            return resp
+        raise AssertionError("unreachable")
 
     @asynccontextmanager
     async def stream(

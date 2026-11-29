@@ -298,3 +298,44 @@ async def test_discover_non_json_200_is_a_gateway_error(conn: sqlite3.Connection
         with pytest.raises(GatewayError) as e:
             await c.discover()
     assert e.value.provider == "gateway" and e.value.status == 200
+
+
+@respx.mock
+async def test_get_retries_a_transient_gateway_503(client: GatewayClient, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr("ibid.gateway.RETRY_DELAYS", (0.0, 0.0))
+    route = respx.get(f"{BOX}/2.0/folders/0/items").mock(
+        side_effect=[httpx.Response(503), httpx.Response(200, json={"ok": 1})]
+    )
+    r = await client.request("box", "GET", "/2.0/folders/0/items")
+    assert r.json() == {"ok": 1}
+    assert route.call_count == 2
+
+
+@respx.mock
+async def test_get_gives_up_after_the_retries(client: GatewayClient, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr("ibid.gateway.RETRY_DELAYS", (0.0, 0.0))
+    route = respx.get(f"{BOX}/x").mock(side_effect=[httpx.Response(503)] * 3)
+    with pytest.raises(GatewayUpstreamError):
+        await client.request("box", "GET", "/x")
+    assert route.call_count == 3
+
+
+@respx.mock
+async def test_post_and_client_errors_are_never_retried(client: GatewayClient, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr("ibid.gateway.RETRY_DELAYS", (0.0, 0.0))
+    post = respx.post(f"{BOX}/upload/files/content").mock(side_effect=[httpx.Response(503), httpx.Response(201)])
+    with pytest.raises(GatewayUpstreamError):
+        await client.request("box", "POST", "/upload/files/content", content=b"x")
+    assert post.call_count == 1
+    denied = respx.get(f"{BOX}/y").mock(side_effect=[httpx.Response(403), httpx.Response(200)])
+    with pytest.raises(GatewayDenied):
+        await client.request("box", "GET", "/y")
+    assert denied.call_count == 1
+
+
+@respx.mock
+async def test_get_retries_a_dropped_connection(client: GatewayClient, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr("ibid.gateway.RETRY_DELAYS", (0.0, 0.0))
+    route = respx.get(f"{BOX}/z").mock(side_effect=[httpx.ConnectError("reset"), httpx.Response(200)])
+    assert (await client.request("box", "GET", "/z")).status_code == 200
+    assert route.call_count == 2
