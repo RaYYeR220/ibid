@@ -1,5 +1,7 @@
 import json
 
+import httpx
+
 import pytest
 import respx
 
@@ -79,3 +81,21 @@ async def test_pinecone_ensure_index_denied_raises_setup_error(pc: Pinecone) -> 
     with pytest.raises(PineconeSetupError) as ei:
         await pc.ensure_index()
     assert "llama-text-embed-v2" in str(ei.value) and "'ibid'" in str(ei.value)
+
+
+@respx.mock
+async def test_search_survives_one_gateway_502(pc: Pinecone, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr("ibid.gateway.RETRY_DELAYS", (0.0, 0.0))
+    ok = httpx.Response(200, json={"result": {"hits": [{"_id": "a", "_score": 0.9, "fields": {}}]}})
+    route = respx.post(f"{B}/indexes/ibid/records/namespaces/fam/search").mock(side_effect=[httpx.Response(502), ok])
+    assert [h.id for h in await pc.search("fam", "the farm")] == ["a"]
+    assert route.call_count == 2
+
+
+@respx.mock
+async def test_upsert_is_not_retried(pc: Pinecone, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr("ibid.gateway.RETRY_DELAYS", (0.0, 0.0))
+    route = respx.post(f"{B}/indexes/ibid/records/namespaces/fam/upsert").mock(side_effect=[httpx.Response(502), httpx.Response(200)])
+    with pytest.raises(Exception):
+        await pc.upsert("fam", [{"_id": "a", "text": "x"}])
+    assert route.call_count == 1

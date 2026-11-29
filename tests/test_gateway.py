@@ -339,3 +339,11 @@ async def test_get_retries_a_dropped_connection(client: GatewayClient, monkeypat
     route = respx.get(f"{BOX}/z").mock(side_effect=[httpx.ConnectError("reset"), httpx.Response(200)])
     assert (await client.request("box", "GET", "/z")).status_code == 200
     assert route.call_count == 2
+
+
+@respx.mock
+async def test_an_idempotent_post_is_retried(client: GatewayClient, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr("ibid.gateway.RETRY_DELAYS", (0.0, 0.0))
+    route = respx.post(f"{BOX}/search").mock(side_effect=[httpx.Response(502), httpx.Response(200, json={"ok": 1})])
+    r = await client.request("box", "POST", "/search", json={}, idempotent=True)
+    assert r.json() == {"ok": 1} and route.call_count == 2

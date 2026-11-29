@@ -207,11 +207,13 @@ class GatewayClient:
         params: dict[str, Any] | None = None,
         headers: dict[str, str] | None = None,
         timeout: float = DEFAULT_TIMEOUT,
+        idempotent: bool = False,
     ) -> httpx.Response:
         url = self._url(provider, path)
-        # The gateway now and then answers a GET with a 502/503/504 or drops the connection; a GET is safe to
-        # repeat, anything else is not (an upload or an outbound call could happen twice).
-        delays = RETRY_DELAYS if method.upper() == "GET" else ()
+        # The gateway now and then answers with a 502/503/504 or drops the connection. A GET is safe to repeat,
+        # and so is a POST the caller marks idempotent (a search); anything else is not (an upload or an
+        # outbound call could happen twice).
+        delays = RETRY_DELAYS if method.upper() == "GET" or idempotent else ()
         for attempt in range(len(delays) + 1):
             started = time.monotonic()
             try:

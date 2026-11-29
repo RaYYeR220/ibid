@@ -85,6 +85,7 @@ class Pinecone:
             SEARCH_PATH.format(index=self.index, ns=ns),
             json=body,
             headers=VERSION_HEADER,
+            idempotent=True,
         )
         hits = resp.json().get("result", {}).get("hits", [])
         return [
