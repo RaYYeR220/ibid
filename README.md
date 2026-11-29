@@ -210,7 +210,7 @@ A five-minute review path is in [JUDGES.md](JUDGES.md).
   `IBID_DATA=./.data/dev-fixture uv run uvicorn ibid.server:app --port 8787` and, in `web/`, `npm ci && npm run dev`
   (Vite forwards `/api` to port 8787). `npm run build` rebuilds `web/dist`.
 - **Tests:** `uv sync`, then `uv run pytest -q`. The suite needs no network and no keys: providers are fakes or
-  mocked HTTP. At the current commit: 798 passed, 4 skipped (they need POSIX file modes or bash).
+  mocked HTTP. At the current commit: 799 passed, 4 skipped (they need POSIX file modes or bash).
 
 | Setting | What it does |
 |---|---|
@@ -222,7 +222,8 @@ A five-minute review path is in [JUDGES.md](JUDGES.md).
 | `IBID_MODELS__BRAIN`, `__EXTRACT`, `__WRITE` | Ollama Cloud models for the three roles |
 | `IBID_THRESHOLDS__<name>` | any decision threshold, e.g. `IBID_THRESHOLDS__RETELL_AUTO=0.9` |
 | `IBID_PINECONE_INDEX` | memory index name (default `ibid-stories`) |
-| `IBID_TRUST_PROXY_IP` | read `Fly-Client-IP` for per-caller session limits |
+| `IBID_TRUST_PROXY_IP` | read the proxy's client-IP header for per-caller session limits |
+| `IBID_PROXY_IP_HEADER` | which header that is: `sprite-client-ip` (default) or `fly-client-ip` |
 | `IBID_EVAL_MAX_USD`, `IBID_DEMO_MAX_USD` | spend caps for the eval and demo runs (default 2.00 each) |
 
 ## Evals

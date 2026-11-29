@@ -17,18 +17,15 @@ router = APIRouter()
 RETRY_AFTER_S = 60
 
 
-PROXY_IP_HEADERS = ("sprite-client-ip", "fly-client-ip")
-
-
-def client_ip(request: Request, trust_proxy: bool) -> str:
-    """The socket peer; the edge proxy's client-IP header only when IBID_TRUST_PROXY_IP says the proxy in front
-    of the Sprite sets it (a client could send it otherwise). The Sprites proxy overwrites Sprite-Client-IP;
-    Fly's edge sets Fly-Client-IP. X-Forwarded-For is never used: the proxy appends to what the client sent."""
-    if trust_proxy:
-        for name in PROXY_IP_HEADERS:
-            value = (request.headers.get(name) or "").strip()
-            if value:
-                return value
+def client_ip(request: Request, trust_proxy: bool, header: str = "sprite-client-ip") -> str:
+    """The socket peer; the proxy's client-IP header only when IBID_TRUST_PROXY_IP says the proxy in front of
+    the Sprite sets it, and only the one header IBID_PROXY_IP_HEADER names (the Sprites proxy overwrites
+    Sprite-Client-IP, Fly's edge Fly-Client-IP; a header the deployed proxy does not overwrite is the caller's
+    to forge). X-Forwarded-For is never used: the proxy appends to what the client sent."""
+    if trust_proxy and header:
+        value = (request.headers.get(header) or "").strip()
+        if value:
+            return value
     return request.client.host if request.client else "unknown"
 
 
@@ -37,7 +34,7 @@ async def session(request: Request) -> Response:
     """No auth: this is the public demo line. Guests only ever reach the guestbook family."""
     ctx = ctx_of(request)
     limiter: calls.SessionLimiter = request.app.state.session_limiter
-    if not limiter.allow(client_ip(request, ctx.settings.trust_proxy_ip)):
+    if not limiter.allow(client_ip(request, ctx.settings.trust_proxy_ip, ctx.settings.proxy_ip_header)):
         return JSONResponse(
             {"error": "too many calls right now, try again in a minute"},
             status_code=429,

@@ -271,6 +271,7 @@ async def test_session_rate_limited(client: RouteClient, halloran: dict[str, int
     add_public_family(ctx.conn)
     db.kv_set(ctx.conn, calls.AGENT_KEY, "agent_1")
     ctx.settings.trust_proxy_ip = True
+    ctx.settings.proxy_ip_header = "fly-client-ip"
     now = [1000.0]
     client.app.state.session_limiter = calls.SessionLimiter(per_ip=10, window_s=60, daily=12, clock=lambda: now[0])
     alice, bob = {"Fly-Client-IP": "203.0.113.7"}, {"Fly-Client-IP": "198.51.100.9"}
@@ -304,6 +305,7 @@ async def test_proxy_ip_header_ignored_by_default(client: RouteClient, halloran:
     assert codes == [200, 200, 429]
 
     client.ctx.settings.trust_proxy_ip = True
+    client.ctx.settings.proxy_ip_header = "fly-client-ip"
     assert (await client.get("/api/call/session", headers=spoofed[2])).status_code == 200
 
 
@@ -318,11 +320,24 @@ async def test_sprite_client_ip_keys_the_limit_only_when_trusted(client: RouteCl
     assert (await client.get("/api/call/session", headers=bob)).status_code == 429
     forwarded_only = {"X-Forwarded-For": "192.0.2.44"}
     assert (await client.get("/api/call/session", headers={**bob, **forwarded_only})).status_code == 429
+    other_header = {"Fly-Client-IP": "192.0.2.45"}
+    assert (await client.get("/api/call/session", headers={**bob, **other_header})).status_code == 429
+
+
+async def test_only_the_configured_proxy_header_is_read(client: RouteClient, halloran: dict[str, int]) -> None:
+    session_ready(client, per_ip=1)
+    client.ctx.settings.trust_proxy_ip = True
+    client.ctx.settings.proxy_ip_header = "fly-client-ip"
+    real = {"Fly-Client-IP": "203.0.113.7"}
+    assert (await client.get("/api/call/session", headers=real)).status_code == 200
+    forged = {**real, "Sprite-Client-IP": "198.51.100.200"}
+    assert (await client.get("/api/call/session", headers=forged)).status_code == 429
 
 
 async def test_per_ip_daily_cap(client: RouteClient, halloran: dict[str, int]) -> None:
     now = session_ready(client)
     client.ctx.settings.trust_proxy_ip = True
+    client.ctx.settings.proxy_ip_header = "fly-client-ip"
     alice, bob = {"Fly-Client-IP": "203.0.113.7"}, {"Fly-Client-IP": "198.51.100.9"}
     codes = []
     for _ in range(21):

@@ -63,7 +63,8 @@ Add `--write` to also exercise Pinecone upsert and Box upload/version. Every req
 Also run (admin only) `GET /api/debug/headers` through the public URL. The Sprites proxy sets
 `sprite-client-ip` and overwrites any value a client sends (checked live by sending a forged one), while it only
 appends to `x-forwarded-for`; so put `IBID_TRUST_PROXY_IP=true` in `ibid.env` and the per-IP session limit keys on
-`Sprite-Client-IP` (or `Fly-Client-IP` behind Fly's edge). Without it every browser caller shares one address and
+`Sprite-Client-IP`. Only the one header `IBID_PROXY_IP_HEADER` names is read (default `sprite-client-ip`; set
+`fly-client-ip` behind Fly's edge), never a second one the proxy leaves alone. Without it every browser caller shares one address and
 the per-IP session limit becomes a global one.
 
 ## 5. ElevenLabs

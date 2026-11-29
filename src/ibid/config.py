@@ -49,6 +49,9 @@ class Settings(BaseSettings):
     voice_id: str = ""
     fly_org: str = ""
     trust_proxy_ip: bool = False
+    # The one header the proxy in front of the app overwrites: Sprite-Client-IP on a Sprite URL,
+    # Fly-Client-IP behind Fly's edge. Only this header is read, so a caller cannot pick another one.
+    proxy_ip_header: str = "sprite-client-ip"
 
 
 @lru_cache

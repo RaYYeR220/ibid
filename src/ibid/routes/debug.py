@@ -18,5 +18,6 @@ async def headers(request: Request) -> Response:
             "headers": {k: v for k, v in request.headers.items() if k.lower() not in HIDDEN},
             "client_host": request.client.host if request.client else None,
             "trust_proxy_ip": ctx_of(request).settings.trust_proxy_ip,
+            "proxy_ip_header": ctx_of(request).settings.proxy_ip_header,
         }
     )
