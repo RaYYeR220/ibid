@@ -212,7 +212,7 @@ A five-minute review path is in [JUDGES.md](JUDGES.md).
   `IBID_DATA=./.data/dev-fixture uv run uvicorn ibid.server:app --port 8787` and, in `web/`, `npm ci && npm run dev`
   (Vite forwards `/api` to port 8787). `npm run build` rebuilds `web/dist`.
 - **Tests:** `uv sync`, then `uv run pytest -q`. The suite needs no network and no keys: providers are fakes or
-  mocked HTTP. At the current commit: 859 passed, 4 skipped (they need POSIX file modes or bash).
+  mocked HTTP. At the current commit: 861 passed, 4 skipped (they need POSIX file modes or bash).
 
 | Setting | What it does |
 |---|---|

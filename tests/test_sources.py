@@ -561,3 +561,24 @@ async def test_prices_quarter_of_us_got_returns_empty(http: httpx.AsyncClient) -
 async def test_prices_quarter_hour_returns_empty(http: httpx.AsyncClient) -> None:
     assert await prices.lookup(claim("a quarter hour later it was over", when_text="1960"), deps(http)) == []
     assert await prices.lookup(claim("it was a quarter mile away", when_text="1960"), deps(http)) == []
+
+
+def test_web_excerpt_is_readable_page_text() -> None:
+    from ibid.sources.web import readable
+
+    raw = (
+        "Thanksgiving Day 1971 - Calendar-12.com [Skip to main content](https://x.test/#main) | "
+        "[November 1971](https://x.test/1971/november/ \"1971 November\") | | | | |\n"
+        "![logo](https://x.test/l.png)\n| Day | Date |\n|---|---|\n| **Thursday** | November 25, 1971 |"
+    )
+    out = readable(raw)
+    assert "http" not in out and "Skip to" not in out and "|" not in out and "**" not in out
+    assert "November 1971" in out and "Thursday" in out and "November 25, 1971" in out
+
+
+def test_web_excerpt_starts_at_the_line_about_the_claim() -> None:
+    from ibid.sources.web import focus
+
+    page = "Calendar-12.com\nHolidays\nThanksgiving Day 1971 was on Thursday, November 25, 1971.\nMore holidays"
+    assert focus(page, "Thanksgiving 1971 fell on Thursday, November 25").startswith("Thanksgiving Day 1971 was on")
+    assert focus("Header\nNothing related", "Thanksgiving 1971") == "Header\nNothing related"
