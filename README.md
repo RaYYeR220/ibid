@@ -117,9 +117,11 @@ only at ≥ 0.85. Privacy hold: p ≥ 0.50. Offer to stop the call: p ≥ 0.75. 
 stories.
 
 **Box.** The family's archive and its control panel. One folder per family: `family.md` (who to call, when, at
-what number), `questions.md` (questions for the next call), `review.md` (Ibid's yes/no questions and its notes),
-`chapters/`, `Held for review/` and `Book.pdf`. Ibid reads the family's edits back on every sync and writes with
-Box's `If-Match`, so a person's edit is never overwritten.
+what number, and a `Home:` line with the family's town), `questions.md` (questions for the next call), `review.md`
+(Ibid's yes/no questions and its notes), `chapters/`, `Held for review/` and `Book.pdf`. Ibid reads the family's
+edits back on every sync and writes with Box's `If-Match`, so a person's edit is never overwritten. When a story
+names no town, Ibid looks up the weather at the family's `Home:`, and the footnote says the place came from
+`family.md`.
 
 **Apify.** Research beyond the free sources: `apify/rag-web-browser` reads the web for dated public events (and is
 the fallback when loc.gov refuses scripted access), `compass/crawler-google-places` checks whether a named place
@@ -210,7 +212,7 @@ A five-minute review path is in [JUDGES.md](JUDGES.md).
   `IBID_DATA=./.data/dev-fixture uv run uvicorn ibid.server:app --port 8787` and, in `web/`, `npm ci && npm run dev`
   (Vite forwards `/api` to port 8787). `npm run build` rebuilds `web/dist`.
 - **Tests:** `uv sync`, then `uv run pytest -q`. The suite needs no network and no keys: providers are fakes or
-  mocked HTTP. At the current commit: 802 passed, 4 skipped (they need POSIX file modes or bash).
+  mocked HTTP. At the current commit: 853 passed, 4 skipped (they need POSIX file modes or bash).
 
 | Setting | What it does |
 |---|---|

@@ -254,7 +254,7 @@ Folder per family, created by `family add --create-box-folder` and filled on the
 
 ```
 Ibid — <Family>/
-  family.md          who to call, when, at what number (the family edits)
+  family.md          who to call, when, at what number; "Home: <town>" (the family edits)
   questions.md       "- [ ] @Walt What did the bridge look like?" (ticked "(asked <date>)" once asked)
   review.md          Ibid's yes/no questions, and "Notes from Ibid" at the end
   chapters/NNN-<title>.md
@@ -332,7 +332,7 @@ something the app or a caller can trigger.
 
 | Route | Source | Notes |
 |---|---|---|
-| weather | Open-Meteo geocoding + ERA5 archive (daily precipitation, snowfall, max and min temperature) | 1940 on; US places by default; city and state must match the geocoder's answer; vague dates are skipped |
+| weather | Open-Meteo geocoding + ERA5 archive (daily precipitation, snowfall, max and min temperature) | 1940 on; US places by default; city and state must match the geocoder's answer; vague dates are skipped; a claim that names no place uses the family's `Home:` from `family.md`, and the excerpt says so |
 | newspaper | loc.gov Chronicling America search API | up to 1963; when loc.gov sends a challenge page, Apify reads the search page instead, which can only ever be context |
 | web | Apify `apify/rag-web-browser` | top 3 pages |
 | place | Apify `compass/crawler-google-places` | one listing; "open" only when both closed flags say not closed |

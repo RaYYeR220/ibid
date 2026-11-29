@@ -117,7 +117,7 @@ uv run python -m ibid.cli family add guestbook Guestbook --public --create-box-f
 same way, private unless `--public`:
 
 ```
-uv run python -m ibid.cli family add smiths "Smith" --create-box-folder
+uv run python -m ibid.cli family add smiths "Smith" --home "Stroudsburg, Pennsylvania" --create-box-folder
 uv run python -m ibid.cli family list
 ```
 
@@ -125,6 +125,11 @@ uv run python -m ibid.cli family list
 moves a family to another Box folder. The guestbook's `family.md` is not read for narrators (nobody is phoned from
 it), and its book is titled "The Ibid guestbook". The first wake after that queues a Box sync; chapters,
 `review.md` and `Book.pdf` appear in the folder.
+
+`--home` is optional. A family can also write it themselves as a line of its own in `family.md`
+(`Home: Stroudsburg, Pennsylvania`). When a story names no town, Ibid looks up the weather there, and the
+footnote says the place came from `family.md`. Adding or changing the line re-checks the weather for those stories
+on the next sync. The guestbook has no home.
 
 Notes Ibid leaves for a family (a line in `family.md` or `questions.md` it could not use, a wrong number, a
 paused narrator, a call it set aside, a chapter or book it would not overwrite) appear under "Notes from Ibid" at
