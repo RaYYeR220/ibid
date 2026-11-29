@@ -29,8 +29,8 @@ Markdown, Typst compiling real PDFs, the bundled BLS CPI-U table, and the `revie
 `questions.md` parsers.
 
 What the tests **cannot** show: that a live model returns sensible probabilities, that ElevenLabs actually calls
-the Sprite, or how fast anything is. Those are live checks, listed in [CLAIMS.md](CLAIMS.md) as VERIFIED-LIVE
-(pending).
+the Sprite, or how fast anything is. Those are live checks, listed in [CLAIMS.md](CLAIMS.md) as VERIFIED-LIVE with
+their date and evidence, or as pending with the reason.
 
 ## 2. The demo family
 
@@ -53,29 +53,52 @@ and steering work as on a real call. The topic hint goes only to the persona. Ea
 `simulated narrator` and ingested with `ingest_transcript`, the same pipeline as a phone call from the story split
 on, filed as a `sim:<ref>` call with direction `simulated`. No voice was ever recorded or synthesized for them.
 
-**The rest is real.** Jev makes the decisions, Pinecone holds the memory, the research hits the real sources
-(ERA5, BLS CPI-U, the web through Apify), and the chapters and `Book.pdf` go to a real Box folder,
-`Ibid — The Hallorans (fictional demo)`. The book's title page and the family's API record carry the label
-"Fictional demo family — every person and line is invented; dates, weather and prices are real records".
+**The family's edits in Box are made by the operator.** A real family would open their Box folder, write a
+`Home:` line into `family.md` and tick yes or no in `review.md`. The Hallorans cannot, so the operator did it for
+them, acting as that fictional family: the `Home: Stroudsburg, Pennsylvania` line and the ticks were uploaded as new
+file versions through the Box API, from the same Box account Ibid's connector uses. Ibid read them back on its next
+sync exactly as it reads a real family's edit: the `Home:` line gave the weather footnote its town, a yes merged
+June's Thanksgiving telling into Walt's story, and the family's answer kept June's story about her sister Ruth in
+`Held for review/`. What Ibid did with each edit is real; who made the edit is simulated.
 
-The demo runs five conversations in order, on suggested Sunday dates from 25 October to 22 November 2026: Walt on
-the flood of 1955, Walt on Thanksgiving 1971, June on how they met (and, in passing, Thanksgiving 1971), Walt retelling
-the flood, Gene on the flood. Whatever Ibid decides about them (merged or asked, which footnotes) is its live
-output, not a script.
+**The rest is real.** Jev makes the decisions, Pinecone holds the memory, the research hits the real sources
+(ERA5, BLS CPI-U, the web through Apify), and the chapters and `Book.pdf` go to a real Box folder, shared publicly
+for viewing and download at [app.box.com/s/spcu0k9yaat8bhsr5fa4fyyg2aveuhny](https://app.box.com/s/spcu0k9yaat8bhsr5fa4fyyg2aveuhny).
+The book's title page and the family's API record carry the label "Fictional demo family — every person and line
+is invented; dates, weather and prices are real records".
+
+The demo runs six conversations in order, on suggested Sunday dates from 25 October to 29 November 2026: Walt on
+the flood of 1955, Walt on Thanksgiving 1971, June on how they met (and, in passing, Thanksgiving 1971), Walt
+retelling the flood, Gene on the flood, and June on a hard winter she rarely talks about. Whatever Ibid decides about
+them (merged or asked, held or published, which footnotes) is its live output, not a script; the results are at
+[ibid-b64qv.sprites.app/family/hallorans](https://ibid-b64qv.sprites.app/family/hallorans).
+
+**The demo video.** The demo video's caller is a synthetic test voice; the agent, the Sprite and the pipeline are
+real.
 
 **The eval sets** (`eval/retell/dataset.jsonl`, `eval/footnotes/dataset.jsonl`) are separate from the demo: synthetic
 tellings by fictional narrators about real background events, with sources per row ([eval/DATASETS.md](eval/DATASETS.md)).
 
 ## 3. In production
 
-Real: phone calls through a Twilio number imported into ElevenLabs, browser calls through ElevenLabs signed
-sessions, Ibid's brain on the Sprite, every connector (Ollama Cloud, TypeSafe Jev, Pinecone, Box, Apify, ElevenLabs,
-Fly Machines), the public sources, Sprite checkpoints, and the hourly waker Machine. Guests who call the public
-demo line are real people, told at the start that the call is recorded and may appear on a public page and in a
-public book; they are filed only under the public guestbook family.
+The live deployment is [ibid-b64qv.sprites.app](https://ibid-b64qv.sprites.app).
+
+Real and checked live on 29 November 2026: Ibid's brain on the Sprite, every connector through the Sprites gateway
+(Ollama Cloud, TypeSafe Jev, Pinecone, Box, Apify, ElevenLabs, the Fly Machines custom API), Open-Meteo, Sprite
+checkpoints, the hourly waker Machine (`ibid-prod-waker`), and signed browser sessions from the ElevenLabs agent,
+which runs with authentication on. Guests who talk to it from the browser are real people, told at the start that
+the call is recorded and may appear on a public page and in a public book; they are filed only under the public
+guestbook family.
+
+Built but not live: phone calls. The code imports a Twilio number into ElevenLabs, places the weekly outbound calls
+and recognises callers by number, all tested with mocks, but this deployment has no phone number (a Twilio trial
+account without a verified caller ID). A full spoken browser call on the production Sprite is still pending.
+
+Blocked: loc.gov answers scripted requests with a challenge page, so newspaper claims fall back to reading its search
+page through Apify, which can only give a context footnote.
 
 Not present in production: no fakes, no simulated narrators outside the Halloran family, no hard-coded footnotes
-or decisions.
+or decisions. The only hand-made inputs are the fictional family's Box edits, described above.
 
 Not built yet: newspaper page images, a one-time-code phone check, and self-serve deletion. See the honest limits in
 the [README](README.md#honest-limits).

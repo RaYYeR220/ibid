@@ -4,10 +4,12 @@ Ibid is one Python application on one Fly.io Sprite. It has two processes, a web
 one SQLite database and one data directory. Everything outside the Sprite is reached through Sprites Connectors,
 except three free public sources (Open-Meteo, loc.gov and a bundled BLS table).
 
-Diagram convention, as in the README: a **solid** arrow is wired in this repository and covered by the offline test
-suite (`uv run pytest -q`, providers mocked). A **dotted** arrow depends on settings made outside this repository,
-or on a source that blocks scripted access, and has not been verified on the live deployment yet. Live verification
-of every arrow is pending; the check for each is listed in [CLAIMS.md](../CLAIMS.md).
+Diagram convention, as in the README: every arrow is built and covered by the offline test suite
+(`uv run pytest -q`, providers mocked). A **solid** arrow has been seen working on the live deployment,
+[ibid-b64qv.sprites.app](https://ibid-b64qv.sprites.app), on 29 November 2026. A **dotted** arrow has not been
+seen working live: the phone line (this deployment has no phone number), and the spoken call itself, whose session
+is issued live but which has not yet been recorded end to end on the production Sprite. Each live check and its
+evidence is in [CLAIMS.md](../CLAIMS.md).
 
 ## 1. Components
 
@@ -92,19 +94,23 @@ One SQLite file, `/data/ibid/ibid.db` (schema in `src/ibid/db.py`).
 flowchart LR
   wake["hourly wake<br/>/hooks/wake"] --> poll["poll_conversations"]
   wake --> boxsync["boxsync<br/>(per family)"]
-  wake --> outbound["outbound_call<br/>(per due narrator)"]
-  outbound --> el["ElevenLabs call"]
+  wake -.-> outbound["outbound_call<br/>(per due narrator)"]
+  outbound -. "no phone number live" .-> el["ElevenLabs call"]
   el -.-> poll
   poll --> ingest["ingest<br/>(per finished call)"]
   ingest --> research["research<br/>(per claim)"]
   ingest --> chapter["chapter<br/>(per story touched)"]
   research --> chapter
   chapter --> book["book<br/>(per family)"]
-  boxsync --> chapter
+  boxsync -- "Home: line added or changed" --> research
+  boxsync -- "edits and answers; a yes merges,<br/>then two versions are checked" --> chapter
   boxsync --> book
 ```
 
-The dotted arrow is the call itself: ElevenLabs places it and the worker finds it on its next poll.
+The dotted arrows are the calls: the wake queues weekly phone calls and ElevenLabs places them (not live: no number
+on this deployment), or ElevenLabs takes a browser call, and the worker finds the finished conversation on its next
+poll. The demo family's conversations enter at `ingest` directly (`ingest_transcript`, below), which is how the
+live stories were made.
 
 **Worker loop** (`ibid/worker.py`). Claims the oldest due job, runs it, records the outcome. A failure is retried
 up to 3 attempts, 30 s × attempt apart; jobs left `running` by a worker that died are requeued at start. While a
@@ -149,7 +155,19 @@ and any file the family wrote themselves), typeset with Typst, upload `Book.pdf`
 family's label, such as the demo family's fictional notice).
 
 **boxsync**, one family (section 7): `family.md`, `questions.md`, `review.md`, edited chapters, and re-filing in
-Pinecone the tellings a merge moved.
+Pinecone the tellings a merge moved. Two answers reach back into research and the chapters:
+
+- **The `Home:` line.** `family.md` may carry the family's town (`Home: Stroudsburg, Pennsylvania`). It is stored
+  on the family; when it is added or changed, every weather claim that named no place and has no record yet is
+  queued for research again, and the weather route looks it up at the Home. The footnote says the place came from
+  `family.md`. A removed or unusable line clears the Home. Only the weather route uses it.
+- **A yes to "same story?".** Ibid checkpoints `before:merge:<review>`, moves the telling into the story, and, when
+  the two tellings are by different narrators, runs the same two-versions check as at ingest. A failed check never
+  blocks the merge.
+
+On the live demo both happened: the `Home:` line gave the Thanksgiving 1971 story its ERA5 footnote, and the family's
+yes merged June's telling into Walt's story and found the snow-against-rain disagreement (p 0.90). The Hallorans are
+fictional, so those edits were made by the operator acting as the family ([MOCKS.md](../MOCKS.md)).
 
 **outbound_call**, one narrator: place the weekly call (section 5).
 
@@ -163,7 +181,7 @@ overridden with `IBID_THRESHOLDS__<NAME>`.
 |---|---|---|
 | Same story? (`retell_s<id>`) | `noul`, one per candidate, one request | best p ≥ 0.85 merge; 0.50 ≤ p < 0.85 ask the family in `review.md`; below 0.50 new story |
 | Candidates for it | Pinecone | up to 5 stories, rerank score ≥ 0.35, same family namespace only |
-| Two versions (`two_versions_<i>`) | `noul` per listed difference (≤ 5) | kept at p ≥ 0.80; only across different narrators |
+| Two versions (`two_versions_<i>`) | `noul` per listed difference (≤ 5) | kept at p ≥ 0.80; only across different narrators; checked on a merge at ingest and again when the family confirms a merge in `review.md` |
 | Privacy (`privacy`) | `noul` | held at p ≥ 0.50 |
 | Route (`route`) | `choice`: weather, newspaper, web, place, price, skip | act when not skip and confidence ≥ 0.60 |
 | Verdict (`verdict_e<i>`) | `choice`: supports, contradicts, unrelated | supports at ≥ 0.70 (supporting evidence always outranks contradicting); contradicts only with no support and ≥ 0.85; else context if p(unrelated) < 0.5; else no footnote |
@@ -172,6 +190,9 @@ overridden with `IBID_THRESHOLDS__<NAME>`.
 | Identity (`confirm_identity`, `wrong_number`) | two `noul`s over the whole call | verified at confirm ≥ 0.85; wrong number only at wrong ≥ 0.85 with confirm < 0.50 |
 
 ## 5. Identity
+
+The phone paths in this section (phone verification, inbound calls, outbound calls) are built and tested with
+mocks; the live deployment has no phone number, so on it every caller is a browser guest.
 
 **Ibid's own secrets.** `ibid.cli init` creates four random secrets in `/data/ibid/secrets.json` (mode 0600):
 `llm` (the bearer ElevenLabs sends to `/llm`, stored at ElevenLabs as a workspace secret), `wake` (the bearer the
@@ -246,7 +267,10 @@ The ref is the 64-hex SHA-256 of the call's guest token and must have been regis
 up to 3 viewers per call, 30 minutes at most.
 
 **Browser sessions** are limited per address to 10 a minute and 20 a day, and to 200 opened sessions a day in total.
-Failed sessions do not count against the daily total.
+Failed sessions do not count against the daily total. The address is read from the one header
+`IBID_PROXY_IP_HEADER` names when `IBID_TRUST_PROXY_IP=true`; on the Sprite that is `Sprite-Client-IP`, which the
+Sprites proxy overwrites (a forged value does not survive, checked live), while it only appends to
+`X-Forwarded-For`, which Ibid never reads.
 
 ## 7. Box: never clobber the family
 
@@ -303,8 +327,11 @@ ElevenLabs runs speech-to-text, turn-taking and speech; Ibid's brain writes ever
    | first token | 8 s | the turn ends with "Sorry — could you say that again?" |
    | gap between chunks | 10 s | same |
 
-   These are limits in code, not measured latencies. The smoke test reports the brain model's time to first token
-   on the live Sprite.
+   These are limits in code, not measured latencies. One measurement on the live Sprite, with the brain model's
+   reasoning off: 764 ms median to the first word of a reply (three turns: 988, 764 and 697 ms), end to end from a
+   laptop through the public URL, the Sprite and the gateway to Ollama Cloud. ElevenLabs' speech recognition and
+   speech come on top. A Sprite that has gone to sleep takes about 11 to 30 s to wake on its first request, so
+   `/talk` fetches the call session before the call starts, which wakes it.
 5. The model's chunks stream straight through; tool calls such as `end_call` pass through unchanged.
 6. After `[DONE]`: mark which family questions were asked (matched on their key words), then start one steer per
    call (at most one in flight, 20 s limit): Jev picks the next question among family questions and up to two
@@ -319,21 +346,24 @@ silence limit. Every opening says the call is recorded.
 
 ## 9. Wake and checkpoints
 
-The Sprite sleeps when nothing is happening. `POST /api/setup/waker` creates, through the Fly Machines connector, an
-app `ibid-waker-<org>` with one Machine: image `curlimages/curl`, schedule `hourly`, 256 MB, running
+The Sprite sleeps when nothing is happening. `POST /api/setup/waker` creates, through the Fly Machines connector (a
+Sprites Custom API connector on `https://api.machines.dev`), an app (`ibid-waker-<org>` unless the request names
+one) with one Machine: image `curlimages/curl`, schedule `hourly`, 256 MB, running
 `curl -fsS -X POST <sprite url>/hooks/wake -H "Authorization: Bearer <wake secret>"`. The wake handler only queues
-work (a poll, a Box sync per family, the calls that are due) and answers 202; the worker does the rest.
+work (a poll, a Box sync per family, the calls that are due) and answers 202; the worker does the rest. On the live
+deployment the app is `ibid-prod-waker`, and `/api/computer` shows the last wake.
 
 Checkpoints go through the Sprite's local API (`/.sprite/api.sock`): `before:ingest:<call>`, `after-call:<call>`
 and `before:merge:<review>`. Ibid only creates them. Restoring one is an operator action with the Sprite CLI, never
-something the app or a caller can trigger.
+something the app or a caller can trigger. The live Sprite holds one pair for every call it has filed plus one for
+each merge the family confirmed (31 on 29 November 2026).
 
 ## 10. Sources
 
 | Route | Source | Notes |
 |---|---|---|
 | weather | Open-Meteo geocoding + ERA5 archive (daily precipitation, snowfall, max and min temperature) | 1940 on; US places by default; city and state must match the geocoder's answer; vague dates are skipped; a claim that names no place uses the family's `Home:` from `family.md`, and the excerpt says so |
-| newspaper | loc.gov Chronicling America search API | up to 1963; when loc.gov sends a challenge page, Apify reads the search page instead, which can only ever be context |
+| newspaper | loc.gov Chronicling America search API | up to 1963; loc.gov answers scripted requests with a challenge page (checked live), and then Apify reads the search page instead, which can only ever be context |
 | web | Apify `apify/rag-web-browser` | top 3 pages |
 | place | Apify `compass/crawler-google-places` | one listing; "open" only when both closed flags say not closed |
 | price | BLS CPI-U annual averages, bundled (FRED series CPIAUCNS, 1913 to 2025) | converts to 2025 dollars; one unambiguous amount and a year are required |

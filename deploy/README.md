@@ -92,6 +92,9 @@ the per-IP session limit becomes a global one.
    the ElevenLabs dashboard is refused, or if it gets through, ingest parks it as an `unsigned session` (see
    `/api/admin/notes`); inbound and outbound phone calls still connect with authentication on.
 
+Without a phone number, skip steps 1 and 4 and leave `phone_number_id` out of step 3: browser calls work on their
+own. The public deployment runs this way.
+
 ## 6. Waker
 
 An hourly Fly Machine calls `POST /hooks/wake`, which only queues work:
@@ -100,6 +103,8 @@ An hourly Fly Machine calls `POST /hooks/wake`, which only queues work:
 curl -X POST $URL/api/setup/waker -H "Authorization: Bearer <admin>" -H 'Content-Type: application/json' \
      -d '{"org_slug":"<fly org>"}'
 ```
+
+The Fly app is named `ibid-waker-<org>` unless the body gives `"app"`; the public deployment's is `ibid-prod-waker`.
 
 ## 7. Families and the guestbook
 
@@ -156,11 +161,11 @@ demo runs the job queue itself and refuses to start while a job is running.
 ```
 sprite-env services stop worker
 uv run python -m demo.run --pilot      # conversation 1 only; prints the estimate next to the usage it observed
-uv run python -m demo.run              # all five, in order; skips what is already ingested
+uv run python -m demo.run              # all six, in order; skips what is already ingested
 sprite-env services start worker
 ```
 
-- Cost cap: a full run is estimated at about $1.70 and the default cap is **$2.00**. The run refuses to start when
+- Cost cap: a full run is estimated at about $2.04 and the default cap is **$2.50**. The run refuses to start when
   its estimate is over the cap; raise it deliberately with `IBID_DEMO_MAX_USD=3.00 uv run python -m demo.run`.
   The rates in `demo/cost.py` are unmeasured guesses; correct them only from a pilot's printed figures.
 - Delete `demo/transcripts/01-walt-flood.json` and the pilot's DB rows (`--reset`) if the pilot conversation is not
