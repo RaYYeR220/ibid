@@ -51,7 +51,7 @@ async def test_ask_band(conn: sqlite3.Connection) -> None:
 async def test_review_prompt_mentions_title_and_p(conn: sqlite3.Connection) -> None:
     d, _ = await run(conn, {"retell_": 0.6}, [Candidate(1, 0.9)])
     row = conn.execute("SELECT prompt, box_line_key FROM reviews").fetchone()
-    assert row["prompt"] == 'Is this the same story as "The flood"? (p=0.60)'
+    assert row["prompt"] == "Is Rosa's \"Flood\" the same story as \"The flood\"? (p=0.60)"
     assert row["box_line_key"] == f"review-{d.decision_id}"
 
 

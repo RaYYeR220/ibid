@@ -245,7 +245,7 @@ async def test_ask_creates_provisional_story_and_links_review(ctx: Ctx, halloran
     telling = ctx.conn.execute("SELECT * FROM tellings WHERE story_id=?", (story["id"],)).fetchone()
     review = ctx.conn.execute("SELECT * FROM reviews").fetchone()
     assert (review["telling_id"], review["candidate_story_id"], review["status"]) == (telling["id"], 10, "open")
-    assert review["prompt"] == "Is this the same story as \"The '55 flood\"? (p=0.60)"
+    assert review["prompt"] == "Is Walt's \"The flood again\" the same story as \"The '55 flood\"? (p=0.60)"
     assert count(ctx.conn, "tellings", "story_id=10") == 1
     assert ctx.pinecone.upserts[0][1][0]["story_id"] == story["id"]
 

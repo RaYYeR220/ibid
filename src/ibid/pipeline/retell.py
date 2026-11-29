@@ -83,6 +83,13 @@ def _story_state(conn: sqlite3.Connection, story_id: int) -> dict[str, Any]:
     return {"title": row["title"], "summary": row["summary"], "tellings": [t["text"] for t in texts]}
 
 
+def review_prompt(narrator: str, new_title: str, candidate_title: str, p: float) -> str:
+    """The question in review.md: whose telling, which story it may join, and Jev's p. The family has to see what
+    is being compared to answer it."""
+    told = f"{narrator}'s \"{new_title}\"" if new_title.strip() else f"{narrator}'s new telling"
+    return f'Is {told} the same story as "{candidate_title}"? (p={p:.2f})'
+
+
 async def decide(
     conn: sqlite3.Connection,
     jev: Jev,
@@ -120,7 +127,7 @@ async def decide(
             "VALUES(?,?,?,?,?)",
             (
                 best.decision_id,
-                f'Is this the same story as "{title}"? (p={best.p:.2f})',
+                review_prompt(narrator.name, unit.title, title, best.p),
                 f"review-{best.decision_id}",
                 "open",
                 best_id,
