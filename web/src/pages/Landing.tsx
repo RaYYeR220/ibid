@@ -119,7 +119,7 @@ export function Landing() {
         <MemoryField>
           <h1 className="rv d1">It remembers what Grandma said last Sunday.</h1>
           <p className="sub rv d2">
-            Ibid phones your family's elders every week, remembers every story, and asks for what was left out last
+            Ibid calls your family's elders every week, remembers every story, and asks for what was left out last
             time. Dates, weather and prices get a quiet footnote from the record, never a correction on the call.
           </p>
           <div className="ctas rv d3">
