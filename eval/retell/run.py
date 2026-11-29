@@ -18,6 +18,7 @@ from pydantic import BaseModel
 from eval import common, metrics
 from eval.common import CostMeter
 from ibid.config import Thresholds
+from ibid.pipeline.retell import retell_question
 from ibid.providers.pinecone import EMBED_MODEL
 
 DATASET = Path(__file__).with_name("dataset.jsonl")
@@ -48,10 +49,7 @@ def jev_request(row: dict[str, Any]) -> tuple[str, str, dict[str, Any]]:
         "new_telling": {"narrator": row["b"]["narrator"], "text": row["b"]["text"]},
         "candidates": {sid: {"title": "", "summary": None, "tellings": [row["a"]["text"]]}},
     }
-    instructions = (
-        f"Is the new telling about the same real-life event as candidate {sid}? "
-        "Retellings may differ in wording, order, numbers and details."
-    )
+    instructions = retell_question(sid)
     return f"retell_{sid}", instructions, state
 
 

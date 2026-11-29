@@ -59,6 +59,20 @@ def _noul(result: object) -> NoulResult:
     return result
 
 
+RETELL_QUESTION = (
+    "Is the new telling about the same real-life event as candidate {sid}? Retellings may differ in wording, "
+    "order, numbers and details. Different family members often remember one event differently and contradict "
+    "each other about the weather, the place or who was there: when the occasion, the date and the people match, "
+    "a disagreement in the details is still the same event. A different occasion that only shares a theme, a place "
+    "or the people is not the same event."
+)
+
+
+def retell_question(sid: str) -> str:
+    """The instructions of the retell question for one candidate; the retell eval asks exactly this."""
+    return RETELL_QUESTION.format(sid=sid)
+
+
 def _story_state(conn: sqlite3.Connection, story_id: int) -> dict[str, Any]:
     row = conn.execute("SELECT title, summary FROM stories WHERE id=?", (story_id,)).fetchone()
     if row is None:
@@ -85,8 +99,7 @@ async def decide(
     questions = {
         f"retell_s{c.story_id}": {
             "type": "noul",
-            "instructions": f"Is the new telling about the same real-life event as candidate "
-            f"s{c.story_id}? Retellings may differ in wording, order, numbers and details.",
+            "instructions": retell_question(f"s{c.story_id}"),
         }
         for c in candidates
     }

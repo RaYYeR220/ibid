@@ -162,3 +162,12 @@ async def test_two_versions_instructions_contain_no_narrator_text(conn: sqlite3.
     assert first == qs["two_versions_1"]["instructions"].replace("c1", "cN")
     conflicts = jev.calls[0]["state"]["conflicts"]
     assert conflicts["c0"] == {"field": evil, "version_a": evil, "version_b": "x"}
+
+
+def test_retell_question_keeps_a_disagreement_between_narrators_in_one_event() -> None:
+    from ibid.pipeline.retell import retell_question
+
+    q = retell_question("s3")
+    assert "candidate s3?" in q
+    assert "a disagreement in the details is still the same event" in q
+    assert "only shares a theme, a place or the people is not the same event" in q
