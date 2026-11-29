@@ -31,7 +31,12 @@ async def test_pinecone_search_filter_and_rerank_body(pc: Pinecone) -> None:
         "top_k": 3,
         "filter": {"family_id": {"$eq": "f1"}},
     }
-    assert body["rerank"] == {"model": "bge-reranker-v2-m3", "rank_fields": ["text"], "top_n": 3}
+    assert body["rerank"] == {
+        "model": "bge-reranker-v2-m3",
+        "rank_fields": ["text"],
+        "top_n": 3,
+        "parameters": {"truncate": "END"},
+    }
     assert "story_id" in body["fields"]
     assert hits[0].id == "a" and hits[0].score == 0.9 and hits[0].fields == {"text": "hi"}
 

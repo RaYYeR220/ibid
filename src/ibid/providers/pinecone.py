@@ -78,7 +78,14 @@ class Pinecone:
             query["filter"] = filter
         body: dict[str, Any] = {"query": query, "fields": FIELDS}
         if rerank:
-            body["rerank"] = {"model": RERANK_MODEL, "rank_fields": ["text"], "top_n": top_k}
+            # The reranker scores each query+telling pair within 1024 tokens; a long telling is cut at its end
+            # rather than failing the whole search.
+            body["rerank"] = {
+                "model": RERANK_MODEL,
+                "rank_fields": ["text"],
+                "top_n": top_k,
+                "parameters": {"truncate": "END"},
+            }
         resp = await self.gw.request(
             PROVIDER,
             "POST",
