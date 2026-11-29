@@ -10,8 +10,8 @@ from ibid.context import Ctx
 from ibid.db import transaction
 from ibid.familyfile import Answer, same_prompt
 from ibid.models import Family
-from ibid.pipeline import privacy
-from ibid.pipeline.rows import survivor
+from ibid.pipeline import privacy, retell
+from ibid.pipeline.rows import load_narrator, survivor
 
 log = logging.getLogger(__name__)
 
@@ -207,6 +207,7 @@ async def _merge(ctx: Ctx, family: Family, review: sqlite3.Row) -> bool:
         with transaction(conn):
             _close(ctx, review, "yes", "auto")
         return True
+    other_telling, versions = await _two_versions(ctx, int(review["telling_id"]), target)
     await ctx.checkpoint(f"before:merge:{review['id']}")
     with transaction(conn):
         moved = [
@@ -217,6 +218,11 @@ async def _merge(ctx: Ctx, family: Family, review: sqlite3.Row) -> bool:
         conn.execute("UPDATE disagreements SET story_a=? WHERE story_a=?", (target, provisional))
         conn.execute("UPDATE disagreements SET story_b=? WHERE story_b=?", (target, provisional))
         conn.execute("UPDATE stories SET status='merged', merged_into=? WHERE id=?", (target, provisional))
+        conn.executemany(
+            "INSERT INTO disagreements(story_a, story_b, field, version_a, version_b, p, telling_a, telling_b) "
+            "VALUES(?,NULL,?,?,?,?,?,?)",
+            [(target, d.field, d.version_a, d.version_b, d.p, other_telling, review["telling_id"]) for d in versions],
+        )
         if "private" in (stories[provisional]["status"], stories[target]["status"]):
             _carry_privacy(conn, stories[provisional], stories[target])
         _close(ctx, review, "yes", "auto")
@@ -224,6 +230,42 @@ async def _merge(ctx: Ctx, family: Family, review: sqlite3.Row) -> bool:
         for story_id in (target, provisional):
             jobs.enqueue(conn, jobs.CHAPTER, {"story_id": story_id}, dedupe_key=f"chapter:{story_id}")
     return True
+
+
+async def _two_versions(
+    ctx: Ctx, telling_id: int, target: int
+) -> tuple[int | None, list[retell.Disagreement]]:
+    """The family said two tellings are one story: when two different people told them, look for where their
+    accounts differ, as an automatic merge does. Best effort: the merge is the family's decision and goes
+    ahead whatever this finds; a pair already compared is not compared again."""
+    conn = ctx.conn
+    new = conn.execute("SELECT id, text, narrator_id, call_id FROM tellings WHERE id=?", (telling_id,)).fetchone()
+    if new is None or new["narrator_id"] is None:
+        return None, []
+    other = conn.execute(
+        "SELECT id, text, narrator_id FROM tellings WHERE story_id=? AND narrator_id IS NOT NULL AND narrator_id<>? "
+        "ORDER BY id DESC LIMIT 1",
+        (target, new["narrator_id"]),
+    ).fetchone()
+    if other is None:
+        return None, []
+    compared = conn.execute(
+        "SELECT 1 FROM disagreements WHERE (telling_a=? AND telling_b=?) OR (telling_a=? AND telling_b=?)",
+        (other["id"], new["id"], new["id"], other["id"]),
+    ).fetchone()
+    if compared is not None:
+        return None, []
+    try:
+        found = await retell.two_versions(
+            ctx.ollama, ctx.jev, ctx.settings.models.extract, ctx.thresholds,
+            other["text"], load_narrator(conn, int(other["narrator_id"])),
+            new["text"], load_narrator(conn, int(new["narrator_id"])),
+            int(new["call_id"] or 0),
+        )
+    except Exception as exc:
+        log.warning("two versions not checked for tellings %s and %s: %s", other["id"], new["id"], exc)
+        return None, []
+    return int(other["id"]), found
 
 
 def _carry_privacy(conn: sqlite3.Connection, provisional: sqlite3.Row, target: sqlite3.Row) -> None:

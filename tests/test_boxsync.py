@@ -1237,3 +1237,44 @@ async def test_privacy_answer_on_stale_prompt_is_not_applied(
     assert ctx.conn.execute("SELECT status FROM reviews WHERE id=?", (review["id"],)).fetchone()[0] == "open"
     md = text_of(root_file(ctx.box, "review.md"))
     assert privacy_items(md) == ['Keep "The \'55 flood" out of the family book? (p=0.80)']
+
+
+async def test_review_yes_between_two_narrators_records_two_versions(ctx: Ctx, halloran: dict[str, int]) -> None:
+    add_retell_review(ctx.conn)
+    ctx.conn.execute("DELETE FROM disagreements")
+    ctx.ollama.queue([{"field": "the weather", "version_a": "rain", "version_b": "snow"}])
+    ctx.jev.answers.update({"two_versions_": 0.9})
+    await boxsync.sync(ctx, family(ctx))
+    tick(ctx.box, 1, "yes")
+
+    await boxsync.sync(ctx, family(ctx))
+
+    rows = ctx.conn.execute("SELECT story_a, field, version_a, version_b, telling_a, telling_b FROM disagreements").fetchall()
+    assert [tuple(r) for r in rows] == [(10, "the weather", "rain", "snow", 5, 6)]
+    assert ctx.conn.execute("SELECT story_id FROM tellings WHERE id=6").fetchone()[0] == 10
+
+
+async def test_review_yes_merges_even_when_two_versions_fails(ctx: Ctx, halloran: dict[str, int]) -> None:
+    add_retell_review(ctx.conn)
+    ctx.conn.execute("DELETE FROM disagreements")
+    await boxsync.sync(ctx, family(ctx))
+    tick(ctx.box, 1, "yes")
+
+    report = await boxsync.sync(ctx, family(ctx))  # no model reply queued: the check fails, the merge does not
+
+    assert report.reviews_resolved == 1
+    assert ctx.conn.execute("SELECT story_id FROM tellings WHERE id=6").fetchone()[0] == 10
+    assert ctx.conn.execute("SELECT COUNT(*) FROM disagreements").fetchone()[0] == 0
+
+
+async def test_review_yes_by_the_same_narrator_checks_no_versions(ctx: Ctx, halloran: dict[str, int]) -> None:
+    add_retell_review(ctx.conn)
+    ctx.conn.execute("DELETE FROM disagreements")
+    ctx.conn.execute("UPDATE tellings SET narrator_id=2 WHERE id=6")
+    await boxsync.sync(ctx, family(ctx))
+    tick(ctx.box, 1, "yes")
+
+    await boxsync.sync(ctx, family(ctx))
+
+    assert ctx.ollama.calls == [] or all(c["schema"] is None for c in ctx.ollama.calls)
+    assert ctx.conn.execute("SELECT COUNT(*) FROM disagreements").fetchone()[0] == 0
