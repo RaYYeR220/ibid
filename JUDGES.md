@@ -6,7 +6,7 @@ Everything below is the live deployment; nothing needs an account.
 |---|---|
 | Live app | https://ibid-b64qv.sprites.app |
 | The Hallorans' Box folder (fictional demo family, view and download) | https://app.box.com/s/spcu0k9yaat8bhsr5fa4fyyg2aveuhny |
-| Video | `<VIDEO_URL>` |
+| Video | [youtu.be/9UBClKZ_t3k](https://youtu.be/9UBClKZ_t3k) |
 | Code | https://github.com/RaYYeR220/ibid |
 | Phone | Not live: the phone side is built and tested, but this deployment has no phone number. Use the browser call. |
 

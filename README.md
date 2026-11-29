@@ -11,7 +11,7 @@ memory, TypeSafe Jev every judgement call, and the family's Box folder the archi
 **Live:** [ibid-b64qv.sprites.app](https://ibid-b64qv.sprites.app) ·
 [the Thanksgiving 1971 story](https://ibid-b64qv.sprites.app/story/20) ·
 [the Hallorans' Box folder](https://app.box.com/s/spcu0k9yaat8bhsr5fa4fyyg2aveuhny) ·
-[five-minute review](JUDGES.md) · [code](https://github.com/RaYYeR220/ibid)
+[video (2:52)](https://youtu.be/9UBClKZ_t3k) · [five-minute review](JUDGES.md) · [code](https://github.com/RaYYeR220/ibid)
 
 Walt Halloran (a fictional demo narrator) tells Ibid that at Thanksgiving 1971 they got snowed in at June's
 mother's house and couldn't get the car up the hill. A week later June, his wife, tells it her way: it rained so
