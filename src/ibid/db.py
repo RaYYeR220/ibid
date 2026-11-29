@@ -12,7 +12,8 @@ CREATE TABLE IF NOT EXISTS families (
     box_folder_id TEXT,
     pinecone_ns TEXT,
     public INTEGER NOT NULL DEFAULT 0,
-    label TEXT
+    label TEXT,
+    home_place TEXT
 );
 CREATE TABLE IF NOT EXISTS narrators (
     id INTEGER PRIMARY KEY,
@@ -192,7 +193,7 @@ ADDED_COLUMNS: dict[str, dict[str, str]] = {
         "telling_b": "INTEGER REFERENCES tellings(id)",
     },
     "claims": {"error": "TEXT"},
-    "families": {"label": "TEXT"},
+    "families": {"label": "TEXT", "home_place": "TEXT"},
     "details": {"source": "TEXT NOT NULL DEFAULT 'agent' CHECK (source IN ('agent','family'))"},
     "jobs": {"dedupe_key": "TEXT"},
     "narrators": {"phone_verified_at": "TEXT"},

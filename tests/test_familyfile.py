@@ -149,6 +149,91 @@ def test_narrator_line_keeps_its_source_line() -> None:
     assert parsed.narrators[0].line == "- Ruth (aunt)"
 
 
+def test_family_md_home_line() -> None:
+    parsed = familyfile.parse_family("# The Halloran family\n\n- Walt (grandfather)\n\nHome: Stroudsburg, Pennsylvania\n")
+    assert parsed.home == "Stroudsburg, Pennsylvania"
+    assert [n.name for n in parsed.narrators] == ["Walt"] and parsed.unparsed == []
+    assert familyfile.parse_family("- Walt (grandfather)\n").home is None
+
+
+@pytest.mark.parametrize(
+    "line",
+    [
+        "home:Stroudsburg, Pennsylvania",
+        "  HOME  :   Stroudsburg ,   Pennsylvania  ",
+        "- Home: Stroudsburg, Pennsylvania",
+        "* home : Stroudsburg,Pennsylvania",
+        "**Home:** Stroudsburg, Pennsylvania",
+        "Home: Stroudsburg, Pennsylvania <!-- where Walt and Gene grew up -->",
+    ],
+)
+def test_family_md_home_line_tolerates_spacing_case_and_markup(line: str) -> None:
+    parsed = familyfile.parse_family(f"- June (grandmother)\n{line}\n")
+    assert parsed.home == "Stroudsburg, Pennsylvania"
+    assert [n.name for n in parsed.narrators] == ["June"] and parsed.unparsed == []
+
+
+@pytest.mark.parametrize(
+    "line",
+    [
+        "Home:",
+        "Home:   ",
+        "Home: +1 570 555 0101",
+        "Home: 12 Main Street, Stroudsburg, PA 18360",
+        "Home: <b>Stroudsburg</b>",
+        "Home: " + "Stroudsburg " * 10,
+        "- Home: @#$%",
+    ],
+)
+def test_family_md_home_line_it_cannot_use_is_listed(line: str) -> None:
+    parsed = familyfile.parse_family(f"- June (grandmother)\n{line}\n")
+    assert parsed.home is None
+    assert parsed.unparsed == [line.strip()]
+    assert [n.name for n in parsed.narrators] == ["June"]
+
+
+def test_family_md_first_home_line_wins() -> None:
+    parsed = familyfile.parse_family("Home: Bad 1\nHome: Stroudsburg, PA\nHome: Scranton, PA\n")
+    assert parsed.home == "Stroudsburg, PA"
+    assert parsed.unparsed == ["Home: Bad 1", "Home: Scranton, PA"]
+
+
+def test_family_md_home_is_not_a_narrator_or_prose() -> None:
+    parsed = familyfile.parse_family(
+        "<!-- Home: Stroudsburg, Pennsylvania -->\n"
+        "We always called the farm home: it is where the barn was.\n"
+        "- Home (household) +1 570 555 0199\n"
+    )
+    assert parsed.home is None
+    assert parsed.unparsed == ["- Home (household) +1 570 555 0199"]
+
+
+def test_family_template_carries_the_home_when_known() -> None:
+    known = familyfile.family_template("Halloran", "Stroudsburg, Pennsylvania")
+    assert "\nHome: Stroudsburg, Pennsylvania\n" in known
+    assert familyfile.parse_family(known) == familyfile.FamilyFile([], [], "Stroudsburg, Pennsylvania")
+    unknown = familyfile.family_template("Halloran")
+    assert "Home:" in unknown and familyfile.parse_family(unknown) == familyfile.FamilyFile([], [])
+    assert unknown.endswith("\n") and known.endswith("\n")
+
+
+@pytest.mark.parametrize(
+    ("raw", "want"),
+    [
+        ("Stroudsburg, Pennsylvania", "Stroudsburg, Pennsylvania"),
+        ("  st. louis ,missouri ", "st. louis, missouri"),
+        ("Wilkes-Barre, PA", "Wilkes-Barre, PA"),
+        ("O'Fallon, Illinois", "O'Fallon, Illinois"),
+        ("", None),
+        (" , ", None),
+        ("18360", None),
+        ("Stroudsburg; DROP TABLE", None),
+    ],
+)
+def test_home_place(raw: str, want: str | None) -> None:
+    assert familyfile.home_place(raw) == want
+
+
 def test_review_prompts_bind_answers_to_the_question_shown() -> None:
     md = familyfile.render_review([(3, 'Keep "The flood again" out of the family book? (p=0.80)'), (4, "Keep it?")])
     md = md.replace("<!-- ibid:review=4 -->\nKeep it?\n", "<!-- ibid:review=4 -->\n")

@@ -7,6 +7,7 @@ from pathlib import Path
 import pytest
 
 from ibid import config, db
+from ibid.pipeline.rows import load_family
 
 SPEC_TABLES = {
     "families", "narrators", "calls", "stories", "tellings", "details",
@@ -267,6 +268,24 @@ def test_old_database_migrates_to_the_fresh_shape() -> None:
     db.migrate(fresh)
     assert _columns(old) == _columns(fresh)
     assert old.execute("SELECT source FROM details").fetchall() == [("agent",)]
+
+
+def test_families_home_place_on_fresh_and_old_db(conn: sqlite3.Connection) -> None:
+    conn.execute("INSERT INTO families(id, slug, name, home_place) VALUES(1, 'f', 'F', 'Stroudsburg, Pennsylvania')")
+    assert load_family(conn, 1).home_place == "Stroudsburg, Pennsylvania"
+    old = sqlite3.connect(":memory:", isolation_level=None)
+    old.row_factory = sqlite3.Row
+    old.executescript(OLD_TABLES)
+    old.execute("INSERT INTO families(slug, name, box_folder_id) VALUES('hallorans', 'Halloran', '42')")
+    assert "home_place" not in _columns(old)["families"]
+    db.migrate(old)
+    db.migrate(old)
+    assert "home_place" in _columns(old)["families"]
+    family = load_family(old, 1)
+    assert (family.name, family.box_folder_id, family.home_place) == ("Halloran", "42", None)
+    old.execute("UPDATE families SET home_place='Scranton, PA' WHERE id=1")
+    assert load_family(old, 1).home_place == "Scranton, PA"
+    old.close()
 
 
 def test_migrate_tolerates_a_column_another_process_just_added() -> None:

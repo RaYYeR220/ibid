@@ -3,7 +3,9 @@ import sqlite3
 from pathlib import Path
 from typing import Any
 
+import httpx
 import pytest
+import respx
 
 from ibid import boxsync, db, familyfile, jobs, worker
 from ibid.context import Ctx
@@ -13,6 +15,7 @@ from ibid.pipeline import chapter as chapter_md
 from ibid.pipeline import ingest, publishing, reviews
 from ibid.pipeline.chapter import CHAPTERS_FOLDER, HELD_FOLDER
 from ibid.pipeline.rows import load_family
+from ibid.sources import SourceDeps
 from tests.conftest import JUNE_FLOOD
 from tests.fakes import FakeBox
 
@@ -843,6 +846,142 @@ async def test_family_md_rejects_reserved_relations(ctx: Ctx, halloran: dict[str
     report = await edit_family_md(ctx, "- Gus (guest)\n- Home (Household) +1 570 555 0199\n")
     assert narrators(ctx.conn) == before
     assert report.unparsed_lines == ["family.md: - Gus (guest)", "family.md: - Home (Household) +1 570 555 0199"]
+
+
+HOME = "Stroudsburg, Pennsylvania"
+
+
+def add_weather_claims(conn: sqlite3.Connection) -> None:
+    """Claims on June's story 10 and on another family's story 20. A new Home re-checks 1, 2 and 9 only: weather
+    claims that named no place and found no record."""
+    conn.execute("INSERT INTO families(id, slug, name, box_folder_id, pinecone_ns) VALUES(2, 'other', 'Other', '99', 'other')")
+    conn.execute("INSERT INTO stories(id, family_id, title) VALUES(20, 2, 'Their Thanksgiving')")
+    conn.executemany(
+        "INSERT INTO claims(id, story_id, telling_id, text, kind, when_text, where_text, route, route_p, status) "
+        "VALUES(?, ?, 5, 'It rained so hard the power went out', 'weather', 'Thanksgiving 1971', ?, ?, ?, ?)",
+        [
+            (1, 10, None, "weather", 0.9, "done"),
+            (2, 10, "  ", "weather", 0.9, "done"),  # a blank place is no place
+            (3, 10, "Scranton, PA", "weather", 0.9, "done"),  # the narrator named a place
+            (4, 10, None, "weather", 0.9, "done"),  # already has a record
+            (5, 10, None, "web", 0.9, "done"),  # another route
+            (6, 10, None, "weather", 0.4, "skipped"),  # the route was not confident enough
+            (7, 10, None, "weather", 0.9, "pending"),  # research already waiting
+            (8, 20, None, "weather", 0.9, "done"),  # another family's claim
+            (9, 10, None, "weather", 0.9, "error"),  # research failed earlier
+        ],
+    )
+    conn.execute("INSERT INTO evidence(claim_id, source, excerpt) VALUES(4, 'era5', 'rain')")
+
+
+def claim_statuses(conn: sqlite3.Connection) -> dict[int, str]:
+    return {int(r[0]): str(r[1]) for r in conn.execute("SELECT id, status FROM claims ORDER BY id")}
+
+
+RECHECKED = [("research", {"claim_id": 1}), ("research", {"claim_id": 2}), ("research", {"claim_id": 9})]
+
+
+async def test_new_home_rechecks_weather_claims_without_a_place_or_record(ctx: Ctx, halloran: dict[str, int]) -> None:
+    await boxsync.sync(ctx, family(ctx))
+    add_weather_claims(ctx.conn)
+    before = claim_statuses(ctx.conn)
+
+    report = await edit_family_md(ctx, f"- Walt (grandfather)\n\nHome: {HOME}\n")
+
+    assert family(ctx).home_place == HOME
+    assert report.research_queued == 3 and report.unparsed_lines == []
+    assert queued(ctx.conn) == RECHECKED
+    assert claim_statuses(ctx.conn) == {**before, 1: "pending", 2: "pending", 9: "pending"}
+    assert ctx.conn.execute("SELECT error FROM claims WHERE id=9").fetchone()[0] is None
+    assert ctx.conn.execute("SELECT home_place FROM families WHERE id=2").fetchone()[0] is None
+
+
+async def test_unchanged_home_queues_nothing_and_a_repeat_sync_is_idempotent(ctx: Ctx, halloran: dict[str, int]) -> None:
+    await boxsync.sync(ctx, family(ctx))
+    add_weather_claims(ctx.conn)
+    await edit_family_md(ctx, f"Home: {HOME}\n")
+    statuses = claim_statuses(ctx.conn)
+
+    again = await boxsync.sync(ctx, family(ctx))
+    retyped = await edit_family_md(ctx, "- Ruth (aunt)\n\n  home :  Stroudsburg ,Pennsylvania\n")
+
+    assert again.research_queued == 0 and retyped.research_queued == 0
+    assert retyped.narrators_upserted == 1 and family(ctx).home_place == HOME
+    assert queued(ctx.conn) == RECHECKED and claim_statuses(ctx.conn) == statuses
+
+    moved = await edit_family_md(ctx, "Home: East Stroudsburg, Pennsylvania\n")
+
+    assert moved.research_queued == 0 and queued(ctx.conn) == RECHECKED
+    assert family(ctx).home_place == "East Stroudsburg, Pennsylvania"
+
+
+async def test_changed_home_rechecks_claims_still_without_a_record(ctx: Ctx, halloran: dict[str, int]) -> None:
+    await boxsync.sync(ctx, family(ctx))
+    add_weather_claims(ctx.conn)
+    await edit_family_md(ctx, "Home: Stroudsburg, Ohio\n")
+    ctx.conn.execute("UPDATE jobs SET status='done'")
+    ctx.conn.execute("UPDATE claims SET status='done' WHERE id IN (1, 2, 9)")
+    ctx.conn.execute("INSERT INTO evidence(claim_id, source, excerpt) VALUES(2, 'era5', 'found this time')")
+
+    report = await edit_family_md(ctx, f"Home: {HOME}\n")
+
+    assert family(ctx).home_place == HOME and report.research_queued == 2
+    assert queued(ctx.conn) == [("research", {"claim_id": 1}), ("research", {"claim_id": 9})]
+
+
+async def test_home_line_removed_or_unusable_clears_the_home(ctx: Ctx, halloran: dict[str, int]) -> None:
+    await boxsync.sync(ctx, family(ctx))
+    add_weather_claims(ctx.conn)
+    await edit_family_md(ctx, f"Home: {HOME}\n")
+    ctx.conn.execute("DELETE FROM jobs")
+
+    unusable = await edit_family_md(ctx, "Home: 12 Main Street, Stroudsburg, PA 18360\n")
+
+    assert family(ctx).home_place is None and unusable.research_queued == 0
+    assert unusable.unparsed_lines == ["family.md: Home: 12 Main Street, Stroudsburg, PA 18360"]
+    notes = text_of(root_file(ctx.box, "review.md"))
+    assert "Ibid could not use this line in family.md: Home: 12 Main Street, Stroudsburg, PA 18360" in notes
+
+    await edit_family_md(ctx, f"Home: {HOME}\n")
+    ctx.conn.execute("DELETE FROM jobs")
+    removed = await edit_family_md(ctx, "- Walt (grandfather)\n")
+
+    assert family(ctx).home_place is None and removed.research_queued == 0 and queued(ctx.conn) == []
+
+
+async def test_home_added_in_box_footnotes_the_weather_after_the_next_sync(ctx: Ctx, halloran: dict[str, int]) -> None:
+    await boxsync.sync(ctx, family(ctx))
+    ctx.conn.execute(
+        "INSERT INTO claims(id, story_id, telling_id, text, kind, when_text, route, route_p, status) "
+        "VALUES(1, 10, 5, 'It rained so hard the power went out', 'weather', 'Thanksgiving 1971', 'weather', 0.9, 'done')"
+    )
+    ctx.jev.answers["verdict_e"] = ("supports", 0.95)
+    await edit_family_md(ctx, f"Home: {HOME}\n")
+    geo = {"results": [{"name": "Stroudsburg", "latitude": 40.98686, "longitude": -75.19463, "admin1": "Pennsylvania"}]}
+    days = {"time": ["1971-11-24", "1971-11-25", "1971-11-26"], "precipitation_sum": [0.3, 47.2, 1.1],
+            "snowfall_sum": [0.0, 0.0, 0.0], "temperature_2m_max": [6.1, 2.0, 3.4], "temperature_2m_min": [-1.0, 1.1, -0.5]}
+    with respx.mock:
+        respx.get("https://geocoding-api.open-meteo.com/v1/search").mock(return_value=httpx.Response(200, json=geo))
+        respx.get("https://archive-api.open-meteo.com/v1/archive").mock(return_value=httpx.Response(200, json={"daily": days}))
+        async with httpx.AsyncClient() as http:
+            ctx.source_deps = SourceDeps(http=http)
+            assert await worker.step(ctx)
+
+    note = ctx.conn.execute("SELECT text FROM footnotes WHERE claim_id=1").fetchone()[0]
+    assert f"{HOME} (the family's home in family.md)" in note and "47.2 mm" in note
+    assert ctx.conn.execute("SELECT status FROM claims WHERE id=1").fetchone()[0] == "done"
+    assert queued(ctx.conn) == [("chapter", {"story_id": 10})]
+
+
+async def test_family_md_written_with_the_home_ibid_knows(ctx: Ctx, halloran: dict[str, int]) -> None:
+    ctx.conn.execute("UPDATE families SET home_place=? WHERE id=1", (HOME,))
+    add_weather_claims(ctx.conn)
+
+    report = await boxsync.sync(ctx, family(ctx))
+
+    assert f"\nHome: {HOME}\n" in text_of(root_file(ctx.box, "family.md"))
+    assert report.research_queued == 0 and queued(ctx.conn) == []
+    assert family(ctx).home_place == HOME
 
 
 def add_open_privacy(conn: sqlite3.Connection, review_id: int, story_id: int, p: float, title: str) -> int:

@@ -22,8 +22,12 @@ GUEST_RELATION = "guest"
 HOUSEHOLD_RELATION = "household"
 RESERVED_RELATIONS = frozenset({GUEST_RELATION, HOUSEHOLD_RELATION})
 PHONE_CHARS = re.compile(r"^\+?[\d\s().\-]+$")
+MAX_HOME_CHARS = 80
+HOME_EXAMPLE = "Stroudsburg, Pennsylvania"
+PLACE_PUNCTUATION = frozenset(" ,.'’-")
 
 _BULLET = re.compile(r"^\s*[-*+]\s+(?P<body>.*?)\s*$")
+_HOME = re.compile(r"^\s*(?:[-*+]\s+)?[*_]*\s*home\s*[*_]*\s*:(?P<place>.*)$", re.IGNORECASE)
 _CALLS = re.compile(r"\bcalls?\b", re.IGNORECASE)
 _WHEN = re.compile(
     r"^(?P<day>[A-Za-z]+)\.?,?\s+(?:at\s+)?(?P<hour>\d{1,2})(?::(?P<minute>\d{2}))?\s*"
@@ -68,6 +72,7 @@ class NarratorLine:
 class FamilyFile:
     narrators: list[NarratorLine]
     unparsed: list[str]
+    home: str | None = None
 
 
 @dataclass(frozen=True)
@@ -82,11 +87,17 @@ def flat(text: str) -> str:
     return " ".join(text.split())
 
 
-def family_template(family_name: str) -> str:
+def family_template(family_name: str, home: str | None = None) -> str:
+    """family.md as Ibid first writes it, with the family's Home line when Ibid already knows it."""
+    place = home_place(home or "")
+    home_line = f"Home: {place}" if place else f"<!-- Home: {HOME_EXAMPLE} -->"
     return (
         f"# The {flat(family_name)} family\n\n"
         "Who Ibid calls, one person per line. The phone number and the call time are optional.\n\n"
-        "<!-- - Walt (grandfather) +1 570 555 0101 — calls Sunday 16:00 America/New_York -->\n"
+        "<!-- - Walt (grandfather) +1 570 555 0101 — calls Sunday 16:00 America/New_York -->\n\n"
+        "The town the family calls home, on a line of its own: when a story names no place, Ibid looks up the "
+        "weather there.\n\n"
+        f"{home_line}\n"
     )
 
 
@@ -213,10 +224,33 @@ def _narrator(body: str) -> NarratorLine | None:
     return NarratorLine(flat(name), relation, phone, zone, day, hour)
 
 
+def home_place(text: str) -> str | None:
+    """A town Ibid can look the weather up for, tidied (one space, ", " between the parts), else None.
+    Letters, spaces and . , ' - only: a street number, zip code, phone number or markup is refused."""
+    parts = [flat(p) for p in flat(text.strip(" *_")).split(",")]
+    place = ", ".join(p for p in parts if p)
+    if not place or len(place) > MAX_HOME_CHARS or not any(c.isalpha() for c in place):
+        return None
+    if any(not (c.isalpha() or c in PLACE_PUNCTUATION) for c in place):
+        return None
+    return place
+
+
 def parse_family(text: str) -> FamilyFile:
+    """Narrator lines (bullets) and the family's Home line. Only the first usable Home line counts; a Home
+    line Ibid cannot use, or a second one, is returned as unparsed like any other line."""
     narrators: list[NarratorLine] = []
     unparsed: list[str] = []
+    home: str | None = None
     for line in visible_lines(text):
+        found = _HOME.match(line)
+        if found:
+            place = home_place(found.group("place"))
+            if place is None or home is not None:
+                unparsed.append(line.strip())
+            else:
+                home = place
+            continue
         m = _BULLET.match(line)
         if not m or not m.group("body"):
             continue
@@ -225,7 +259,7 @@ def parse_family(text: str) -> FamilyFile:
             unparsed.append(line.strip())
         else:
             narrators.append(replace(parsed, line=line.strip()))
-    return FamilyFile(narrators, unparsed)
+    return FamilyFile(narrators, unparsed, home)
 
 
 def normalise_question(text: str) -> str:

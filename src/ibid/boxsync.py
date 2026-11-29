@@ -7,6 +7,10 @@ identity calls kept ending without a result, Ibid stops calling that narrator an
 that narrator's own line in family.md (compared with the text Ibid last synced) re-enters the number or lifts
 the pause; an edit elsewhere in the file does not.
 
+The Home line in family.md is the family's town: the weather route looks there when a story names no place.
+family.md is the only source of it once read (a line removed or unusable clears it), and a new or changed Home
+re-checks the weather claims that found no record for want of a place.
+
 What Ibid has to tell the family (lines it could not use, a wrong number, a paused narrator, a call it set
 aside, a chapter or book it would not overwrite) goes under "Notes from Ibid" at the end of review.md,
 written with the same If-Match as the rest of that file.
@@ -101,6 +105,7 @@ class SyncReport:
     questions_withdrawn: int = 0
     reviews_resolved: int = 0
     corrections: int = 0
+    research_queued: int = 0
     unparsed_lines: list[str] = field(default_factory=list)
     notes: list[str] = field(default_factory=list)
 
@@ -175,8 +180,11 @@ async def _read(ctx: Ctx, item: BoxItem) -> _Read | None:
 
 
 def family_file_template(family: Family) -> str:
-    """family.md as Ibid first writes it; the guestbook's names nobody (guests are never phoned)."""
-    return familyfile.GUESTBOOK_TEMPLATE if is_guestbook(family) else familyfile.family_template(family.name)
+    """family.md as Ibid first writes it, with the family's Home when Ibid knows it; the guestbook's names
+    nobody and no home (guests are never phoned and come from anywhere)."""
+    if is_guestbook(family):
+        return familyfile.GUESTBOOK_TEMPLATE
+    return familyfile.family_template(family.name, family.home_place)
 
 
 def _templates(family: Family) -> dict[str, str]:
@@ -230,8 +238,8 @@ async def sync(ctx: Ctx, family: Family) -> SyncReport:
 
 
 async def _sync_family(ctx: Ctx, family: Family, folder: FamilyFolder, report: SyncReport) -> None:
-    """Narrator lines from family.md. Never for the guestbook: its callers are guests and nobody is phoned
-    from it, so a name or number written there is not read at all."""
+    """Narrator lines and the Home line from family.md. Never for the guestbook: its callers are guests and
+    nobody is phoned from it, so a name, number or home written there is not read at all."""
     if is_guestbook(family):
         return
     name = familyfile.FAMILY_FILE
@@ -246,12 +254,42 @@ async def _sync_family(ctx: Ctx, family: Family, folder: FamilyFolder, report: S
     with transaction(ctx.conn):
         edited = _edited_lines(ctx.conn, family, parsed.narrators)
         changed, rejected = _upsert_narrators(ctx.conn, family, parsed.narrators, edited)
+        queued = _set_home(ctx.conn, family, parsed.home)
         _track(ctx, path, item.id, item.etag, got.sha1, got.text)
         db.kv_set(ctx.conn, family_text_key(family.id), got.text)
     report.narrators_upserted += changed
+    report.research_queued += queued
     report.changed_files.append(name)
     report.unparsed_lines.extend(f"{name}: {line}" for line in [*parsed.unparsed, *rejected])
     _remember_unused(ctx.conn, family, name, [*parsed.unparsed, *rejected])
+
+
+def _set_home(conn: sqlite3.Connection, family: Family, home: str | None) -> int:
+    """Store the family's Home as family.md now gives it (none when the line is gone or unusable, so a footnote
+    never names a home the file no longer gives). A new or changed Home queues research again for the
+    family's weather claims that named no place and found no record; returns how many were queued."""
+    row = conn.execute("SELECT home_place FROM families WHERE id=?", (family.id,)).fetchone()
+    if row is None or row[0] == home:
+        return 0
+    conn.execute("UPDATE families SET home_place=? WHERE id=?", (home, family.id))
+    return 0 if home is None else _recheck_weather(conn, family)
+
+
+def _recheck_weather(conn: sqlite3.Connection, family: Family) -> int:
+    """Weather claims that finished (or failed) without a record because the narrator named no place go back
+    to pending with a research job; research then looks them up at the family's Home. A claim that named a
+    place, has evidence, is waiting already, or went another route is left alone."""
+    rows = conn.execute(
+        "SELECT c.id, c.where_text FROM claims c JOIN stories s ON s.id = c.story_id "
+        "WHERE s.family_id=? AND c.route='weather' AND c.status IN ('done', 'error') "
+        "AND NOT EXISTS (SELECT 1 FROM evidence e WHERE e.claim_id = c.id) ORDER BY c.id",
+        (family.id,),
+    ).fetchall()
+    ids = [int(r["id"]) for r in rows if not str(r["where_text"] or "").strip()]
+    for claim_id in ids:
+        conn.execute("UPDATE claims SET status='pending', error=NULL WHERE id=?", (claim_id,))
+        jobs.enqueue(conn, jobs.RESEARCH, {"claim_id": claim_id}, dedupe_key=f"research:{claim_id}")
+    return len(ids)
 
 
 def _family_rows(conn: sqlite3.Connection, family: Family) -> list[sqlite3.Row]:
